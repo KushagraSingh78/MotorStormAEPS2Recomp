@@ -154,6 +154,18 @@ bool msaeVif1StatOn()
 // ---------------------------------------------------------------------------
 namespace
 {
+    // Portable noinline attribute so Linux GCC/Clang builds (incl. TSan/ASan) compile cleanly.
+#if defined(_MSC_VER)
+#define PS2_VIF1_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define PS2_VIF1_NOINLINE __attribute__((noinline))
+#else
+#define PS2_VIF1_NOINLINE
+#endif
+
+    // Forward declaration so vif1SyncExempt can check exact EE timer register addresses.
+    inline bool decodeEeTimerRegister(uint32_t address, size_t &timerIndex, uint32_t &offset);
+
     struct Vif1AsyncState
     {
         bool requested = []()
@@ -161,12 +173,16 @@ namespace
             const char *e = std::getenv("MSAE_ASYNC_VIF1");
             return e != nullptr && e[0] != '\0' && e[0] != '0';
         }();
+        // -1 = follow MSAE_ASYNC_VIF1 env (default), 0 = forced off, 1 = forced on (for tests).
+        std::atomic<int> forceMode{-1};
         std::atomic<bool> busy{false};
+        std::atomic<PS2Memory *> activeMem{nullptr};
         std::mutex m;
         std::condition_variable cv;
         bool hasJob = false;
         bool quit = false;
         bool started = false;
+        PS2Memory *jobMem = nullptr;
         std::vector<uint8_t> job;
         std::thread th;
         // stats (EE side)
@@ -182,17 +198,39 @@ namespace
         std::atomic<uint64_t> eeActiveNs{0};   // handoff -> next EE wait start (or next kick)
         std::atomic<uint64_t> chainWalkNs{0};  // EE chain walk before handoff
         std::chrono::steady_clock::time_point winStart = std::chrono::steady_clock::now();
+
+        bool isEnabled() const noexcept
+        {
+            const int mode = forceMode.load(std::memory_order_acquire);
+            return mode < 0 ? requested : (mode != 0);
+        }
+
+        void stopWorker()
+        {
+            std::thread toJoin;
+            {
+                std::lock_guard<std::mutex> lk(m);
+                if (!th.joinable())
+                    return;
+                quit = true;
+                toJoin = std::move(th);
+                started = false;
+            }
+            cv.notify_all();
+            toJoin.join();
+            {
+                std::lock_guard<std::mutex> lk(m);
+                quit = false;
+                hasJob = false;
+                jobMem = nullptr;
+            }
+            activeMem.store(nullptr, std::memory_order_release);
+            busy.store(false, std::memory_order_release);
+        }
+
         ~Vif1AsyncState()
         {
-            if (th.joinable())
-            {
-                {
-                    std::lock_guard<std::mutex> lk(m);
-                    quit = true;
-                }
-                cv.notify_all();
-                th.join();
-            }
+            stopWorker();
         }
     };
     Vif1AsyncState &vif1Async()
@@ -202,11 +240,20 @@ namespace
     }
     thread_local bool t_vif1IsKicker = false;
     thread_local bool t_vif1IsWorker = false;
+    // DMAC causes completed while the VIF1 worker is mid-chain (e.g. PATH3 kicks
+    // inside INTC_VIF1) are buffered here and flushed atomically at chain completion
+    // so an unrelated EE Store32 never dispatches DMAC2 prematurely mid-chain.
+    thread_local std::vector<uint32_t> t_workerDeferredDmacCauses;
     // 0 idle, 1 processVIF1Data, 2 arbiter drain, 3 completion, 4 in native IRQ
     std::atomic<uint32_t> g_vif1WorkerPhase{0u};
-    bool (*g_vif1AsyncIrqFn)(PS2Memory &) = nullptr;
-    void (*g_vif1AsyncKickHook)() = nullptr;
-    void (*g_vif1AsyncDoneHook)() = nullptr;
+    std::atomic<bool (*)(PS2Memory &)> g_vif1AsyncIrqFn{nullptr};
+    std::atomic<bool (*)()> g_vif1AsyncCanKickHook{nullptr};
+    std::atomic<void (*)()> g_vif1AsyncKickHook{nullptr};
+    std::atomic<void (*)()> g_vif1AsyncDoneHook{nullptr};
+
+    // D_STAT read-modify-writes can come from the EE (VIF0 completion, guest
+    // W1C writes) and the VIF1 worker at the same time.
+    std::mutex g_dstatMutex;
 
     inline uint32_t vif1WaitBucket(uint32_t tag)
     {
@@ -234,12 +281,20 @@ namespace
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
-    __declspec(noinline) void vif1AsyncWaitSlow(uint32_t tag)
+    inline uint32_t readPrepopulatedIoRegUnsafe(const PS2Memory *mem, uint32_t addr)
+    {
+        if (!mem)
+            return 0u;
+        const auto it = mem->m_ioRegisters.find(addr);
+        return (it != mem->m_ioRegisters.end()) ? it->second : 0u;
+    }
+
+    PS2_VIF1_NOINLINE void vif1AsyncWaitSlow(uint32_t tag)
     {
         Vif1AsyncState &s = vif1Async();
         const auto t0 = std::chrono::steady_clock::now();
         {
-            const int64_t h = s.tHandoff.exchange(0);
+            const int64_t h = s.tHandoff.exchange(0, std::memory_order_acq_rel);
             if (h != 0)
                 s.eeActiveNs.fetch_add(static_cast<uint64_t>(vif1NowNs() - h), std::memory_order_relaxed);
         }
@@ -256,8 +311,29 @@ namespace
                     std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2))
                 {
                     reported = true;
-                    std::fprintf(stderr, "[vif1async] EE stuck >2s waiting on worker: tag=0x%x workerPhase=%u\n",
-                                 tag, g_vif1WorkerPhase.load());
+                    const PS2Memory *mem = s.activeMem.load(std::memory_order_acquire);
+                    uint32_t d1Chcr = 0u, d2Chcr = 0u, dStat = 0u, gifStat = 0u, vif1Stat = 0u;
+                    bool hasJobSnap = false;
+                    {
+                        std::lock_guard<std::mutex> lk(s.m);
+                        hasJobSnap = s.hasJob;
+                    }
+                    if (mem)
+                    {
+                        d1Chcr = readPrepopulatedIoRegUnsafe(mem, 0x10009000u);
+                        d2Chcr = readPrepopulatedIoRegUnsafe(mem, 0x1000A000u);
+                        {
+                            std::lock_guard<std::mutex> dstatLock(g_dstatMutex);
+                            dStat = readPrepopulatedIoRegUnsafe(mem, 0x1000E010u);
+                        }
+                        gifStat = readPrepopulatedIoRegUnsafe(mem, 0x10003020u);
+                        vif1Stat = mem->vif1_regs.stat;
+                    }
+                    std::fprintf(stderr,
+                                 "[vif1async] EE stuck >2s waiting on worker: tag=0x%x workerPhase=%u hasJob=%d "
+                                 "D1_CHCR=0x%08x D2_CHCR=0x%08x D_STAT=0x%08x GIF_STAT=0x%08x VIF1_STAT=0x%08x\n",
+                                 tag, g_vif1WorkerPhase.load(std::memory_order_acquire), hasJobSnap ? 1 : 0,
+                                 d1Chcr, d2Chcr, dStat, gifStat, vif1Stat);
                     std::fflush(stderr);
                 }
             }
@@ -271,12 +347,40 @@ namespace
         s.bucketWaits[b].fetch_add(1, std::memory_order_relaxed);
         s.bucketNs[b].fetch_add(ns, std::memory_order_relaxed);
     }
+
+    // Quiesce the VIF1 worker for lifecycle operations (PS2Memory::initialize / ~PS2Memory)
+    // regardless of whether the calling thread was the original kicker.
+    void vif1AsyncQuiesceForMemory(PS2Memory *mem)
+    {
+        if (t_vif1IsWorker)
+            return;
+        Vif1AsyncState &s = vif1Async();
+        if (s.busy.load(std::memory_order_acquire) &&
+            (mem == nullptr || s.activeMem.load(std::memory_order_acquire) == mem))
+        {
+            vif1AsyncWaitSlow(0x10009000u);
+        }
+    }
 }
 
 void ps2Vif1WorkerSync(uint32_t tag)
 {
     if (t_vif1IsKicker && vif1Async().busy.load(std::memory_order_acquire))
         vif1AsyncWaitSlow(tag);
+}
+
+void ps2Vif1WorkerStop()
+{
+    if (!t_vif1IsWorker)
+        vif1Async().stopWorker();
+}
+
+void ps2SetVif1AsyncForceEnabled(int mode)
+{
+    Vif1AsyncState &s = vif1Async();
+    if (!t_vif1IsWorker && s.busy.load(std::memory_order_acquire))
+        vif1AsyncWaitSlow(0x10009000u);
+    s.forceMode.store(mode, std::memory_order_release);
 }
 
 bool ps2Vif1OnWorker()
@@ -286,16 +390,40 @@ bool ps2Vif1OnWorker()
 
 void ps2SetVif1AsyncHooks(bool (*irqFn)(PS2Memory &), void (*kickHook)(), void (*doneHook)())
 {
-    g_vif1AsyncIrqFn = irqFn;
-    g_vif1AsyncKickHook = kickHook;
-    g_vif1AsyncDoneHook = doneHook;
+    Vif1AsyncState &s = vif1Async();
+    if (!t_vif1IsWorker && s.busy.load(std::memory_order_acquire))
+        vif1AsyncWaitSlow(0x10009000u);
+    g_vif1AsyncIrqFn.store(irqFn, std::memory_order_release);
+    g_vif1AsyncKickHook.store(kickHook, std::memory_order_release);
+    g_vif1AsyncDoneHook.store(doneHook, std::memory_order_release);
+}
+
+void ps2SetVif1AsyncCanKickHook(bool (*canKickHook)())
+{
+    Vif1AsyncState &s = vif1Async();
+    if (!t_vif1IsWorker && s.busy.load(std::memory_order_acquire))
+        vif1AsyncWaitSlow(0x10009000u);
+    g_vif1AsyncCanKickHook.store(canKickHook, std::memory_order_release);
 }
 
 bool ps2Vif1AsyncWorkerIrq(PS2Memory &mem)
 {
-    g_vif1WorkerPhase.store(4u);
-    const bool r = g_vif1AsyncIrqFn ? g_vif1AsyncIrqFn(mem) : false;
-    g_vif1WorkerPhase.store(1u);
+    g_vif1WorkerPhase.store(4u, std::memory_order_release);
+    bool r = false;
+    try
+    {
+        bool (*irqFn)(PS2Memory &) = g_vif1AsyncIrqFn.load(std::memory_order_acquire);
+        r = irqFn ? irqFn(mem) : false;
+    }
+    catch (const std::exception &ex)
+    {
+        std::fprintf(stderr, "[vif1async] worker IRQ handler threw: %s\n", ex.what());
+    }
+    catch (...)
+    {
+        std::fprintf(stderr, "[vif1async] worker IRQ handler threw unknown exception\n");
+    }
+    g_vif1WorkerPhase.store(1u, std::memory_order_release);
     return r;
 }
 
@@ -303,18 +431,66 @@ namespace
 {
     inline bool vif1AsyncActive()
     {
-        return vif1Async().requested && g_vif1AsyncIrqFn != nullptr;
+        if (!vif1Async().isEnabled() || g_vif1AsyncIrqFn.load(std::memory_order_acquire) == nullptr)
+            return false;
+        bool (*canKick)() = g_vif1AsyncCanKickHook.load(std::memory_order_acquire);
+        return !canKick || canKick();
     }
 
-    // Addresses the VIF1 worker never touches: EE timers, the VIF0 DMA channel,
-    // VIF0 registers/FIFO and VU0 memory. EE accesses to them run concurrently.
+    // Addresses the VIF1 worker never touches and that never insert new keys into
+    // m_ioRegisters: valid EE timer registers (stored in m_eeTimers[]), pre-populated
+    // D0 (VIF0) channel registers, pre-populated VIF0 registers, VIF0 FIFO, and VU0 memory.
     inline bool vif1SyncExempt(uint32_t a)
     {
-        return (a - 0x10000000u < 0x2000u) ||  // EE timers
-               (a - 0x10008000u < 0x100u) ||   // D0 (VIF0) channel
-               (a - 0x10003800u < 0x400u) ||   // VIF0 registers
-               (a - 0x10004000u < 0x1000u) ||  // VIF0 FIFO
-               (a - 0x11000000u < 0x8000u);    // VU0 code/data
+        const uint32_t alignedAddr = a & ~1u; // readIORegister passes address | 1u as read tag
+        if (alignedAddr - 0x11000000u < 0x8000u) // VU0 code/data
+            return true;
+        if (alignedAddr == 0x10004000u) // VIF0 FIFO
+            return true;
+        size_t timerIdx = 0u;
+        uint32_t timerOff = 0u;
+        if (decodeEeTimerRegister(alignedAddr, timerIdx, timerOff))
+            return true;
+        if ((alignedAddr & 0xFu) == 0u)
+        {
+            if (alignedAddr >= 0x10008000u && alignedAddr <= 0x10008080u) // D0 (VIF0) channel
+                return true;
+            if (alignedAddr >= 0x10003800u && alignedAddr <= 0x100039F0u) // VIF0 registers
+                return true;
+        }
+        return false;
+    }
+
+    // Pre-populate every m_ioRegisters key that the VIF1 worker OR exempt EE paths can
+    // read/write so the unordered_map never inserts nodes or rehashes concurrently.
+    void ensureVif1AsyncIoKeys(std::unordered_map<uint32_t, uint32_t> &ioRegs)
+    {
+        if (ioRegs.find(0x10003C10u) != ioRegs.end() &&
+            ioRegs.find(0x10008080u) != ioRegs.end() &&
+            ioRegs.find(0x10009080u) != ioRegs.end() &&
+            ioRegs.find(0x1000A080u) != ioRegs.end() &&
+            ioRegs.find(0x100039F0u) != ioRegs.end() &&
+            ioRegs.find(0x1000E020u) != ioRegs.end() &&
+            ioRegs.find(0x10003020u) != ioRegs.end())
+        {
+            return;
+        }
+        ioRegs.reserve(4096u);
+        const uint32_t fixedKeys[] = {
+            0x1000E000u, 0x1000E010u, 0x1000E020u,
+            0x10003000u, 0x10003010u, 0x10003020u};
+        for (uint32_t k : fixedKeys)
+            (void)ioRegs[k];
+        for (uint32_t k = 0x10008000u; k <= 0x10008080u; k += 0x10u)
+            (void)ioRegs[k];
+        for (uint32_t k = 0x10009000u; k <= 0x10009080u; k += 0x10u)
+            (void)ioRegs[k];
+        for (uint32_t k = 0x1000A000u; k <= 0x1000A080u; k += 0x10u)
+            (void)ioRegs[k];
+        for (uint32_t k = 0x10003800u; k <= 0x100039F0u; k += 0x10u)
+            (void)ioRegs[k];
+        for (uint32_t k = 0x10003C00u; k <= 0x10003CF0u; k += 0x10u)
+            (void)ioRegs[k];
     }
 
     // Non-RAM access from the EE: VU memory / IO.
@@ -331,10 +507,6 @@ namespace
         if (t_vif1IsKicker && physAddr - 0x11008000u < 0x8000u)
             ps2Vif1WorkerSync(0u);
     }
-
-    // D_STAT read-modify-writes can come from the EE (VIF0 completion, guest
-    // W1C writes) and the VIF1 worker at the same time.
-    std::mutex g_dstatMutex;
 }
 
 namespace
@@ -540,6 +712,8 @@ PS2Memory::PS2Memory()
 
 PS2Memory::~PS2Memory()
 {
+    vif1AsyncQuiesceForMemory(this);
+
     if (m_rdram)
     {
         delete[] m_rdram;
@@ -589,6 +763,8 @@ PS2Memory::~PS2Memory()
 
 bool PS2Memory::initialize(size_t ramSize)
 {
+    vif1AsyncQuiesceForMemory(this);
+
     auto cleanup = [this]()
     {
         delete[] m_rdram;
@@ -696,13 +872,13 @@ bool PS2Memory::initialize(size_t ramSize)
 
 namespace
 {
-    bool g_gifFqcDirty = false;
+    std::atomic<bool> g_gifFqcDirty{false};
 }
 
 void PS2Memory::resetEeTimers() noexcept
 {
     m_eeTimers = {};
-    g_gifFqcDirty = true;
+    g_gifFqcDirty.store(true, std::memory_order_release);
 }
 
 uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
@@ -712,9 +888,12 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
         return 0u;
     }
 
-    if (g_gifFqcDirty)
+    // Do not touch m_ioRegisters[GIF_STAT] while the async VIF1 worker may be updating it
+    // from a PATH3 transfer inside INTC_VIF1; defer until the worker is idle.
+    if (g_gifFqcDirty.load(std::memory_order_acquire) &&
+        !vif1Async().busy.load(std::memory_order_acquire))
     {
-        g_gifFqcDirty = false;
+        g_gifFqcDirty.store(false, std::memory_order_release);
         constexpr uint32_t kGifStat = 0x10003020u;
         constexpr uint32_t kGifFqcMask = 0x1F000000u;
         auto gifStatIt = m_ioRegisters.find(kGifStat);
@@ -1139,7 +1318,7 @@ uint64_t PS2Memory::read64(uint32_t address)
     // to avoid any side-effects from read32 handlers.
     if (isIoRegister(address))
     {
-        vif1SyncPhys(address | 1u);
+        ps2Vif1WorkerSync(address | 1u);
         uint32_t lo = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
         uint32_t hi = m_ioRegisters.count(address + 4) ? m_ioRegisters[address + 4] : 0u;
         return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
@@ -1212,7 +1391,9 @@ void PS2Memory::write8(uint32_t address, uint8_t value)
     }
     if (isIoRegister(physAddr))
     {
-        // IO registers - handle byte writes by modifying the appropriate byte in the word
+        // IO registers - handle byte writes by modifying the appropriate byte in the word.
+        // Always sync before sub-word IO RMW so m_ioRegisters[regAddr] never inserts concurrently.
+        ps2Vif1WorkerSync(physAddr);
         uint32_t regAddr = physAddr & ~0x3;
         uint32_t shift = (physAddr & 3) * 8;
         uint32_t mask = ~(0xFF << shift);
@@ -1256,6 +1437,7 @@ void PS2Memory::write16(uint32_t address, uint16_t value)
     }
     if (isIoRegister(physAddr))
     {
+        ps2Vif1WorkerSync(physAddr);
         uint32_t regAddr = physAddr & ~0x3;
         uint32_t shift = (physAddr & 2) * 8;
         uint32_t mask = ~(0xFFFF << shift);
@@ -1670,6 +1852,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                          vif1Async().busy.load(std::memory_order_acquire);
             auto finishVif0Async = [&]()
             {
+                m_ioRegisters[0x10008000u] &= ~0x100u;
+                m_ioRegisters[0x10008020u] = 0u;
                 {
                     std::lock_guard<std::mutex> dstatLock(g_dstatMutex);
                     uint32_t &dstat = m_ioRegisters[0x1000E010u];
@@ -1680,8 +1864,6 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         dstat &= ~(1u << 31);
                 }
                 queueCompletedDmacCause(0u);
-                m_ioRegisters[0x10008000u] &= ~0x100u;
-                m_ioRegisters[0x10008020u] = 0u;
             };
             if (vif0AsyncBypass && ((value >> 2) & 0x3u) != 1u)
             {
@@ -1967,98 +2149,138 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         {
                             Vif1AsyncState &as = vif1Async();
                             // Worker is idle here: every EE path into this function synced first.
-                            if (!as.started)
+                            ensureVif1AsyncIoKeys(m_ioRegisters);
                             {
-                                as.started = true;
-                                m_ioRegisters.reserve(4096u);
-                                // Pre-create every key the worker writes so it never rehashes the map.
-                                const uint32_t keys[] = {0x10009000u, 0x10009010u, 0x10009020u, 0x10009030u, 0x10009040u, 0x10009050u,
-                                                         0x1000A000u, 0x1000A010u, 0x1000A020u, 0x1000A030u, 0x1000A040u, 0x1000A050u,
-                                                         0x1000E000u, 0x1000E010u, 0x1000E020u, 0x10003000u, 0x10003010u, 0x10003020u};
-                                for (uint32_t k : keys)
-                                    (void)m_ioRegisters[k];
-                                // ...and every key the EE may write concurrently (exempt ranges).
-                                for (uint32_t k = 0x10008000u; k < 0x10008100u; k += 0x10u)
-                                    (void)m_ioRegisters[k];
-                                for (uint32_t k = 0x10003800u; k < 0x10003C00u; k += 0x10u)
-                                    (void)m_ioRegisters[k];
-                                as.th = std::thread([this]()
+                                std::lock_guard<std::mutex> lk(as.m);
+                                if (!as.started)
+                                {
+                                    as.started = true;
+                                    as.quit = false;
+                                    as.th = std::thread([]()
+                                                        {
+                                        t_vif1IsWorker = true;
+                                        Vif1AsyncState &ws = vif1Async();
+                                        std::vector<uint8_t> work;
+                                        for (;;)
+                                        {
+                                            PS2Memory *mem = nullptr;
+                                            {
+                                                std::unique_lock<std::mutex> lk(ws.m);
+                                                ws.cv.wait(lk, [&]() { return ws.hasJob || ws.quit; });
+                                                if (ws.quit && !ws.hasJob)
+                                                    return;
+                                                work.swap(ws.job);
+                                                mem = ws.jobMem;
+                                                ws.jobMem = nullptr;
+                                                ws.hasJob = false;
+                                            }
+                                            if (!mem)
+                                            {
+                                                ws.activeMem.store(nullptr, std::memory_order_release);
+                                                ws.busy.store(false, std::memory_order_release);
+                                                continue;
+                                            }
+                                            {
+                                                const int64_t h = ws.tHandoff.load(std::memory_order_relaxed);
+                                                if (h != 0)
+                                                    ws.startLatNs.fetch_add(static_cast<uint64_t>(vif1NowNs() - h), std::memory_order_relaxed);
+                                            }
+                                            const auto t0 = std::chrono::steady_clock::now();
+                                            t_workerDeferredDmacCauses.clear();
+
+                                            struct JobFinishGuard
+                                            {
+                                                Vif1AsyncState &ws;
+                                                PS2Memory *mem;
+                                                std::vector<uint8_t> &work;
+                                                std::chrono::steady_clock::time_point t0;
+                                                ~JobFinishGuard()
+                                                {
+                                                    // Always flush deferred DMAC causes (e.g. PATH3 + VIF1) atomically
+                                                    // at chain completion so they arrive in order and never get dropped.
+                                                    if (!t_workerDeferredDmacCauses.empty())
                                                     {
-                                    t_vif1IsWorker = true;
-                                    Vif1AsyncState &ws = vif1Async();
-                                    std::vector<uint8_t> work;
-                                    for (;;)
-                                    {
-                                        {
-                                            std::unique_lock<std::mutex> lk(ws.m);
-                                            ws.cv.wait(lk, [&]() { return ws.hasJob || ws.quit; });
-                                            if (ws.quit)
-                                                return;
-                                            work.swap(ws.job);
-                                            ws.hasJob = false;
-                                        }
-                                        {
-                                            const int64_t h = ws.tHandoff.load(std::memory_order_relaxed);
-                                            if (h != 0)
-                                                ws.startLatNs.fetch_add(static_cast<uint64_t>(vif1NowNs() - h), std::memory_order_relaxed);
-                                        }
-                                        const auto t0 = std::chrono::steady_clock::now();
-                                        g_vif1WorkerPhase.store(1u);
-                                        try
-                                        {
-                                            processVIF1Data(work.data(), static_cast<uint32_t>(work.size()));
-                                        }
-                                        catch (const std::exception &e)
-                                        {
-                                            std::fprintf(stderr, "[vif1async] worker exception: %s\n", e.what());
-                                        }
-                                        catch (...)
-                                        {
-                                            std::fprintf(stderr, "[vif1async] worker exception\n");
-                                        }
-                                        g_vif1WorkerPhase.store(2u);
-                                        if (m_gifArbiter)
-                                        {
-                                            m_gifArbiter->drain();
-                                            s_arbiterPendingCount = 0u;
-                                        }
-                                        g_vif1WorkerPhase.store(3u);
-                                        completeDmacChannel(0x10009000u, 1u);
-                                        m_ioRegisters[0x10009000u + 0x20u] = 0u;
-                                        g_vif1WorkerPhase.store(0u);
-                                        const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                                                      std::chrono::steady_clock::now() - t0)
-                                                                                      .count());
-                                        ws.workerNs.fetch_add(ns, std::memory_order_relaxed);
-                                        if (msae_perf::enabled())
-                                            msae_perf::recordVif1(static_cast<double>(ns) * 1.0e-6);
-                                        {
-                                            // hand the buffer back for reuse by the next kick
-                                            std::lock_guard<std::mutex> lk(ws.m);
-                                            if (!ws.hasJob)
-                                                ws.job.swap(work);
-                                        }
-                                        ws.busy.store(false, std::memory_order_release);
-                                        if (g_vif1AsyncDoneHook)
-                                            g_vif1AsyncDoneHook();
-                                    } });
+                                                        std::lock_guard<std::mutex> lock(mem->m_completedDmacMutex);
+                                                        mem->m_completedDmacCauses.insert(
+                                                            mem->m_completedDmacCauses.end(),
+                                                            t_workerDeferredDmacCauses.begin(),
+                                                            t_workerDeferredDmacCauses.end());
+                                                        t_workerDeferredDmacCauses.clear();
+                                                    }
+                                                    g_vif1WorkerPhase.store(0u, std::memory_order_release);
+                                                    const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                                                                  std::chrono::steady_clock::now() - t0)
+                                                                                                  .count());
+                                                    ws.workerNs.fetch_add(ns, std::memory_order_relaxed);
+                                                    if (msae_perf::enabled())
+                                                        msae_perf::recordVif1(static_cast<double>(ns) * 1.0e-6);
+                                                    {
+                                                        // hand the buffer back for reuse by the next kick
+                                                        std::lock_guard<std::mutex> lk(ws.m);
+                                                        if (!ws.hasJob)
+                                                            ws.job.swap(work);
+                                                    }
+                                                    // Signal EE DMAC-pending + wake event BEFORE clearing busy so
+                                                    // any EE thread waking from ps2Vif1WorkerSync sees the event posted.
+                                                    void (*doneHook)() = g_vif1AsyncDoneHook.load(std::memory_order_acquire);
+                                                    if (doneHook)
+                                                        doneHook();
+                                                    ws.activeMem.store(nullptr, std::memory_order_release);
+                                                    ws.busy.store(false, std::memory_order_release);
+                                                }
+                                            } finishGuard{ws, mem, work, t0};
+
+                                            try
+                                            {
+                                                g_vif1WorkerPhase.store(1u, std::memory_order_release);
+                                                mem->processVIF1Data(work.data(), static_cast<uint32_t>(work.size()));
+                                                g_vif1WorkerPhase.store(2u, std::memory_order_release);
+                                                if (mem->m_gifArbiter)
+                                                {
+                                                    mem->m_gifArbiter->drain();
+                                                    s_arbiterPendingCount = 0u;
+                                                }
+                                                g_vif1WorkerPhase.store(3u, std::memory_order_release);
+                                                mem->m_ioRegisters[0x10009000u + 0x20u] = 0u;
+                                                mem->completeDmacChannel(0x10009000u, 1u);
+                                            }
+                                            catch (const std::exception &e)
+                                            {
+                                                std::fprintf(stderr, "[vif1async] worker exception (phase=%u): %s\n",
+                                                             g_vif1WorkerPhase.load(std::memory_order_acquire), e.what());
+                                                std::fflush(stderr);
+                                                mem->m_ioRegisters[0x10009000u + 0x20u] = 0u;
+                                                mem->completeDmacChannel(0x10009000u, 1u);
+                                            }
+                                            catch (...)
+                                            {
+                                                std::fprintf(stderr, "[vif1async] worker exception (phase=%u)\n",
+                                                             g_vif1WorkerPhase.load(std::memory_order_acquire));
+                                                std::fflush(stderr);
+                                                mem->m_ioRegisters[0x10009000u + 0x20u] = 0u;
+                                                mem->completeDmacChannel(0x10009000u, 1u);
+                                            }
+                                        } });
+                                }
                             }
-                            if (g_vif1AsyncKickHook)
-                                g_vif1AsyncKickHook();
+                            if (void (*kickHook)() = g_vif1AsyncKickHook.load(std::memory_order_acquire))
+                                kickHook();
                             t_vif1IsKicker = true;
                             as.chainWalkNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                                                std::chrono::steady_clock::now() - dmaStart)
                                                                                .count()),
                                                      std::memory_order_relaxed);
                             {
-                                const int64_t prev = as.tHandoff.exchange(vif1NowNs());
+                                const int64_t prev = as.tHandoff.exchange(vif1NowNs(), std::memory_order_acq_rel);
                                 if (prev != 0) // no wait happened since the previous handoff
                                     as.eeActiveNs.fetch_add(static_cast<uint64_t>(vif1NowNs() - prev), std::memory_order_relaxed);
                             }
                             {
                                 std::lock_guard<std::mutex> lk(as.m);
                                 as.job.swap(vif1Local); // vif1Local now holds the previous (recycled) buffer
+                                as.jobMem = this;
                                 as.hasJob = true;
+                                as.activeMem.store(this, std::memory_order_release);
                                 as.busy.store(true, std::memory_order_release);
                             }
                             as.cv.notify_one();
@@ -2515,6 +2737,7 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
 
 void PS2Memory::processPendingTransfers()
 {
+    ps2Vif1WorkerSync(3u);
     PS2_TRACY_ZONE_N("PendingTransfers");
     auto gifTransfers = std::move(m_pendingGifTransfers);
     m_pendingGifTransfers.clear();
@@ -2533,7 +2756,7 @@ void PS2Memory::processPendingTransfers()
         constexpr uint32_t kGifFqcMask = 0x1F000000u;
         uint32_t &gifStat = m_ioRegisters[kGifStat];
         gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
-        g_gifFqcDirty = true;
+        g_gifFqcDirty.store(true, std::memory_order_release);
     }
 
     const bool perfPath3 = hadGif && msae_perf::enabled();
@@ -2765,29 +2988,34 @@ void PS2Memory::processPendingTransfers()
 
     if (hadGif)
     {
-        raiseDStatChannel(2u); // GIF channel
-        queueCompletedDmacCause(2u);
         m_ioRegisters[GIF_CHANNEL + 0x00] &= ~0x100u;
         m_ioRegisters[GIF_CHANNEL + 0x20] = 0;
+        raiseDStatChannel(2u); // GIF channel
+        queueCompletedDmacCause(2u);
     }
     if (hadVif0)
     {
-        raiseDStatChannel(0u); // VIF0 channel
-        queueCompletedDmacCause(0u);
         m_ioRegisters[VIF0_CHANNEL + 0x00] &= ~0x100u;
         m_ioRegisters[VIF0_CHANNEL + 0x20] = 0;
+        raiseDStatChannel(0u); // VIF0 channel
+        queueCompletedDmacCause(0u);
     }
     if (hadVif1)
     {
-        raiseDStatChannel(1u); // VIF1 channel
-        queueCompletedDmacCause(1u);
         m_ioRegisters[VIF1_CHANNEL + 0x00] &= ~0x100u;
         m_ioRegisters[VIF1_CHANNEL + 0x20] = 0;
+        raiseDStatChannel(1u); // VIF1 channel
+        queueCompletedDmacCause(1u);
     }
 }
 
 void PS2Memory::queueCompletedDmacCause(uint32_t cause)
 {
+    if (t_vif1IsWorker)
+    {
+        t_workerDeferredDmacCauses.push_back(cause);
+        return;
+    }
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     m_completedDmacCauses.push_back(cause);
 }
@@ -2802,6 +3030,7 @@ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
 
 void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
 {
+    ps2Vif1WorkerSync(0x10003000u);
     if (m_path3Masked || m_path3MaskedFifo.empty())
         return;
 
@@ -2868,6 +3097,7 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
 
 void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
 {
+    ps2Vif1WorkerSync(0x10003000u);
     if (!m_rdram || qwCount == 0)
         return;
     const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
@@ -2894,6 +3124,7 @@ void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
 
 void PS2Memory::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    ps2Vif1WorkerSync(0x10003000u);
     if (m_gifArbiter)
         submitGifPacket(GifPathId::Path3, data, sizeBytes);
     else if (m_gifPacketCallback && data && sizeBytes >= 16)
@@ -2902,6 +3133,7 @@ void PS2Memory::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
 bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr)
 {
+    ps2Vif1WorkerSync(0x1000A000u);
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
@@ -3079,21 +3311,25 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
     m_ioRegisters[GIF_CHANNEL + 0x00u] = ((chcr & 0x0000FFFFu) | (lastTagUpper << 16u)) & ~0x100u;
     m_ioRegisters[GIF_CHANNEL + 0x20u] = 0u;
 
-    uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
-    dstat |= (1u << 2u);
-    const uint32_t status = dstat & 0x3FFu;
-    const uint32_t mask = (dstat >> 16u) & 0x3FFu;
-    if ((status & mask) != 0u)
-        dstat |= (1u << 31u);
-    else
-        dstat &= ~(1u << 31u);
-    m_ioRegisters[D_STAT] = dstat;
+    {
+        std::lock_guard<std::mutex> dstatLock(g_dstatMutex);
+        uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
+        dstat |= (1u << 2u);
+        const uint32_t status = dstat & 0x3FFu;
+        const uint32_t mask = (dstat >> 16u) & 0x3FFu;
+        if ((status & mask) != 0u)
+            dstat |= (1u << 31u);
+        else
+            dstat &= ~(1u << 31u);
+        m_ioRegisters[D_STAT] = dstat;
+    }
     queueCompletedDmacCause(2u);
     return true;
 }
 
 bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t chcr)
 {
+    ps2Vif1WorkerSync(0x1000A000u);
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
@@ -3159,15 +3395,18 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
     m_ioRegisters[GIF_CHANNEL + 0x00u] = ((chcr & 0x0000FFFFu) | (tag.upper << 16u)) & ~0x100u;
     m_ioRegisters[GIF_CHANNEL + 0x20u] = 0u;
 
-    uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
-    dstat |= (1u << 2u);
-    const uint32_t status = dstat & 0x3FFu;
-    const uint32_t mask = (dstat >> 16u) & 0x3FFu;
-    if ((status & mask) != 0u)
-        dstat |= (1u << 31u);
-    else
-        dstat &= ~(1u << 31u);
-    m_ioRegisters[D_STAT] = dstat;
+    {
+        std::lock_guard<std::mutex> dstatLock(g_dstatMutex);
+        uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
+        dstat |= (1u << 2u);
+        const uint32_t status = dstat & 0x3FFu;
+        const uint32_t mask = (dstat >> 16u) & 0x3FFu;
+        if ((status & mask) != 0u)
+            dstat |= (1u << 31u);
+        else
+            dstat &= ~(1u << 31u);
+        m_ioRegisters[D_STAT] = dstat;
+    }
     queueCompletedDmacCause(2u);
     return true;
 }
@@ -3199,6 +3438,13 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         }
     }
     vif1SyncPhys(address | 1u); // odd tag marks a read in the wait stats
+
+    if (address == 0x1000E010u)
+    {
+        std::lock_guard<std::mutex> dstatLock(g_dstatMutex);
+        const auto it = m_ioRegisters.find(address);
+        return (it != m_ioRegisters.end()) ? it->second : 0u;
+    }
 
     if (isGsPrivReg(address))
     {

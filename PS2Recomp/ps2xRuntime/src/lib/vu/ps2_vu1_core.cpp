@@ -1242,10 +1242,9 @@ void VU1Interpreter::progressXgkick()
         m_xgkick.cycleCredit -= 2u;
         if (m_xgkick.copiedBytes > XgkickPipeline::kBufferSize - 16u)
         {
-            static int s_ovf1 = 0;
-            if (s_ovf1 < 8)
+            static std::atomic<int> s_ovf1{0};
+            if (s_ovf1.fetch_add(1, std::memory_order_relaxed) < 8)
             {
-                ++s_ovf1;
                 std::fprintf(stderr, "[vu1:xgkick_ovf1] pc=0x%x src=0x%x copied=%u dataSize=%u\n",
                              m_state.pc, m_xgkick.sourceAddress, m_xgkick.copiedBytes, m_activeVuDataSize);
             }
@@ -1288,10 +1287,10 @@ void VU1Interpreter::progressXgkick()
 
             if (tagBytes > XgkickPipeline::kBufferSize - qwordOffset)
             {
-                static int s_ovf2 = 0;
-                if (s_ovf2 < 8)
+                static std::atomic<int> s_ovf2{0};
+                const int ovfIdx = s_ovf2.fetch_add(1, std::memory_order_relaxed);
+                if (ovfIdx < 8)
                 {
-                    ++s_ovf2;
                     uint64_t tagHi = 0;
                     std::memcpy(&tagHi, m_xgkick.packet.data() + qwordOffset + 8u, sizeof(tagHi));
                     std::fprintf(stderr,
@@ -1306,7 +1305,7 @@ void VU1Interpreter::progressXgkick()
                                  m_state.vi[8], m_state.vi[9], m_state.vi[10], m_state.vi[11],
                                  m_state.vi[12], m_state.vi[13], m_state.vi[14], m_state.vi[15],
                                  m_state.top, m_state.itop);
-                    if (s_ovf2 == 1 && t_activeVuCode)
+                    if (ovfIdx == 0 && t_activeVuCode)
                     {
                         const uint32_t dumpStart = (m_state.pc >= 0x80u) ? (m_state.pc - 0x80u) : 0u;
                         const uint32_t dumpEnd = std::min<uint32_t>(t_activeVuCodeSize, m_state.pc + 0x180u);
@@ -1347,7 +1346,8 @@ namespace
 {
     // MSAE_VU1_XGKICK_HIST=1 -- how many XGKICKs (i.e. sub-batch packets) one VU1
     // run emits. Decides whether a MSCAL processes one batch or a chain of them.
-    uint64_t g_xgkickThisRun = 0;
+    // Thread-local so VU0 running on the EE thread never races with VU1 on the async worker.
+    thread_local uint64_t g_xgkickThisRun = 0;
     uint64_t g_xgkickRunCount = 0;
     uint64_t g_xgkickPerRunHist[33] = {};
     // MSAE_VU1_LEGPROBE=1 -- record per-run XGKICK (byte address, byte count) so the
@@ -2565,7 +2565,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     const auto perfStart = (perfOn || vu1ProfOn) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const uint64_t startCycle = m_cycle;
     g_xgkickThisRun = 0;
-    if (g_legProbeOn)
+    if (m_unit == Unit::VU1 && g_legProbeOn)
         g_legKickCount = 0u;
     t_activeVuCode = vuCode;
     t_activeVuCodeSize = codeSize;

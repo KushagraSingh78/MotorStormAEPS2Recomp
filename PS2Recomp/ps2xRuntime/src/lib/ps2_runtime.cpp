@@ -595,40 +595,65 @@ namespace ps2_stubs
 
 // MSAE_ASYNC_VIF1 plumbing (see ps2_memory.cpp).
 bool ps2Vif1OnWorker();
+void ps2Vif1WorkerSync(uint32_t tag);
 void ps2SetVif1AsyncHooks(bool (*irqFn)(PS2Memory &), void (*kickHook)(), void (*doneHook)());
+void ps2SetVif1AsyncCanKickHook(bool (*canKickHook)());
 namespace
 {
     std::atomic<uint32_t> g_vif1AsyncFbrst{0u};
     std::atomic<bool> g_vif1AsyncIrqDeliverable{false};
     std::atomic<bool> g_vif1AsyncDmacPending{false};
-    PS2Runtime *g_vif1AsyncRuntime = nullptr;
-    uint32_t g_vif1AsyncHandlerPc = 0u;
-    bool (*g_vif1AsyncGameIrqFn)(PS2Memory &) = nullptr;
+    std::atomic<PS2Runtime *> g_vif1AsyncRuntime{nullptr};
+    std::atomic<uint32_t> g_vif1AsyncHandlerPc{0u};
+    std::atomic<bool (*)(PS2Memory &)> g_vif1AsyncGameIrqFn{nullptr};
 
     bool vif1AsyncIrqTrampoline(PS2Memory &mem)
     {
-        if (!g_vif1AsyncIrqDeliverable.load(std::memory_order_relaxed) || !g_vif1AsyncGameIrqFn)
+        bool (*fn)(PS2Memory &) = g_vif1AsyncGameIrqFn.load(std::memory_order_acquire);
+        if (!g_vif1AsyncIrqDeliverable.load(std::memory_order_acquire) || !fn)
             return false;
-        return g_vif1AsyncGameIrqFn(mem);
+        return fn(mem);
+    }
+
+    // Eligibility check BEFORE committing a VIF1 chain to the async worker:
+    // if a guest handler PC was registered (handlerPc != 0), only offload when
+    // that handler is the sole enabled INTC cause-5 handler on an active guest EE;
+    // otherwise fall back to synchronous EE execution so non-native INTC-5 handlers
+    // are never silently dropped during mode/load transitions.
+    bool vif1AsyncCanKick()
+    {
+        const uint32_t handlerPc = g_vif1AsyncHandlerPc.load(std::memory_order_acquire);
+        if (handlerPc == 0u)
+            return true;
+        PS2Runtime *rt = g_vif1AsyncRuntime.load(std::memory_order_acquire);
+        if (!rt)
+            return false;
+        EeScheduler &ee = rt->eeScheduler();
+        return ee.isExecutingGuest() && ee.irqDispatchesOnly(false, 5u, handlerPc);
     }
 
     void vif1AsyncKickHook()
     {
-        PS2Runtime *rt = g_vif1AsyncRuntime;
+        const uint32_t handlerPc = g_vif1AsyncHandlerPc.load(std::memory_order_acquire);
+        PS2Runtime *rt = g_vif1AsyncRuntime.load(std::memory_order_acquire);
         if (!rt)
+        {
+            g_vif1AsyncFbrst.store(0u, std::memory_order_release);
+            g_vif1AsyncIrqDeliverable.store(handlerPc == 0u, std::memory_order_release);
             return;
+        }
         EeScheduler &ee = rt->eeScheduler();
         R5900Context *ctx = ee.currentContext();
-        g_vif1AsyncFbrst.store(ctx ? ctx->vu0_fbrst : 0u, std::memory_order_relaxed);
-        g_vif1AsyncIrqDeliverable.store(ee.isExecutingGuest() &&
-                                            ee.irqDispatchesOnly(false, 5u, g_vif1AsyncHandlerPc),
-                                        std::memory_order_relaxed);
+        g_vif1AsyncFbrst.store(ctx ? ctx->vu0_fbrst : 0u, std::memory_order_release);
+        const bool deliverable = (handlerPc == 0u) ||
+                                 (ee.isExecutingGuest() && ee.irqDispatchesOnly(false, 5u, handlerPc));
+        g_vif1AsyncIrqDeliverable.store(deliverable, std::memory_order_release);
     }
 
     void vif1AsyncDoneHook()
     {
         g_vif1AsyncDmacPending.store(true, std::memory_order_release);
-        if (PS2Runtime *rt = g_vif1AsyncRuntime)
+        if (PS2Runtime *rt = g_vif1AsyncRuntime.load(std::memory_order_acquire))
         {
             EeEvent ev{};
             ev.type = EeEventType::Dmac; // wakes the EE; processPendingEvents drains the DMAC causes
@@ -638,20 +663,34 @@ namespace
 }
 
 // Called by the game layer: handlerPc is the INTC_VIF1 guest handler the native
-// fn replaces on the async VIF1 worker. The worker only uses the fn when that
-// handler is the sole enabled INTC cause-5 handler at kick time.
+// fn replaces on the async VIF1 worker. The worker only offloads when that
+// handler is the sole enabled INTC cause-5 handler at kick time (or handlerPc == 0
+// for direct unit tests).
 void ps2InstallVif1AsyncIrqHandler(PS2Runtime *runtime, uint32_t handlerPc, bool (*fn)(PS2Memory &))
 {
-    g_vif1AsyncRuntime = runtime;
-    g_vif1AsyncHandlerPc = handlerPc;
-    g_vif1AsyncGameIrqFn = fn;
-    ps2SetVif1AsyncHooks(fn ? vif1AsyncIrqTrampoline : nullptr, vif1AsyncKickHook, vif1AsyncDoneHook);
+    ps2Vif1WorkerSync(0x10009000u);
+    g_vif1AsyncRuntime.store(runtime, std::memory_order_release);
+    g_vif1AsyncHandlerPc.store(handlerPc, std::memory_order_release);
+    g_vif1AsyncGameIrqFn.store(fn, std::memory_order_release);
+    if (!fn || !runtime)
+    {
+        g_vif1AsyncDmacPending.store(false, std::memory_order_release);
+    }
+    ps2SetVif1AsyncCanKickHook(fn ? vif1AsyncCanKick : nullptr);
+    ps2SetVif1AsyncHooks(fn ? vif1AsyncIrqTrampoline : nullptr,
+                         fn ? vif1AsyncKickHook : nullptr,
+                         fn ? vif1AsyncDoneHook : nullptr);
+}
+
+bool ps2Vif1AsyncHasDmacPending()
+{
+    return g_vif1AsyncDmacPending.load(std::memory_order_acquire);
 }
 
 bool ps2Vif1AsyncConsumeDmacPending()
 {
-    return g_vif1AsyncDmacPending.load(std::memory_order_relaxed) &&
-           g_vif1AsyncDmacPending.exchange(false, std::memory_order_acquire);
+    return g_vif1AsyncDmacPending.load(std::memory_order_acquire) &&
+           g_vif1AsyncDmacPending.exchange(false, std::memory_order_acq_rel);
 }
 
 #define ELF_MAGIC 0x464C457F // "\x7FELF" in little endian
@@ -1158,6 +1197,14 @@ PS2Runtime::~PS2Runtime()
 {
     try
     {
+        if (g_vif1AsyncRuntime.load(std::memory_order_acquire) == this)
+        {
+            ps2InstallVif1AsyncIrqHandler(nullptr, 0u, nullptr);
+        }
+        else
+        {
+            ps2Vif1WorkerSync(0x10009000u);
+        }
         requestStop();
         m_iopSubsystem.reset();
         m_iopHost.reset();
@@ -1490,7 +1537,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                      R5900Context *cpuContext = nullptr;
                                      if (ps2Vif1OnWorker())
                                      {
-                                         s_workerCtx.vu0_fbrst = g_vif1AsyncFbrst.load(std::memory_order_relaxed);
+                                         s_workerCtx.vu0_fbrst = g_vif1AsyncFbrst.load(std::memory_order_acquire);
                                          cpuContext = &s_workerCtx;
                                      }
                                      else
@@ -1523,20 +1570,13 @@ bool PS2Runtime::syncCoreSubsystems()
                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
                                          (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
-    m_memory.setVif1IrqCallback([this]()
-                                {
-                                    if (m_eeScheduler && m_eeScheduler->isExecutingGuest())
-                                    {
-                                        m_eeScheduler->dispatchIrqImmediate(false, 5u);
-                                    }
-                                });
     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
                                  {
                                      static thread_local R5900Context s_workerCtx{};
                                      R5900Context *cpuContext = nullptr;
                                      if (ps2Vif1OnWorker())
                                      {
-                                         s_workerCtx.vu0_fbrst = g_vif1AsyncFbrst.load(std::memory_order_relaxed);
+                                         s_workerCtx.vu0_fbrst = g_vif1AsyncFbrst.load(std::memory_order_acquire);
                                          cpuContext = &s_workerCtx;
                                      }
                                      else

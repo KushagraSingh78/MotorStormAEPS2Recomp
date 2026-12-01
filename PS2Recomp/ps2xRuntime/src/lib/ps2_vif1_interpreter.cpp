@@ -16,6 +16,7 @@ namespace msae_perf
 }
 void msaeVif1StatIrq(double ms);
 bool msaeVif1StatOn();
+void ps2Vif1WorkerSync(uint32_t tag); // ps2_memory.cpp (MSAE_ASYNC_VIF1)
 bool ps2Vif1OnWorker();
 bool ps2Vif1AsyncWorkerIrq(PS2Memory &mem);
 
@@ -315,6 +316,7 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
 
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
+    ps2Vif1WorkerSync(0x10005000u);
     if (sizeBytes == 0u)
         return;
 

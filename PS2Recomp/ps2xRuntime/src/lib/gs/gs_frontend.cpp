@@ -389,6 +389,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
 
 void GS::reset()
 {
+    ps2Vif1WorkerSync(2u);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     msae_gs::glWaitForRawGifDrain(m_backend.get(), 7u);
     std::memset(m_ctx, 0, sizeof(m_ctx));
@@ -2638,6 +2639,7 @@ uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 
 void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 {
+    ps2Vif1WorkerSync(2u);
     if (!backend)
         backend = createDefaultRasterBackend();
 
