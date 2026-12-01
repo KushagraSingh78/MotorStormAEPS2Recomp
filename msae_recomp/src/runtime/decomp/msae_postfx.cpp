@@ -15,6 +15,7 @@ namespace msae::decomp::postfx
         PS2Runtime::RecompiledFunction g_orig2172F8 = nullptr;
         PS2Runtime::RecompiledFunction g_orig217728 = nullptr;
         PS2Runtime::RecompiledFunction g_orig218F00 = nullptr;
+        PS2Runtime::RecompiledFunction g_orig232718 = nullptr;
 
         constexpr float kLumR = 0.30f; // 0x3E99999A
         constexpr float kLumG = 0.59f; // 0x3F170A3D
@@ -377,15 +378,36 @@ namespace msae::decomp::postfx
             setReturnU32(ctx, getRegU32(&sub, 2));
             finishHookReturn(ctx);
         }
+
+        // 0x232718: In-race high-speed radial motion blur / previous-frame ghosting pass.
+        void hook232718(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (!shouldSubmitSpeedBlurPass(ctx->f[12], configuredMotionBlurEnabled()))
+            {
+                finishHookReturn(ctx);
+                return;
+            }
+            if (g_orig232718)
+            {
+                callGuestFunction(g_orig232718, 0x232718u, rdram, ctx, runtime);
+            }
+            finishHookReturn(ctx);
+        }
     } // namespace
 
     bool isEnabled()
     {
         static const bool autoEnable =
             (configuredExposureBias() != 1.0f) ||
-            (configuredBloomScale() != 1.0f);
+            (configuredBloomScale() != 1.0f) ||
+            (!configuredMotionBlurEnabled());
         static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_POSTFX", autoEnable);
         return enabled;
+    }
+
+    bool shouldSubmitSpeedBlurPass(float blurStrength, bool motionBlurEnabled)
+    {
+        return motionBlurEnabled && (blurStrength > 0.0f);
     }
 
     int32_t scaleSunBloomVisibility(int32_t rawVisibleCount, float bloomScale)
@@ -537,6 +559,7 @@ namespace msae::decomp::postfx
         g_orig2172F8 = runtime.lookupFunction(0x2172F8u);
         g_orig217728 = runtime.lookupFunction(0x217728u);
         g_orig218F00 = runtime.lookupFunction(0x218F00u);
+        g_orig232718 = runtime.lookupFunction(0x232718u);
 
         if (g_orig21AF80)
             runtime.replaceFunction(0x21AF80u, hook21AF80);
@@ -548,5 +571,7 @@ namespace msae::decomp::postfx
             runtime.replaceFunction(0x217728u, hook217728);
         if (g_orig218F00)
             runtime.replaceFunction(0x218F00u, hook218F00);
+        if (g_orig232718 && !configuredMotionBlurEnabled())
+            runtime.replaceFunction(0x232718u, hook232718);
     }
 } // namespace msae::decomp::postfx

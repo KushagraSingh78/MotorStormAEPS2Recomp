@@ -381,6 +381,10 @@ namespace
         check(msae::decomp::postfx::scaleSunBloomVisibility(200, 1.0f) == 200, "enh_bloom_stock", "1.0x identity");
         check(msae::decomp::postfx::scaleSunBloomVisibility(200, 0.95f) == 190, "enh_bloom_enh", "0.95x scaled");
         check(msae::decomp::postfx::scaleSunBloomVisibility(200, 0.0f) == 0, "enh_bloom_zero", "0.0x disabled");
+        check(msae::decomp::postfx::shouldSubmitSpeedBlurPass(0.5f, true), "enh_blur_on", "positive strength + enabled submits");
+        check(!msae::decomp::postfx::shouldSubmitSpeedBlurPass(0.5f, false), "enh_blur_off", "disabled skips blur");
+        check(!msae::decomp::postfx::shouldSubmitSpeedBlurPass(0.0f, true), "enh_blur_zero", "zero strength skips blur");
+        check(!msae::decomp::postfx::shouldSubmitSpeedBlurPass(-0.1f, true), "enh_blur_neg", "negative strength skips blur");
     }
 } // namespace
 

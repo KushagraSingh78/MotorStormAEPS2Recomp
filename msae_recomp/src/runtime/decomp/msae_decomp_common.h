@@ -201,6 +201,14 @@ namespace msae::decomp
                                            1, 16);
         return val;
     }
+
+    inline bool configuredMotionBlurEnabled()
+    {
+        if (diffVerifyEnabled())
+            return true;
+        static const bool enabled = parseEnvBool(std::getenv("MSAE_MOTION_BLUR"), true);
+        return enabled;
+    }
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif

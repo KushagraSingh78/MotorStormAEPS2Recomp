@@ -15,6 +15,8 @@ namespace msae::decomp::postfx
 
     int32_t scaleSunBloomVisibility(int32_t rawVisibleCount, float bloomScale);
 
+    bool shouldSubmitSpeedBlurPass(float blurStrength, bool motionBlurEnabled);
+
     uint32_t computeExposureFixValue(float smoothedExp, float dynGain, float exposureBias);
 
     void updateAutoExposureState(const uint16_t *pixels,

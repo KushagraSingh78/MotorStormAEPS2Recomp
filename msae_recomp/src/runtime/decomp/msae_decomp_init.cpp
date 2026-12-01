@@ -46,7 +46,7 @@ namespace msae::decomp
         std::fprintf(stderr,
                      "[msae][decomp] hooks active: camera=%d culling=%d buckets=%d postfx=%d "
                      "music=%d audio3d=%d voices=%d reverb=%d diff=%d "
-                     "(fovScale=%.2f fovDeg=%.1f aspect=%.3f drawDist=%.2f expBias=%.2f bloom=%.2f aniso=%d)\n",
+                     "(fovScale=%.2f fovDeg=%.1f aspect=%.3f drawDist=%.2f expBias=%.2f bloom=%.2f aniso=%d motionBlur=%d)\n",
                      cam ? 1 : 0, cull ? 1 : 0, bkt ? 1 : 0, pfx ? 1 : 0,
                      mus ? 1 : 0, a3d ? 1 : 0, vox ? 1 : 0, rev ? 1 : 0,
                      diffVerifyEnabled() ? 1 : 0,
@@ -56,6 +56,7 @@ namespace msae::decomp
                      configuredDrawDistScale(),
                      configuredExposureBias(),
                      configuredBloomScale(),
-                     configuredAnisoLevel());
+                     configuredAnisoLevel(),
+                     configuredMotionBlurEnabled() ? 1 : 0);
     }
 } // namespace msae::decomp

@@ -48,6 +48,8 @@ set "MSAE_DRAW_DIST_SCALE=1.5"
 set "MSAE_EXPOSURE_BIAS=0.95"
 set "MSAE_BLOOM_SCALE=0.95"
 set "MSAE_ANISO=16"
+REM Set to 0 to disable high-speed radial motion blur / ghosting
+set "MSAE_MOTION_BLUR=0"
 
 REM Universal controller (SDL2 + XInput + Raylib fallback) and DualShock 2 rumble
 set "MSAE_RUMBLE=1"
@@ -66,7 +68,7 @@ echo  Mode        : Manual Controller + Keyboard (Xbox / PS4 / PS5 / Switch / HI
 echo  Resolution  : 3x Internal OpenGL (MSAE_RES_SCALE=3)
 echo  Aspect      : 16:9 Hor+ Widescreen
 echo  Target FPS  : 120 FPS (MSAE_MAX_FPS=120, host pacer + 120 Hz VBlank)
-echo  Enhancements: FOV=1.1x, DrawDist=1.5x, Exposure=0.95, Bloom=0.95, Aniso=16x
+echo  Enhancements: FOV=1.1x, DrawDist=1.5x, Exposure=0.95, Bloom=0.95, Aniso=16x, MotionBlur=%MSAE_MOTION_BLUR%
 echo  Rumble      : Enabled (gain=1.0, deadzone=0.12)
 echo  Full Log    : %LOG_FILE%
 echo  Input Log   : %INPUT_LOG_FILE%
