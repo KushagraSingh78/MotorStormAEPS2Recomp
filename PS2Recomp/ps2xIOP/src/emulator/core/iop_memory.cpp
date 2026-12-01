@@ -137,7 +137,8 @@ namespace ps2x::iop::detail
             AdsrPhase envPhase = AdsrPhase::Off;
             uint32_t frac = 0u;
             int sampleIdx = 28;
-            int16_t prevSample = 0;
+            int16_t hist[4] = {};
+            int32_t outX = 0;
             int32_t prev1 = 0;
             int32_t prev2 = 0;
             int16_t blockPcm[28] = {};
@@ -169,11 +170,146 @@ namespace ps2x::iop::detail
             uint16_t avolR = 0u;
             uint32_t vmixL = 0x00FFFFFFu;
             uint32_t vmixR = 0x00FFFFFFu;
+            uint32_t pmon = 0u;
+            uint32_t non = 0u;
+            uint32_t noiseCnt = 0u;
+            uint16_t noiseOut = 1u;
             uint16_t mmix = 0x0FFCu;
             Spu2VolState mvolStateL{0x3FFFu, 0x7FFEu, 0, 1.0f};
             Spu2VolState mvolStateR{0x3FFFu, 0x7FFEu, 0, 1.0f};
             float masterL = 1.0f;
             float masterR = 1.0f;
+        };
+
+        static constexpr int32_t kGaussTable[256][4] = {
+            {0x12C7, 0x59B3, 0x1307, -0x0001}, {0x1288, 0x59B2, 0x1347, -0x0001},
+            {0x1249, 0x59B0, 0x1388, -0x0001}, {0x120B, 0x59AD, 0x13C9, -0x0001},
+            {0x11CD, 0x59A9, 0x140B, -0x0001}, {0x118F, 0x59A4, 0x144D, -0x0001},
+            {0x1153, 0x599E, 0x1490, -0x0001}, {0x1116, 0x5997, 0x14D4, -0x0001},
+            {0x10DB, 0x598F, 0x1517, -0x0001}, {0x109F, 0x5986, 0x155C, -0x0001},
+            {0x1065, 0x597C, 0x15A0, -0x0001}, {0x102A, 0x5971, 0x15E6, -0x0001},
+            {0x0FF1, 0x5965, 0x162C, -0x0001}, {0x0FB7, 0x5958, 0x1672, -0x0001},
+            {0x0F7F, 0x5949, 0x16B9, -0x0001}, {0x0F46, 0x593A, 0x1700, -0x0001},
+            {0x0F0F, 0x592A, 0x1747,  0x0000}, {0x0ED7, 0x5919, 0x1790,  0x0000},
+            {0x0EA1, 0x5907, 0x17D8,  0x0000}, {0x0E6B, 0x58F4, 0x1821,  0x0000},
+            {0x0E35, 0x58E0, 0x186B,  0x0000}, {0x0E00, 0x58CB, 0x18B5,  0x0000},
+            {0x0DCB, 0x58B5, 0x1900,  0x0000}, {0x0D97, 0x589E, 0x194B,  0x0001},
+            {0x0D63, 0x5886, 0x1996,  0x0001}, {0x0D30, 0x586D, 0x19E2,  0x0001},
+            {0x0CFD, 0x5853, 0x1A2E,  0x0001}, {0x0CCB, 0x5838, 0x1A7B,  0x0002},
+            {0x0C99, 0x581C, 0x1AC8,  0x0002}, {0x0C68, 0x57FF, 0x1B16,  0x0002},
+            {0x0C38, 0x57E2, 0x1B64,  0x0003}, {0x0C07, 0x57C3, 0x1BB3,  0x0003},
+            {0x0BD8, 0x57A3, 0x1C02,  0x0003}, {0x0BA9, 0x5782, 0x1C51,  0x0004},
+            {0x0B7A, 0x5761, 0x1CA1,  0x0004}, {0x0B4C, 0x573E, 0x1CF1,  0x0005},
+            {0x0B1E, 0x571B, 0x1D42,  0x0005}, {0x0AF1, 0x56F6, 0x1D93,  0x0006},
+            {0x0AC4, 0x56D1, 0x1DE5,  0x0007}, {0x0A98, 0x56AB, 0x1E37,  0x0007},
+            {0x0A6C, 0x5684, 0x1E89,  0x0008}, {0x0A40, 0x565B, 0x1EDC,  0x0009},
+            {0x0A16, 0x5632, 0x1F2F,  0x0009}, {0x09EB, 0x5609, 0x1F82,  0x000A},
+            {0x09C1, 0x55DE, 0x1FD6,  0x000B}, {0x0998, 0x55B2, 0x202A,  0x000C},
+            {0x096F, 0x5585, 0x207F,  0x000D}, {0x0946, 0x5558, 0x20D4,  0x000E},
+            {0x091E, 0x5529, 0x2129,  0x000F}, {0x08F7, 0x54FA, 0x217F,  0x0010},
+            {0x08D0, 0x54CA, 0x21D5,  0x0011}, {0x08A9, 0x5499, 0x222C,  0x0012},
+            {0x0883, 0x5467, 0x2282,  0x0013}, {0x085D, 0x5434, 0x22DA,  0x0015},
+            {0x0838, 0x5401, 0x2331,  0x0016}, {0x0813, 0x53CC, 0x2389,  0x0018},
+            {0x07EF, 0x5397, 0x23E1,  0x0019}, {0x07CB, 0x5361, 0x2439,  0x001B},
+            {0x07A7, 0x532A, 0x2492,  0x001C}, {0x0784, 0x52F3, 0x24EB,  0x001E},
+            {0x0762, 0x52BA, 0x2545,  0x0020}, {0x0740, 0x5281, 0x259E,  0x0021},
+            {0x071E, 0x5247, 0x25F8,  0x0023}, {0x06FD, 0x520C, 0x2653,  0x0025},
+            {0x06DC, 0x51D0, 0x26AD,  0x0027}, {0x06BB, 0x5194, 0x2708,  0x0029},
+            {0x069B, 0x5156, 0x2763,  0x002C}, {0x067C, 0x5118, 0x27BE,  0x002E},
+            {0x065C, 0x50DA, 0x281A,  0x0030}, {0x063E, 0x509A, 0x2876,  0x0033},
+            {0x061F, 0x505A, 0x28D2,  0x0035}, {0x0601, 0x5019, 0x292E,  0x0038},
+            {0x05E4, 0x4FD7, 0x298B,  0x003A}, {0x05C7, 0x4F95, 0x29E7,  0x003D},
+            {0x05AA, 0x4F52, 0x2A44,  0x0040}, {0x058E, 0x4F0E, 0x2AA1,  0x0043},
+            {0x0572, 0x4EC9, 0x2AFF,  0x0046}, {0x0556, 0x4E84, 0x2B5C,  0x0049},
+            {0x053B, 0x4E3E, 0x2BBA,  0x004D}, {0x0520, 0x4DF7, 0x2C18,  0x0050},
+            {0x0506, 0x4DB0, 0x2C76,  0x0054}, {0x04EC, 0x4D68, 0x2CD4,  0x0057},
+            {0x04D2, 0x4D20, 0x2D33,  0x005B}, {0x04B9, 0x4CD7, 0x2D91,  0x005F},
+            {0x04A0, 0x4C8D, 0x2DF0,  0x0063}, {0x0488, 0x4C42, 0x2E4F,  0x0067},
+            {0x0470, 0x4BF7, 0x2EAE,  0x006B}, {0x0458, 0x4BAC, 0x2F0D,  0x006F},
+            {0x0441, 0x4B5F, 0x2F6C,  0x0074}, {0x042A, 0x4B13, 0x2FCC,  0x0078},
+            {0x0413, 0x4AC5, 0x302B,  0x007D}, {0x03FC, 0x4A77, 0x308B,  0x0082},
+            {0x03E7, 0x4A29, 0x30EA,  0x0087}, {0x03D1, 0x49D9, 0x314A,  0x008C},
+            {0x03BC, 0x498A, 0x31AA,  0x0091}, {0x03A7, 0x493A, 0x3209,  0x0096},
+            {0x0392, 0x48E9, 0x3269,  0x009C}, {0x037E, 0x4898, 0x32C9,  0x00A1},
+            {0x036A, 0x4846, 0x3329,  0x00A7}, {0x0356, 0x47F4, 0x3389,  0x00AD},
+            {0x0343, 0x47A1, 0x33E9,  0x00B3}, {0x0330, 0x474E, 0x3449,  0x00BA},
+            {0x031D, 0x46FA, 0x34A9,  0x00C0}, {0x030B, 0x46A6, 0x3509,  0x00C7},
+            {0x02F9, 0x4651, 0x3569,  0x00CD}, {0x02E7, 0x45FC, 0x35C9,  0x00D4},
+            {0x02D6, 0x45A6, 0x3629,  0x00DB}, {0x02C4, 0x4550, 0x3689,  0x00E3},
+            {0x02B4, 0x44FA, 0x36E8,  0x00EA}, {0x02A3, 0x44A3, 0x3748,  0x00F2},
+            {0x0293, 0x444C, 0x37A8,  0x00FA}, {0x0283, 0x43F4, 0x3807,  0x0101},
+            {0x0273, 0x439C, 0x3867,  0x010A}, {0x0264, 0x4344, 0x38C6,  0x0112},
+            {0x0255, 0x42EB, 0x3926,  0x011B}, {0x0246, 0x4292, 0x3985,  0x0123},
+            {0x0237, 0x4239, 0x39E4,  0x012C}, {0x0229, 0x41DF, 0x3A43,  0x0135},
+            {0x021B, 0x4185, 0x3AA2,  0x013F}, {0x020D, 0x412A, 0x3B00,  0x0148},
+            {0x0200, 0x40D0, 0x3B5F,  0x0152}, {0x01F2, 0x4074, 0x3BBD,  0x015C},
+            {0x01E5, 0x4019, 0x3C1B,  0x0166}, {0x01D9, 0x3FBD, 0x3C79,  0x0171},
+            {0x01CC, 0x3F62, 0x3CD7,  0x017B}, {0x01C0, 0x3F05, 0x3D35,  0x0186},
+            {0x01B4, 0x3EA9, 0x3D92,  0x0191}, {0x01A8, 0x3E4C, 0x3DEF,  0x019C},
+            {0x019C, 0x3DEF, 0x3E4C,  0x01A8}, {0x0191, 0x3D92, 0x3EA9,  0x01B4},
+            {0x0186, 0x3D35, 0x3F05,  0x01C0}, {0x017B, 0x3CD7, 0x3F62,  0x01CC},
+            {0x0171, 0x3C79, 0x3FBD,  0x01D9}, {0x0166, 0x3C1B, 0x4019,  0x01E5},
+            {0x015C, 0x3BBD, 0x4074,  0x01F2}, {0x0152, 0x3B5F, 0x40D0,  0x0200},
+            {0x0148, 0x3B00, 0x412A,  0x020D}, {0x013F, 0x3AA2, 0x4185,  0x021B},
+            {0x0135, 0x3A43, 0x41DF,  0x0229}, {0x012C, 0x39E4, 0x4239,  0x0237},
+            {0x0123, 0x3985, 0x4292,  0x0246}, {0x011B, 0x3926, 0x42EB,  0x0255},
+            {0x0112, 0x38C6, 0x4344,  0x0264}, {0x010A, 0x3867, 0x439C,  0x0273},
+            {0x0101, 0x3807, 0x43F4,  0x0283}, {0x00FA, 0x37A8, 0x444C,  0x0293},
+            {0x00F2, 0x3748, 0x44A3,  0x02A3}, {0x00EA, 0x36E8, 0x44FA,  0x02B4},
+            {0x00E3, 0x3689, 0x4550,  0x02C4}, {0x00DB, 0x3629, 0x45A6,  0x02D6},
+            {0x00D4, 0x35C9, 0x45FC,  0x02E7}, {0x00CD, 0x3569, 0x4651,  0x02F9},
+            {0x00C7, 0x3509, 0x46A6,  0x030B}, {0x00C0, 0x34A9, 0x46FA,  0x031D},
+            {0x00BA, 0x3449, 0x474E,  0x0330}, {0x00B3, 0x33E9, 0x47A1,  0x0343},
+            {0x00AD, 0x3389, 0x47F4,  0x0356}, {0x00A7, 0x3329, 0x4846,  0x036A},
+            {0x00A1, 0x32C9, 0x4898,  0x037E}, {0x009C, 0x3269, 0x48E9,  0x0392},
+            {0x0096, 0x3209, 0x493A,  0x03A7}, {0x0091, 0x31AA, 0x498A,  0x03BC},
+            {0x008C, 0x314A, 0x49D9,  0x03D1}, {0x0087, 0x30EA, 0x4A29,  0x03E7},
+            {0x0082, 0x308B, 0x4A77,  0x03FC}, {0x007D, 0x302B, 0x4AC5,  0x0413},
+            {0x0078, 0x2FCC, 0x4B13,  0x042A}, {0x0074, 0x2F6C, 0x4B5F,  0x0441},
+            {0x006F, 0x2F0D, 0x4BAC,  0x0458}, {0x006B, 0x2EAE, 0x4BF7,  0x0470},
+            {0x0067, 0x2E4F, 0x4C42,  0x0488}, {0x0063, 0x2DF0, 0x4C8D,  0x04A0},
+            {0x005F, 0x2D91, 0x4CD7,  0x04B9}, {0x005B, 0x2D33, 0x4D20,  0x04D2},
+            {0x0057, 0x2CD4, 0x4D68,  0x04EC}, {0x0054, 0x2C76, 0x4DB0,  0x0506},
+            {0x0050, 0x2C18, 0x4DF7,  0x0520}, {0x004D, 0x2BBA, 0x4E3E,  0x053B},
+            {0x0049, 0x2B5C, 0x4E84,  0x0556}, {0x0046, 0x2AFF, 0x4EC9,  0x0572},
+            {0x0043, 0x2AA1, 0x4F0E,  0x058E}, {0x0040, 0x2A44, 0x4F52,  0x05AA},
+            {0x003D, 0x29E7, 0x4F95,  0x05C7}, {0x003A, 0x298B, 0x4FD7,  0x05E4},
+            {0x0038, 0x292E, 0x5019,  0x0601}, {0x0035, 0x28D2, 0x505A,  0x061F},
+            {0x0033, 0x2876, 0x509A,  0x063E}, {0x0030, 0x281A, 0x50DA,  0x065C},
+            {0x002E, 0x27BE, 0x5118,  0x067C}, {0x002C, 0x2763, 0x5156,  0x069B},
+            {0x0029, 0x2708, 0x5194,  0x06BB}, {0x0027, 0x26AD, 0x51D0,  0x06DC},
+            {0x0025, 0x2653, 0x520C,  0x06FD}, {0x0023, 0x25F8, 0x5247,  0x071E},
+            {0x0021, 0x259E, 0x5281,  0x0740}, {0x0020, 0x2545, 0x52BA,  0x0762},
+            {0x001E, 0x24EB, 0x52F3,  0x0784}, {0x001C, 0x2492, 0x532A,  0x07A7},
+            {0x001B, 0x2439, 0x5361,  0x07CB}, {0x0019, 0x23E1, 0x5397,  0x07EF},
+            {0x0018, 0x2389, 0x53CC,  0x0813}, {0x0016, 0x2331, 0x5401,  0x0838},
+            {0x0015, 0x22DA, 0x5434,  0x085D}, {0x0013, 0x2282, 0x5467,  0x0883},
+            {0x0012, 0x222C, 0x5499,  0x08A9}, {0x0011, 0x21D5, 0x54CA,  0x08D0},
+            {0x0010, 0x217F, 0x54FA,  0x08F7}, {0x000F, 0x2129, 0x5529,  0x091E},
+            {0x000E, 0x20D4, 0x5558,  0x0946}, {0x000D, 0x207F, 0x5585,  0x096F},
+            {0x000C, 0x202A, 0x55B2,  0x0998}, {0x000B, 0x1FD6, 0x55DE,  0x09C1},
+            {0x000A, 0x1F82, 0x5609,  0x09EB}, {0x0009, 0x1F2F, 0x5632,  0x0A16},
+            {0x0009, 0x1EDC, 0x565B,  0x0A40}, {0x0008, 0x1E89, 0x5684,  0x0A6C},
+            {0x0007, 0x1E37, 0x56AB,  0x0A98}, {0x0007, 0x1DE5, 0x56D1,  0x0AC4},
+            {0x0006, 0x1D93, 0x56F6,  0x0AF1}, {0x0005, 0x1D42, 0x571B,  0x0B1E},
+            {0x0005, 0x1CF1, 0x573E,  0x0B4C}, {0x0004, 0x1CA1, 0x5761,  0x0B7A},
+            {0x0004, 0x1C51, 0x5782,  0x0BA9}, {0x0003, 0x1C02, 0x57A3,  0x0BD8},
+            {0x0003, 0x1BB3, 0x57C3,  0x0C07}, {0x0003, 0x1B64, 0x57E2,  0x0C38},
+            {0x0002, 0x1B16, 0x57FF,  0x0C68}, {0x0002, 0x1AC8, 0x581C,  0x0C99},
+            {0x0002, 0x1A7B, 0x5838,  0x0CCB}, {0x0001, 0x1A2E, 0x5853,  0x0CFD},
+            {0x0001, 0x19E2, 0x586D,  0x0D30}, {0x0001, 0x1996, 0x5886,  0x0D63},
+            {0x0001, 0x194B, 0x589E,  0x0D97}, {0x0000, 0x1900, 0x58B5,  0x0DCB},
+            {0x0000, 0x18B5, 0x58CB,  0x0E00}, {0x0000, 0x186B, 0x58E0,  0x0E35},
+            {0x0000, 0x1821, 0x58F4,  0x0E6B}, {0x0000, 0x17D8, 0x5907,  0x0EA1},
+            {0x0000, 0x1790, 0x5919,  0x0ED7}, {0x0000, 0x1747, 0x592A,  0x0F0F},
+            {-0x0001, 0x1700, 0x593A, 0x0F46}, {-0x0001, 0x16B9, 0x5949, 0x0F7F},
+            {-0x0001, 0x1672, 0x5958, 0x0FB7}, {-0x0001, 0x162C, 0x5965, 0x0FF1},
+            {-0x0001, 0x15E6, 0x5971, 0x102A}, {-0x0001, 0x15A0, 0x597C, 0x1065},
+            {-0x0001, 0x155C, 0x5986, 0x109F}, {-0x0001, 0x1517, 0x598F, 0x10DB},
+            {-0x0001, 0x14D4, 0x5997, 0x1116}, {-0x0001, 0x1490, 0x599E, 0x1153},
+            {-0x0001, 0x144D, 0x59A4, 0x118F}, {-0x0001, 0x140B, 0x59A9, 0x11CD},
+            {-0x0001, 0x13C9, 0x59AD, 0x120B}, {-0x0001, 0x1388, 0x59B0, 0x1249},
+            {-0x0001, 0x1347, 0x59B2, 0x1288}, {-0x0001, 0x1307, 0x59B3, 0x12C7}
         };
 
         struct Spu2Synth
@@ -512,26 +648,56 @@ namespace ps2x::iop::detail
                 }
             }
 
+            static void stepCoreNoise(Spu2CoreState &core)
+            {
+                static constexpr uint8_t kNoiseAdd[64] = {
+                    1, 0, 0, 1, 0, 1, 1, 0,
+                    1, 0, 0, 1, 0, 1, 1, 0,
+                    1, 0, 0, 1, 0, 1, 1, 0,
+                    1, 0, 0, 1, 0, 1, 1, 0,
+                    0, 1, 1, 0, 1, 0, 0, 1,
+                    0, 1, 1, 0, 1, 0, 0, 1,
+                    0, 1, 1, 0, 1, 0, 0, 1,
+                    0, 1, 1, 0, 1, 0, 0, 1};
+                static constexpr uint16_t kNoiseFreqAdd[5] = {0u, 84u, 140u, 180u, 210u};
+                const uint32_t noiseClk = (core.attr >> 8u) & 0x3Fu;
+                const uint32_t level = (0x8000u >> (noiseClk >> 2u)) << 16u;
+                core.noiseCnt += 0x10000u;
+                core.noiseCnt += kNoiseFreqAdd[noiseClk & 3u];
+                if ((core.noiseCnt & 0xFFFFu) >= kNoiseFreqAdd[4])
+                {
+                    core.noiseCnt += 0x10000u;
+                    core.noiseCnt -= kNoiseFreqAdd[noiseClk & 3u];
+                }
+                if (core.noiseCnt >= level)
+                {
+                    while (core.noiseCnt >= level)
+                        core.noiseCnt -= level;
+                    core.noiseOut = static_cast<uint16_t>((core.noiseOut << 1u) | kNoiseAdd[(core.noiseOut >> 10u) & 63u]);
+                }
+            }
+
             void decodeAdpcmBlock(Spu2Voice &voice, uint32_t halfwordAddr, uint32_t &coreEndx, uint32_t voiceBit, uint32_t coreIdx)
             {
                 static constexpr int32_t kFilter0[5] = {0, 60, 115, 98, 122};
                 static constexpr int32_t kFilter1[5] = {0, 0, -52, -55, -60};
 
-                const Spu2CoreState &core = cores[coreIdx & 1u];
-                if ((core.attr & 0x40u) != 0u &&
-                    ((core.irqAddr & 0xFFFF8u) == (halfwordAddr & 0xFFFF8u)))
+                for (uint32_t ic = 0u; ic < 2u; ++ic)
                 {
-                    triggerIrqa(coreIdx, halfwordAddr, "voice");
+                    const Spu2CoreState &irqCore = cores[ic];
+                    if ((irqCore.attr & 0x40u) != 0u &&
+                        ((irqCore.irqAddr & 0xFFFF8u) == (halfwordAddr & 0xFFFF8u)))
+                    {
+                        triggerIrqa(ic, halfwordAddr, "voice");
+                    }
                 }
 
                 const uint32_t byteAddr = (halfwordAddr * 2u) & (kRamMask & ~0xFu);
                 const uint8_t b0 = ram[byteAddr];
                 const uint8_t flags = ram[byteAddr + 1u];
 
-                int shift = b0 & 0x0Fu;
-                if (shift > 12)
-                    shift = 9;
-                int filter = (b0 >> 4u) & 0x07u;
+                const int32_t rawShift = static_cast<int32_t>(b0 & 0x0Fu) + 16;
+                int filter = (b0 >> 4u) & 0x0Fu;
                 if (filter > 4)
                     filter = 0;
 
@@ -553,8 +719,8 @@ namespace ps2x::iop::detail
                         int32_t nibble = (n == 0) ? (byte & 0x0Fu) : ((byte >> 4u) & 0x0Fu);
                         if (nibble >= 8)
                             nibble -= 16;
-                        int32_t sample = (nibble << 12) >> shift;
-                        sample += (s1 * f0 + s2 * f1 + 32) >> 6;
+                        const int32_t data = static_cast<int32_t>(static_cast<uint32_t>(nibble) << 28u);
+                        int32_t sample = (data >> rawShift) + ((s1 * f0 + s2 * f1 + 32) >> 6);
                         if (sample > 32767)
                             sample = 32767;
                         else if (sample < -32768)
@@ -812,13 +978,13 @@ namespace ps2x::iop::detail
                             break;
                         case 0x4u:
                             voice.lsax = (voice.lsax & 0x0000FFFFu) | ((static_cast<uint32_t>(value) & 0xFu) << 16u);
-                            voice.loopAddr = voice.lsax;
+                            voice.loopAddr = voice.lsax & 0xFFFF8u;
                             voice.lsaxWritten = true;
                             voice.lsaxWrittenSinceLastKon = true;
                             break;
                         case 0x6u:
                             voice.lsax = (voice.lsax & 0x000F0000u) | value;
-                            voice.loopAddr = voice.lsax;
+                            voice.loopAddr = voice.lsax & 0xFFFF8u;
                             voice.lsaxWritten = true;
                             voice.lsaxWrittenSinceLastKon = true;
                             break;
@@ -856,8 +1022,8 @@ namespace ps2x::iop::detail
                             if (voice.lsaxWritten && !voice.lsaxWrittenSinceLastKon)
                                 ++diag.konStaleLsax[c];
                             voice.lastKonSample = diag.totalMixedSamples;
-                            voice.lsaxWrittenSinceLastKon = false;
                         }
+                        voice.lsaxWrittenSinceLastKon = false;
                         if (voice.active && (voice.lastOutL != 0.0f || voice.lastOutR != 0.0f))
                         {
                             voice.declickL += voice.lastOutL;
@@ -867,7 +1033,11 @@ namespace ps2x::iop::detail
                         voice.loopAddr = voice.lsax & 0xFFFF8u;
                         voice.prev1 = 0;
                         voice.prev2 = 0;
-                        voice.prevSample = 0;
+                        voice.hist[0] = 0;
+                        voice.hist[1] = 0;
+                        voice.hist[2] = 0;
+                        voice.hist[3] = 0;
+                        voice.outX = 0;
                         voice.sampleIdx = 28;
                         voice.frac = 0u;
                         voice.envLevel = 1;
@@ -924,6 +1094,18 @@ namespace ps2x::iop::detail
 
                 switch (cOff)
                 {
+                case 0x180u:
+                    core.pmon = (core.pmon & 0xFFFF0000u) | value;
+                    break;
+                case 0x182u:
+                    core.pmon = (core.pmon & 0x0000FFFFu) | ((static_cast<uint32_t>(value) & 0xFFu) << 16u);
+                    break;
+                case 0x184u:
+                    core.non = (core.non & 0xFFFF0000u) | value;
+                    break;
+                case 0x186u:
+                    core.non = (core.non & 0x0000FFFFu) | ((static_cast<uint32_t>(value) & 0xFFu) << 16u);
+                    break;
                 case 0x188u:
                     core.vmixL = (core.vmixL & 0xFFFF0000u) | value;
                     break;
@@ -1065,15 +1247,20 @@ namespace ps2x::iop::detail
                         }
                     }
                 }
-                if ((core.attr & 0x40u) != 0u && dmaHalfwords > 0u)
+                if (dmaHalfwords > 0u)
                 {
-                    const uint32_t irqa = core.irqAddr & 0xFFFFFu;
                     const uint32_t endTsa = startTsa + dmaHalfwords;
-                    const bool hit = (endTsa <= 0x100000u)
-                                         ? (irqa >= startTsa && irqa < endTsa)
-                                         : (irqa >= startTsa || irqa < (endTsa & 0xFFFFFu));
-                    if (hit)
-                        triggerIrqa(coreIdx & 1u, startTsa, "dma");
+                    for (uint32_t ic = 0u; ic < 2u; ++ic)
+                    {
+                        if ((cores[ic].attr & 0x40u) == 0u)
+                            continue;
+                        const uint32_t irqa = cores[ic].irqAddr & 0xFFFFFu;
+                        const bool hit = (endTsa <= 0x100000u)
+                                             ? (irqa >= startTsa && irqa < endTsa)
+                                             : (irqa >= startTsa || irqa < (endTsa & 0xFFFFFu));
+                        if (hit)
+                            triggerIrqa(ic, startTsa, "dma");
+                    }
                 }
                 core.tsa = (core.tsa + dmaHalfwords) & 0xFFFFFu;
                 core.statx |= 0x80u;
@@ -1177,6 +1364,7 @@ namespace ps2x::iop::detail
                         core.mvolStateR.stepSweep();
                         core.masterL = core.mvolStateL.gain;
                         core.masterR = core.mvolStateR.gain;
+                        stepCoreNoise(core);
                         const float mL = core.masterL;
                         const float mR = core.masterR;
                         for (uint32_t v = 0u; v < 24u; ++v)
@@ -1193,18 +1381,26 @@ namespace ps2x::iop::detail
                             }
                             if (!voice.active)
                             {
+                                voice.outX = 0;
                                 voice.lastOutL = 0.0f;
                                 voice.lastOutR = 0.0f;
                                 continue;
                             }
 
-                            const uint32_t step = std::min<uint32_t>(voice.pitch, 0x3FFFu);
+                            uint32_t step = 0u;
+                            if (v > 0u && (core.pmon & (1u << v)) != 0u)
+                            {
+                                const int32_t mod = (static_cast<int32_t>(voice.pitch) * (32768 + core.voices[v - 1u].outX)) >> 15;
+                                step = static_cast<uint32_t>(std::clamp<int32_t>(mod, 0, 0x3FFF));
+                            }
+                            else
+                            {
+                                step = std::min<uint32_t>(voice.pitch, 0x3FFFu);
+                            }
                             voice.frac += step;
                             while (voice.frac >= 0x1000u && voice.active)
                             {
                                 voice.frac -= 0x1000u;
-                                if (voice.sampleIdx < 28)
-                                    voice.prevSample = voice.blockPcm[voice.sampleIdx];
                                 ++voice.sampleIdx;
                                 if (voice.sampleIdx >= 28)
                                 {
@@ -1215,19 +1411,39 @@ namespace ps2x::iop::detail
                                         voice.envLevel = 0;
                                         voice.env = 0.0f;
                                         voice.envPhase = AdsrPhase::Off;
+                                        voice.outX = 0;
                                         break;
                                     }
                                     decodeAdpcmBlock(voice, voice.curAddr, core.endx, 1u << v, c);
                                     voice.sampleIdx = 0;
                                     if (voice.firstBlock)
                                     {
-                                        voice.prevSample = voice.blockPcm[0];
+                                        const int16_t s0 = voice.blockPcm[0];
+                                        voice.hist[0] = s0;
+                                        voice.hist[1] = s0;
+                                        voice.hist[2] = s0;
+                                        voice.hist[3] = s0;
                                         voice.firstBlock = false;
                                     }
+                                    else
+                                    {
+                                        voice.hist[0] = voice.hist[1];
+                                        voice.hist[1] = voice.hist[2];
+                                        voice.hist[2] = voice.hist[3];
+                                        voice.hist[3] = voice.blockPcm[0];
+                                    }
+                                }
+                                else
+                                {
+                                    voice.hist[0] = voice.hist[1];
+                                    voice.hist[1] = voice.hist[2];
+                                    voice.hist[2] = voice.hist[3];
+                                    voice.hist[3] = voice.blockPcm[voice.sampleIdx];
                                 }
                             }
                             if (!voice.active)
                             {
+                                voice.outX = 0;
                                 voice.lastOutL = 0.0f;
                                 voice.lastOutR = 0.0f;
                                 continue;
@@ -1241,6 +1457,7 @@ namespace ps2x::iop::detail
                                     voice.envLevel = 0;
                                     voice.env = 0.0f;
                                     voice.envPhase = AdsrPhase::Off;
+                                    voice.outX = 0;
                                     voice.lastOutL = 0.0f;
                                     voice.lastOutR = 0.0f;
                                     continue;
@@ -1249,7 +1466,11 @@ namespace ps2x::iop::detail
                                 voice.sampleIdx = 0;
                                 if (voice.firstBlock)
                                 {
-                                    voice.prevSample = voice.blockPcm[0];
+                                    const int16_t s0 = voice.blockPcm[0];
+                                    voice.hist[0] = s0;
+                                    voice.hist[1] = s0;
+                                    voice.hist[2] = s0;
+                                    voice.hist[3] = s0;
                                     voice.firstBlock = false;
                                 }
                             }
@@ -1262,16 +1483,28 @@ namespace ps2x::iop::detail
                             stepVoiceEnvelope(voice);
                             if (!voice.active)
                             {
+                                voice.outX = 0;
                                 voice.lastOutL = 0.0f;
                                 voice.lastOutR = 0.0f;
                                 continue;
                             }
 
-                            const float t = static_cast<float>(voice.frac) * (1.0f / 4096.0f);
-                            const float s0 = static_cast<float>(voice.prevSample);
-                            const float s1 = static_cast<float>(voice.blockPcm[voice.sampleIdx]);
-                            const float interp = s0 + (s1 - s0) * t;
-                            const float sample = interp * (1.0f / 32768.0f) * voice.env;
+                            int32_t rawSample = 0;
+                            if ((core.non & (1u << v)) != 0u)
+                            {
+                                rawSample = static_cast<int32_t>(static_cast<int16_t>(core.noiseOut));
+                            }
+                            else
+                            {
+                                const uint32_t phase = (voice.frac >> 4u) & 0xFFu;
+                                rawSample = ((kGaussTable[phase][0] * voice.hist[0]) >> 15) +
+                                            ((kGaussTable[phase][1] * voice.hist[1]) >> 15) +
+                                            ((kGaussTable[phase][2] * voice.hist[2]) >> 15) +
+                                            ((kGaussTable[phase][3] * voice.hist[3]) >> 15);
+                                rawSample = std::clamp<int32_t>(rawSample, -32768, 32767);
+                            }
+                            voice.outX = (rawSample * voice.envLevel) >> 15;
+                            const float sample = static_cast<float>(rawSample) * (1.0f / 32768.0f) * voice.env;
                             const uint32_t vMask = 1u << v;
                             const bool dryL = ((core.vmixL & vMask) != 0u) && ((core.mmix & 0x0800u) != 0u);
                             const bool dryR = ((core.vmixR & vMask) != 0u) && ((core.mmix & 0x0400u) != 0u);
@@ -1290,7 +1523,7 @@ namespace ps2x::iop::detail
                     // C1_AVOLL/R (signed 16-bit Q15), and C1_MVOLL/R, plus linear headroom
                     // scaling and a smooth stereo-linked peak limiter (eliminating 10-30 Hz
                     // memoryless waveshaper pumping on Core 1 music and engine audio).
-                    constexpr float kSpu2HeadroomScale = 0.40f;
+                    constexpr float kSpu2HeadroomScale = 0.35f;
                     constexpr float kLimitThresh = 0.90f;
                     constexpr float kLimitAttack = 0.08f;
                     constexpr float kLimitRelease = 0.0003f;

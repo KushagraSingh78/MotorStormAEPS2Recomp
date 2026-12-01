@@ -3807,6 +3807,10 @@ void PS2Runtime::run()
                 // this is meant to remove. Sleeping rather than spinning while the
                 // guest catches up, and bounded so a stalled guest cannot freeze the
                 // window.
+                static uint64_t s_stallWatchLastTick = 0u;
+                static std::chrono::steady_clock::time_point s_stallWatchSince =
+                    std::chrono::steady_clock::now();
+                static std::chrono::steady_clock::time_point s_stallWatchLastReport{};
                 const auto guestSyncDeadline =
                     std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
                 while (!WindowShouldClose() && !isStopRequested())
@@ -3814,7 +3818,13 @@ void PS2Runtime::run()
                     const auto now = std::chrono::steady_clock::now();
                     const auto remaining = s_nextPresent - now;
                     const bool capElapsed = remaining <= std::chrono::nanoseconds::zero();
-                    const bool freshFrame = msae_perf::guestFrameTick() != s_tickAtLastPresent;
+                    const uint64_t curTick = msae_perf::guestFrameTick();
+                    if (curTick != s_stallWatchLastTick)
+                    {
+                        s_stallWatchLastTick = curTick;
+                        s_stallWatchSince = now;
+                    }
+                    const bool freshFrame = curTick != s_tickAtLastPresent;
                     if (capElapsed && freshFrame)
                         break;
                     if (now >= guestSyncDeadline)
@@ -3822,6 +3832,32 @@ void PS2Runtime::run()
                         if (capElapsed && !freshFrame)
                         {
                             msae_perf::g_guestSyncTimeoutCount.fetch_add(1u, std::memory_order_relaxed);
+                            const double stallSec =
+                                std::chrono::duration<double>(now - s_stallWatchSince).count();
+                            const double sinceReportSec =
+                                (s_stallWatchLastReport == std::chrono::steady_clock::time_point{})
+                                    ? 1e9
+                                    : std::chrono::duration<double>(now - s_stallWatchLastReport).count();
+                            if (stallSec >= 3.0 && sinceReportSec >= 5.0)
+                            {
+                                s_stallWatchLastReport = now;
+                                const uint32_t dbgPc = m_debugPc.load(std::memory_order_relaxed);
+                                const uint32_t dbgRa = m_debugRa.load(std::memory_order_relaxed);
+                                const uint32_t dbgSp = m_debugSp.load(std::memory_order_relaxed);
+                                const size_t activeThreads =
+                                    m_eeScheduler ? m_eeScheduler->snapshot().threads.size() : 0u;
+                                const uint64_t curDma = m_memory.dmaStartCount();
+                                const uint64_t curGif = m_memory.gifCopyCount();
+                                const uint64_t curVif = m_memory.vifWriteCount();
+                                std::fprintf(stderr,
+                                             "[watchdog] guest stall %.1fs: pc=0x%08x ra=0x%08x sp=0x%08x "
+                                             "activeThreads=%zu dma=%llu gif=%llu vif=%llu\n",
+                                             stallSec, dbgPc, dbgRa, dbgSp, activeThreads,
+                                             static_cast<unsigned long long>(curDma),
+                                             static_cast<unsigned long long>(curGif),
+                                             static_cast<unsigned long long>(curVif));
+                                std::fflush(stderr);
+                            }
                         }
                         break;
                     }
