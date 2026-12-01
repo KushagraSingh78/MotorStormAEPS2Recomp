@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_gl_backend.h"
+#include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
@@ -1132,6 +1133,15 @@ struct GSGlBackend::Impl
     using RawGifCallback = void (*)(void *ctx, uint8_t kind, const uint8_t *data, uint32_t sizeBytes, uint32_t u0, uint32_t u1);
     RawGifCallback rawGifCallback = nullptr;
     void *rawGifCallbackCtx = nullptr;
+    msae_gs::DirectTriStripFrontendFn directTriStripFrontend;
+    const GS *registeredGs = nullptr;
+    std::atomic<bool> directVboAsyncTestMode{false};
+    std::atomic<uint64_t> directVboSubmissions{0ull};
+    std::atomic<uint64_t> directVboAsyncEnqueues{0ull};
+    std::atomic<uint64_t> directVboSyncSubmits{0ull};
+    std::atomic<uint64_t> directVboVertices{0ull};
+    std::atomic<uint64_t> directVboTriangles{0ull};
+    std::atomic<uint64_t> directVboFallbacks{0ull};
     bool inRenderThreadRawGifDrain = false;
     std::atomic<uint64_t> asyncRingWaitNs{0ull};
     std::atomic<uint64_t> asyncDrainWaitNs{0ull};
@@ -1387,8 +1397,105 @@ struct GSGlBackend::Impl
         }
     }
 
+    static std::mutex &gsRegistryMutex()
+    {
+        static std::mutex m;
+        return m;
+    }
+
+    static std::unordered_map<const GS *, Impl *> &gsRegistryMap()
+    {
+        static std::unordered_map<const GS *, Impl *> map;
+        return map;
+    }
+
+    static std::atomic<const GS *> &fastGsKey()
+    {
+        static std::atomic<const GS *> k{nullptr};
+        return k;
+    }
+
+    static std::atomic<Impl *> &fastGsImpl()
+    {
+        static std::atomic<Impl *> p{nullptr};
+        return p;
+    }
+
+    static void registerGlImplForGs(const GS *gs, Impl *impl)
+    {
+        std::lock_guard<std::mutex> lock(gsRegistryMutex());
+        if (impl->registeredGs && impl->registeredGs != gs)
+        {
+            auto &m = gsRegistryMap();
+            auto it = m.find(impl->registeredGs);
+            if (it != m.end() && it->second == impl)
+                m.erase(it);
+            if (fastGsKey().load(std::memory_order_relaxed) == impl->registeredGs)
+            {
+                fastGsKey().store(nullptr, std::memory_order_release);
+                fastGsImpl().store(nullptr, std::memory_order_release);
+            }
+        }
+        impl->registeredGs = gs;
+        if (gs)
+        {
+            gsRegistryMap()[gs] = impl;
+            if (gsRegistryMap().size() == 1u)
+            {
+                fastGsImpl().store(impl, std::memory_order_release);
+                fastGsKey().store(gs, std::memory_order_release);
+            }
+            else
+            {
+                fastGsKey().store(nullptr, std::memory_order_release);
+                fastGsImpl().store(nullptr, std::memory_order_release);
+            }
+        }
+    }
+
+    static void unregisterGlImplForGs(Impl *impl)
+    {
+        std::lock_guard<std::mutex> lock(gsRegistryMutex());
+        if (!impl->registeredGs)
+            return;
+        auto &m = gsRegistryMap();
+        auto it = m.find(impl->registeredGs);
+        if (it != m.end() && it->second == impl)
+            m.erase(it);
+        if (fastGsKey().load(std::memory_order_relaxed) == impl->registeredGs ||
+            fastGsImpl().load(std::memory_order_relaxed) == impl)
+        {
+            fastGsKey().store(nullptr, std::memory_order_release);
+            fastGsImpl().store(nullptr, std::memory_order_release);
+        }
+        impl->registeredGs = nullptr;
+        if (m.size() == 1u)
+        {
+            auto only = m.begin();
+            fastGsImpl().store(only->second, std::memory_order_release);
+            fastGsKey().store(only->first, std::memory_order_release);
+        }
+    }
+
+    static Impl *lookupGlImplForGs(const GS *gs)
+    {
+        if (!gs)
+            return nullptr;
+        if (fastGsKey().load(std::memory_order_acquire) == gs)
+        {
+            Impl *cached = fastGsImpl().load(std::memory_order_acquire);
+            if (cached)
+                return cached;
+        }
+        std::lock_guard<std::mutex> lock(gsRegistryMutex());
+        auto &m = gsRegistryMap();
+        auto it = m.find(gs);
+        return (it != m.end()) ? it->second : nullptr;
+    }
+
     ~Impl()
     {
+        unregisterGlImplForGs(this);
         shuttingDown.store(true, std::memory_order_release);
         if (glInitialized.load(std::memory_order_acquire))
         {
@@ -1605,10 +1712,16 @@ struct GSGlBackend::Impl
         return !shuttingDown.load(std::memory_order_relaxed);
     }
 
+    bool isAsyncRawGifRingReady() const noexcept
+    {
+        return glInitialized.load(std::memory_order_acquire) ||
+               directVboAsyncTestMode.load(std::memory_order_acquire);
+    }
+
     bool TryEnqueueRawGif(const uint8_t *data, uint32_t sizeBytes)
     {
         if (!data || sizeBytes == 0u || sizeBytes > (kRawGifByteRingCapacity / 4u) ||
-            !rawGifCallback || !glInitialized.load(std::memory_order_acquire) ||
+            !rawGifCallback || !isAsyncRawGifRingReady() ||
             shuttingDown.load(std::memory_order_relaxed))
         {
             return false;
@@ -1634,6 +1747,49 @@ struct GSGlBackend::Impl
         return true;
     }
 
+    bool TryEnqueueRawGifDirectTriStrip(const msae_gs::DirectTriStripHeader &hdr,
+                                        const msae_gs::DirectStripVertex *verts)
+    {
+        if (!verts || hdr.vertexCount == 0u || !directTriStripFrontend ||
+            !isAsyncRawGifRingReady() ||
+            shuttingDown.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        const uint64_t vtxBytes64 = static_cast<uint64_t>(hdr.vertexCount) * sizeof(msae_gs::DirectStripVertex);
+        const uint64_t payloadBytes64 = 16ull + vtxBytes64;
+        if (payloadBytes64 > (kRawGifByteRingCapacity / 4u))
+            return false;
+        const uint32_t totalBytes = static_cast<uint32_t>(payloadBytes64);
+
+        const uint64_t dw = rawGifDescWrite.load(std::memory_order_relaxed);
+        if (!waitRawGifDescSpace(dw))
+            return false;
+
+        const uint64_t bw = rawGifByteWrite.load(std::memory_order_relaxed);
+        const size_t off = static_cast<size_t>(bw & kRawGifByteRingMask);
+        // Ensure 16-byte alignment for DirectStripVertex array inside the ring buffer.
+        const size_t alignPad = (off & 15u) ? (16u - (off & 15u)) : 0u;
+        const size_t alignedOff = off + alignPad;
+        const size_t wrapPad = (alignedOff + totalBytes > kRawGifByteRingCapacity)
+                                   ? (kRawGifByteRingCapacity - off)
+                                   : alignPad;
+        const uint64_t totalNeed = wrapPad + totalBytes;
+        if (!waitRawGifByteSpace(bw, totalNeed))
+            return false;
+
+        const uint64_t byteOffset = bw + wrapPad;
+        uint8_t *dst = rawGifByteRing.data() + (byteOffset & kRawGifByteRingMask);
+        std::memcpy(dst, &hdr, sizeof(hdr));
+        std::memset(dst + sizeof(hdr), 0, 16u - sizeof(hdr));
+        std::memcpy(dst + 16u, verts, static_cast<size_t>(vtxBytes64));
+        rawGifByteWrite.store(byteOffset + totalBytes, std::memory_order_release);
+
+        rawGifDescRing[dw & kRawGifDescRingMask] = RawGifDesc{byteOffset, totalBytes, static_cast<uint32_t>(totalNeed), 0u, 0u, 4u};
+        rawGifDescWrite.store(dw + 1ull, std::memory_order_release);
+        return true;
+    }
+
     bool TryEnqueueRawGifNativeUpload(uint64_t bitbltbuf,
                                       uint64_t trxpos,
                                       uint64_t trxreg,
@@ -1642,7 +1798,7 @@ struct GSGlBackend::Impl
                                       uint32_t sizeBytes)
     {
         if (!data || sizeBytes == 0u || !rawGifCallback ||
-            !glInitialized.load(std::memory_order_acquire) ||
+            !isAsyncRawGifRingReady() ||
             shuttingDown.load(std::memory_order_relaxed))
         {
             return false;
@@ -1677,7 +1833,7 @@ struct GSGlBackend::Impl
 
     bool TryEnqueueRawGifClear(uint8_t kind, uint32_t u0, uint32_t u1)
     {
-        if (kind == 0u || !rawGifCallback || !glInitialized.load(std::memory_order_acquire) ||
+        if (kind == 0u || !rawGifCallback || !isAsyncRawGifRingReady() ||
             shuttingDown.load(std::memory_order_relaxed))
         {
             return false;
@@ -1694,7 +1850,7 @@ struct GSGlBackend::Impl
 
     void DrainRawGifOnRenderThread(uint64_t maxDescWrite = UINT64_MAX, bool flushAtTarget = true)
     {
-        if (inRenderThreadRawGifDrain || !rawGifCallback)
+        if (inRenderThreadRawGifDrain || (!rawGifCallback && !directTriStripFrontend))
             return;
 
         uint64_t r = rawGifDescRead.load(std::memory_order_relaxed);
@@ -1715,21 +1871,39 @@ struct GSGlBackend::Impl
         } guard{inRenderThreadRawGifDrain};
         inRenderThreadRawGifDrain = true;
 
+        const bool hasGl = glInitialized.load(std::memory_order_acquire);
         uint64_t br = rawGifByteRead.load(std::memory_order_relaxed);
         uint64_t drained = 0ull;
         while (r < targetW && !shuttingDown.load(std::memory_order_relaxed))
         {
             const RawGifDesc desc = rawGifDescRing[r & kRawGifDescRingMask];
-            const bool hasPayload = (desc.kind == 0u || desc.kind == 3u);
-            if (hasPayload)
+            if (desc.kind == 4u)
             {
                 const uint8_t *ptr = rawGifByteRing.data() + (desc.byteOffset & kRawGifByteRingMask);
-                rawGifCallback(rawGifCallbackCtx, desc.kind, ptr, desc.sizeBytes, desc.u0, desc.u1);
+                if (directTriStripFrontend && desc.sizeBytes >= 16u)
+                {
+                    msae_gs::DirectTriStripHeader hdr{};
+                    std::memcpy(&hdr, ptr, sizeof(hdr));
+                    const uint64_t needBytes = 16ull + static_cast<uint64_t>(hdr.vertexCount) * sizeof(msae_gs::DirectStripVertex);
+                    if (hdr.vertexCount > 0u && needBytes <= desc.sizeBytes)
+                    {
+                        const auto *verts = reinterpret_cast<const msae_gs::DirectStripVertex *>(ptr + 16u);
+                        (void)directTriStripFrontend(hdr, verts, /*fromAsyncDrain=*/true);
+                    }
+                }
+                br += desc.paddedBytes;
+            }
+            else if (desc.kind == 0u || desc.kind == 3u)
+            {
+                const uint8_t *ptr = rawGifByteRing.data() + (desc.byteOffset & kRawGifByteRingMask);
+                if (rawGifCallback)
+                    rawGifCallback(rawGifCallbackCtx, desc.kind, ptr, desc.sizeBytes, desc.u0, desc.u1);
                 br += desc.paddedBytes;
             }
             else
             {
-                rawGifCallback(rawGifCallbackCtx, desc.kind, nullptr, 0u, desc.u0, desc.u1);
+                if (rawGifCallback)
+                    rawGifCallback(rawGifCallbackCtx, desc.kind, nullptr, 0u, desc.u0, desc.u1);
             }
             ++r;
             ++drained;
@@ -1740,7 +1914,7 @@ struct GSGlBackend::Impl
                 (stateWrite.load(std::memory_order_relaxed) - stateRead.load(std::memory_order_relaxed)) >= (kStateRingCapacity / 2u))
             {
                 FlushOpenDraw();
-                DrainCommands(true);
+                DrainCommands(hasGl);
             }
 
             if ((drained & 63ull) == 0ull && r < targetW)
@@ -1753,7 +1927,11 @@ struct GSGlBackend::Impl
         // If this reached targetW (and either caller asked to flush or queue is empty),
         // flush openDraw BEFORE advancing rawGifDescRead so WaitForRawGifDrain() never races.
         if (r == targetW && (flushAtTarget || r == rawGifDescWrite.load(std::memory_order_acquire)))
+        {
             FlushOpenDraw();
+            if (!hasGl)
+                DrainCommands(false);
+        }
 
         rawGifByteRead.store(br, std::memory_order_release);
         rawGifDescRead.store(r, std::memory_order_release);
@@ -1767,7 +1945,7 @@ struct GSGlBackend::Impl
 
     void WaitForRawGifDrain(uint32_t siteId = 0u)
     {
-        if (!glInitialized.load(std::memory_order_acquire))
+        if (!isAsyncRawGifRingReady())
             return;
         const uint64_t target = rawGifDescWrite.load(std::memory_order_acquire);
         if (rawGifDescRead.load(std::memory_order_acquire) >= target)
@@ -3627,7 +3805,7 @@ struct GSGlBackend::Impl
         // every load, which forced one 256x1 re-upload per draw.
         const uint64_t contentHash = computeClutContentHash(k, fourBit, count, sixteenBit, clutBase, eightBitCsm1);
 
-        const ClutKey ckey{contentHash, k.cpsm, k.csm, k.csa, fourBit ? 1u : 0u, k.ta0, k.ta1, k.aem};
+        const ClutKey ckey{contentHash, k.cpsm, k.csm, k.csa, static_cast<uint8_t>(fourBit ? 1u : 0u), k.ta0, k.ta1, k.aem};
         auto idxIt = clutCacheIndex.find(ckey);
         if (idxIt != clutCacheIndex.end())
         {
@@ -6364,5 +6542,405 @@ namespace msae_gs
             msae_perf::recordGsDraw(ms, static_cast<uint32_t>(primType), 0u);
         }
         return true;
+    }
+
+    namespace
+    {
+        inline bool isAsyncGifEnabledInGl()
+        {
+            static const bool enabled = []()
+            {
+                const char *env = std::getenv("MSAE_ASYNC_GIF");
+                return !env || std::atoi(env) != 0;
+            }();
+            return enabled;
+        }
+    } // namespace
+
+    void glRegisterDirectTriStripFrontend(GSRasterBackend *backend,
+                                          const GS *gs,
+                                          DirectTriStripFrontendFn fn)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (!impl)
+            return;
+        impl->directTriStripFrontend = std::move(fn);
+        GSGlBackend::Impl::registerGlImplForGs(gs, impl);
+    }
+
+    bool glTrySubmitDirectTriStripFromVu1(GS *gs,
+                                          const DirectTriStripHeader &hdr,
+                                          const DirectStripVertex *verts)
+    {
+        if (!gs || !verts || hdr.vertexCount == 0u)
+            return false;
+        auto *impl = GSGlBackend::Impl::lookupGlImplForGs(gs);
+        if (!impl || !impl->directTriStripFrontend ||
+            impl->shuttingDown.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        if (!gs->isDebugHistoryPaused())
+        {
+            impl->directVboFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
+
+        const bool useAsyncRing = isAsyncGifEnabledInGl() && impl->isAsyncRawGifRingReady();
+        if (useAsyncRing && impl->TryEnqueueRawGifDirectTriStrip(hdr, verts))
+        {
+            impl->directVboSubmissions.fetch_add(1ull, std::memory_order_relaxed);
+            impl->directVboAsyncEnqueues.fetch_add(1ull, std::memory_order_relaxed);
+            impl->directVboVertices.fetch_add(hdr.vertexCount, std::memory_order_relaxed);
+            return true;
+        }
+
+        if (impl->directTriStripFrontend(hdr, verts, /*fromAsyncDrain=*/false))
+        {
+            impl->directVboSubmissions.fetch_add(1ull, std::memory_order_relaxed);
+            impl->directVboSyncSubmits.fetch_add(1ull, std::memory_order_relaxed);
+            impl->directVboVertices.fetch_add(hdr.vertexCount, std::memory_order_relaxed);
+            return true;
+        }
+
+        impl->directVboFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+
+    bool glSubmitDirectTriStrip(GSRasterBackend *backend,
+                                const GSDrawState &state,
+                                const DirectStripVertex *verts,
+                                uint32_t vertexCount,
+                                bool isXyzf2,
+                                GSVertex *vtxQueue,
+                                int &vtxCount,
+                                int &vtxIndex,
+                                float &curS,
+                                float &curT,
+                                float &curQ,
+                                uint8_t &curR,
+                                uint8_t &curG,
+                                uint8_t &curB,
+                                uint8_t &curA,
+                                uint16_t curU,
+                                uint16_t curV,
+                                uint8_t curFog)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent() || !verts || !vtxQueue)
+            return false;
+
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (!impl)
+            return false;
+
+        const bool perfOn = msae_perf::enabled();
+        const auto perfT0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        static const bool diagOn = msae_perf::enabled();
+
+        const GSContext &ctx = state.context;
+        const uint8_t primType = state.prim.type;
+        const bool ztstZero = (((ctx.test >> 17u) & 3u) == 0u);
+        const bool zWriteActive = !ztstZero && !ctx.zbuf.zmask;
+        const bool fbmskCull = (ctx.frame.fbmsk == 0xFFFFFFFFu && !zWriteActive);
+        const bool cullAll = ztstZero || fbmskCull;
+
+        const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
+        const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
+        const float scX0 = static_cast<float>(ctx.scissor.x0);
+        const float scX1 = static_cast<float>(ctx.scissor.x1);
+        const float scY0 = static_cast<float>(ctx.scissor.y0);
+        const float scY1 = static_cast<float>(ctx.scissor.y1);
+        const uint8_t zpsm = ctx.zbuf.psm;
+        const bool fst = state.prim.fst;
+        const bool iip = state.prim.iip;
+
+        thread_local std::vector<GlVertex> stripVerts;
+        stripVerts.clear();
+        if (!cullAll && vertexCount > 0u)
+            stripVerts.reserve(static_cast<size_t>(vertexCount) * 3u);
+
+        uint64_t localBatches = 0ull;
+        uint64_t localZtst = 0ull;
+        uint64_t localFbmsk = 0ull;
+        uint64_t localScissor = 0ull;
+        uint64_t localDegen = 0ull;
+        uint64_t localKept = 0ull;
+
+        auto toGlVert = [&](const GSVertex &src, const GSVertex &colorSrc, float fx, float fy) noexcept -> GlVertex
+        {
+            GlVertex gv{};
+            gv.x = fx;
+            gv.y = fy;
+            gv.z = normalizeZ(src.z, zpsm);
+            if (fst)
+            {
+                gv.s = static_cast<float>(src.u) * (1.0f / 16.0f);
+                gv.t = static_cast<float>(src.v) * (1.0f / 16.0f);
+                gv.q = 1.0f;
+            }
+            else
+            {
+                gv.s = src.s;
+                gv.t = src.t;
+                gv.q = src.q;
+            }
+            gv.r = colorSrc.r;
+            gv.g = colorSrc.g;
+            gv.b = colorSrc.b;
+            gv.a = colorSrc.a;
+            gv.fog = src.fog;
+            return gv;
+        };
+
+        for (uint32_t i = 0u; i < vertexCount; ++i)
+        {
+            const DirectStripVertex &dv = verts[i];
+            curS = dv.s;
+            curT = dv.t;
+            curQ = (dv.q == 0.0f) ? 1.0f : dv.q;
+            curR = dv.r;
+            curG = dv.g;
+            curB = dv.b;
+            curA = dv.a;
+
+            const uint8_t vfog = isXyzf2 ? dv.fog : curFog;
+            const bool drawing = (dv.adc == 0u);
+
+            GSVertex &vtx = vtxQueue[vtxCount];
+            vtx.x = dv.x;
+            vtx.y = dv.y;
+            vtx.z = static_cast<float>(dv.z);
+            vtx.r = curR;
+            vtx.g = curG;
+            vtx.b = curB;
+            vtx.a = curA;
+            vtx.q = curQ;
+            vtx.s = curS;
+            vtx.t = curT;
+            vtx.u = curU;
+            vtx.v = curV;
+            vtx.fog = vfog;
+
+            ++vtxCount;
+            ++vtxIndex;
+            if (vtxCount >= 3)
+            {
+                if (drawing)
+                {
+                    ++localBatches;
+                    if (ztstZero)
+                    {
+                        ++localZtst;
+                    }
+                    else if (fbmskCull)
+                    {
+                        ++localFbmsk;
+                    }
+                    else
+                    {
+                        const float fx0 = vtxQueue[0].x - ofx;
+                        const float fy0 = vtxQueue[0].y - ofy;
+                        const float fx1 = vtxQueue[1].x - ofx;
+                        const float fy1 = vtxQueue[1].y - ofy;
+                        const float fx2 = vtxQueue[2].x - ofx;
+                        const float fy2 = vtxQueue[2].y - ofy;
+                        const float minX = std::min({fx0, fx1, fx2});
+                        const float maxX = std::max({fx0, fx1, fx2});
+                        const float minY = std::min({fy0, fy1, fy2});
+                        const float maxY = std::max({fy0, fy1, fy2});
+                        if (maxX < scX0 || minX > scX1 || maxY < scY0 || minY > scY1)
+                        {
+                            ++localScissor;
+                        }
+                        else
+                        {
+                            const float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
+                            if (std::fabs(denom) < 0.001f)
+                            {
+                                ++localDegen;
+                            }
+                            else
+                            {
+                                ++localKept;
+                                const GSVertex &cSrc = iip ? vtxQueue[0] : vtxQueue[2];
+                                stripVerts.push_back(toGlVert(vtxQueue[0], iip ? vtxQueue[0] : cSrc, fx0, fy0));
+                                stripVerts.push_back(toGlVert(vtxQueue[1], iip ? vtxQueue[1] : cSrc, fx1, fy1));
+                                stripVerts.push_back(toGlVert(vtxQueue[2], vtxQueue[2], fx2, fy2));
+                            }
+                        }
+                    }
+                }
+
+                if (primType == GS_PRIM_TRIANGLE)
+                {
+                    vtxCount = 0;
+                }
+                else if (primType == GS_PRIM_TRISTRIP)
+                {
+                    vtxQueue[0] = vtxQueue[1];
+                    vtxQueue[1] = vtxQueue[2];
+                    vtxCount = 2;
+                }
+                else
+                {
+                    vtxQueue[1] = vtxQueue[2];
+                    vtxCount = 2;
+                }
+            }
+        }
+
+        if (localKept > 0ull)
+            impl->directVboTriangles.fetch_add(localKept, std::memory_order_relaxed);
+
+        if (diagOn && localBatches > 0ull)
+        {
+            impl->dgSubmitBatches.fetch_add(localBatches, std::memory_order_relaxed);
+            if (localZtst) impl->dgCullZtst.fetch_add(localZtst, std::memory_order_relaxed);
+            if (localFbmsk) impl->dgCullFbmsk.fetch_add(localFbmsk, std::memory_order_relaxed);
+            if (localScissor) impl->dgCullScissor.fetch_add(localScissor, std::memory_order_relaxed);
+            if (localDegen) impl->dgCullDegen.fetch_add(localDegen, std::memory_order_relaxed);
+            if (localKept) impl->dgKeptPrims.fetch_add(localKept, std::memory_order_relaxed);
+        }
+
+        if (stripVerts.empty())
+            return true;
+
+        if (impl->producerClutDirty && state.prim.tme && isIndexedPsm(ctx.tex0.psm))
+        {
+            const GSTex0Reg &pt = impl->producerPendingClutTex0;
+            const GSTexClutReg &pc = impl->producerPendingTexclut;
+            const uint8_t fourBit = isFourBitIndexedPsm(pt.psm) ? 1u : 0u;
+            const uint32_t texclutPacked = static_cast<uint32_t>(pc.cbw) |
+                                           (static_cast<uint32_t>(pc.cou) << 6u) |
+                                           (static_cast<uint32_t>(pc.cov) << 12u);
+            const bool changed =
+                impl->producerLastEmittedCbp != pt.cbp ||
+                impl->producerLastEmittedCpsm != pt.cpsm ||
+                impl->producerLastEmittedCsm != pt.csm ||
+                impl->producerLastEmittedCsa != pt.csa ||
+                impl->producerLastEmittedFourBit != fourBit ||
+                impl->producerLastEmittedTexclut != texclutPacked ||
+                impl->producerLastEmittedClutEpoch != impl->producerClutVramEpoch;
+            if (changed)
+            {
+                impl->FlushOpenDraw();
+                GlCmd cmd{};
+                cmd.type = GlCmdType::LoadClut;
+                cmd.payload.clut.tex0 = pt;
+                cmd.payload.clut.texclut = pc;
+                impl->PublishCmd(cmd);
+                if (!impl->glInitialized.load(std::memory_order_acquire))
+                    impl->DrainOnProducerIfNoGl();
+                impl->producerLastEmittedCbp = pt.cbp;
+                impl->producerLastEmittedCpsm = pt.cpsm;
+                impl->producerLastEmittedCsm = pt.csm;
+                impl->producerLastEmittedCsa = pt.csa;
+                impl->producerLastEmittedFourBit = fourBit;
+                impl->producerLastEmittedTexclut = texclutPacked;
+                impl->producerLastEmittedClutEpoch = impl->producerClutVramEpoch;
+            }
+            impl->producerClutDirty = false;
+        }
+
+        const GlDrawKey key = makeDrawKey(state);
+        const bool allowCoalesce = (key.abe == 0u) || GSGlBackend::Impl::isHardwareBlendSupported(key.abe, key.alpha, key.pabe);
+        const GlVertex *srcVerts = stripVerts.data();
+        uint32_t remaining = static_cast<uint32_t>(stripVerts.size());
+        uint32_t srcOffset = 0u;
+        while (remaining > 0u)
+        {
+            if (impl->openDrawValid &&
+                !(allowCoalesce && impl->openDrawState == key && impl->openDrawVtxCount < kMaxCoalescedVerts))
+            {
+                impl->FlushOpenDraw();
+            }
+
+            const uint32_t availInOpen = impl->openDrawValid
+                                             ? (kMaxCoalescedVerts - impl->openDrawVtxCount)
+                                             : kMaxCoalescedVerts;
+            const uint32_t chunk = std::min(remaining, availInOpen);
+            const uint64_t vtxStart = impl->AllocContiguousVertices(chunk);
+            std::memcpy(impl->vtxRing.data() + (vtxStart & kVtxRingMask),
+                        srcVerts + srcOffset,
+                        static_cast<size_t>(chunk) * sizeof(GlVertex));
+
+            if (impl->openDrawValid &&
+                vtxStart == impl->openDrawVtxStart + impl->openDrawVtxCount)
+            {
+                impl->openDrawVtxCount += chunk;
+            }
+            else
+            {
+                if (impl->openDrawValid)
+                    impl->FlushOpenDraw();
+                impl->openDrawValid = true;
+                impl->openDrawState = key;
+                impl->openDrawVtxStart = vtxStart;
+                impl->openDrawVtxCount = chunk;
+            }
+            if (!allowCoalesce)
+                impl->FlushOpenDraw();
+
+            srcOffset += chunk;
+            remaining -= chunk;
+        }
+
+        if (perfOn && !impl->inRenderThreadRawGifDrain)
+        {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - perfT0).count();
+            msae_perf::recordGsDraw(ms, static_cast<uint32_t>(primType), 0u);
+        }
+        return true;
+    }
+
+    void glGetDirectVboStats(GSRasterBackend *backend, DirectVboStats &outStats)
+    {
+        outStats = {};
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (!impl)
+            return;
+        outStats.submissions = impl->directVboSubmissions.load(std::memory_order_acquire);
+        outStats.asyncEnqueues = impl->directVboAsyncEnqueues.load(std::memory_order_acquire);
+        outStats.syncSubmits = impl->directVboSyncSubmits.load(std::memory_order_acquire);
+        outStats.verticesSubmitted = impl->directVboVertices.load(std::memory_order_acquire);
+        outStats.trianglesEmitted = impl->directVboTriangles.load(std::memory_order_acquire);
+        outStats.fallbacks = impl->directVboFallbacks.load(std::memory_order_acquire);
+    }
+
+    void glResetDirectVboStats(GSRasterBackend *backend)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (!impl)
+            return;
+        impl->directVboSubmissions.store(0ull, std::memory_order_release);
+        impl->directVboAsyncEnqueues.store(0ull, std::memory_order_release);
+        impl->directVboSyncSubmits.store(0ull, std::memory_order_release);
+        impl->directVboVertices.store(0ull, std::memory_order_release);
+        impl->directVboTriangles.store(0ull, std::memory_order_release);
+        impl->directVboFallbacks.store(0ull, std::memory_order_release);
+    }
+
+    void glSetDirectVboAsyncTestMode(GSRasterBackend *backend, bool enabled)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (impl)
+            impl->directVboAsyncTestMode.store(enabled, std::memory_order_release);
+    }
+
+    void glDrainDirectVboAsyncTest(GSRasterBackend *backend)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (impl)
+            impl->DrainRawGifOnRenderThread();
     }
 } // namespace msae_gs

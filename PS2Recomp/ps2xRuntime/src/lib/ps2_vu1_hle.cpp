@@ -1,6 +1,7 @@
 #include "runtime/ps2_vu1_hle.h"
 
 #include "ps2_runtime.h"
+#include "runtime/gs/gs_gl_backend.h"
 #include "runtime/ps2_vu1.h"
 
 #include <atomic>
@@ -172,10 +173,8 @@ namespace ps2_vu1_hle
         uint32_t stagedPrimOf(const uint8_t *vu1Data, uint32_t top)
         {
             const uint64_t tag = static_cast<uint64_t>(readWord(vu1Data, top, 0u)) |
-                                 (static_cast<uint64_t>(readWord(vu1Data, top, 1u)) << 32u) |
-                                 (static_cast<uint64_t>(readWord(vu1Data, top, 2u)) << 64u) |
-                                 (static_cast<uint64_t>(readWord(vu1Data, top, 3u)) << 96u);
-            return static_cast<uint32_t>((tag >> 47) & 0x7FFu);
+                                 (static_cast<uint64_t>(readWord(vu1Data, top, 1u)) << 32u);
+            return static_cast<uint32_t>((tag >> 47u) & 0x7FFu);
         }
 
         // XGKICK ring cursor: 0x1c28/0x1f60 read ILW.x/ILW.y vi02/vi03, 32(vi00).
@@ -1486,7 +1485,7 @@ namespace ps2_vu1_hle
                 vf[18] = g58;
             }
 
-            // ---- 0x1cc8 BAL 0x09a0: position + fog + GS ring pack ----
+            // ---- 0x1cc8 BAL 0x09a0: position + fog + GS ring pack (or Direct VBO pack) ----
             const uint32_t ringA = readU16(vuData, 32u, 0u) & 0x3FFu;
             const __m128 c0 = clampFltMax(vf[1]);
             const __m128 c1 = clampFltMax(vf[2]);
@@ -1516,87 +1515,198 @@ namespace ps2_vu1_hle
             }
             const __m128 stZAndW = _mm_set_ps(vf11W, 1.0f, 0.0f, 0.0f);
 
-            int32_t lastAdcWord = 0;
-            int32_t lastPosW = 0;
-            for (uint32_t k = 0u; k < count; ++k)
+            constexpr uint32_t kMaxDirectVerts = 64u;
+            msae_gs::DirectTriStripHeader directHdr{};
+            msae_gs::DirectStripVertex directVerts[kMaxDirectVerts];
+            uint32_t directAdcWords[kMaxDirectVerts];
+            bool directMode = false;
+            if (ctx.directTriStrip != nullptr && count >= 3u && count <= kMaxDirectVerts)
             {
-                const __m128 pos = loadQ(vuData, top + 2u + k);
-                const __m128 uv = loadQ(vuData, top + 130u + k);
-                const __m128 rgba = loadQ(vuData, top + 66u + k);
-
-                const __m128 px = clampFltMax(_mm_shuffle_ps(pos, pos, 0x00));
-                const __m128 py = clampFltMax(_mm_shuffle_ps(pos, pos, 0x55));
-                const __m128 pz = clampFltMax(_mm_shuffle_ps(pos, pos, 0xAA));
-
-                __m128 clipV;
-                if (k == 0u)
+                const uint32_t tagOff = ((top + 1u) & 0x3FFu) * 16u;
+                uint64_t tagLo = 0ull, tagHi = 0ull;
+                std::memcpy(&tagLo, vuData + tagOff, 8u);
+                std::memcpy(&tagHi, vuData + tagOff + 8u, 8u);
+                const uint32_t tagNloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+                const bool tagEop = ((tagLo >> 15u) & 1u) != 0u;
+                const bool tagPre = ((tagLo >> 46u) & 1u) != 0u;
+                const uint16_t tagPrim = static_cast<uint16_t>((tagLo >> 47u) & 0x7FFu);
+                const uint32_t tagFlg = static_cast<uint32_t>((tagLo >> 58u) & 0x3u);
+                const uint32_t tagNreg = static_cast<uint32_t>((tagLo >> 60u) & 0xFu);
+                const uint32_t r0 = static_cast<uint32_t>(tagHi & 0xFu);
+                const uint32_t r1 = static_cast<uint32_t>((tagHi >> 4u) & 0xFu);
+                const uint32_t r2 = static_cast<uint32_t>((tagHi >> 8u) & 0xFu);
+                const uint32_t primType = tagPrim & 0x7u;
+                const bool primOk = !tagPre || (primType == 3u || primType == 4u || primType == 5u);
+                if (tagNloop == count && tagEop && tagFlg == 0u && tagNreg == 3u &&
+                    r0 == 0x02u && r1 == 0x01u && (r2 == 0x04u || r2 == 0x05u) && primOk)
                 {
-                    // 0x09b8..0x09d0: ACC = vf04 + vf01*x + vf02*y + vf03*z
-                    __m128 a = _mm_mul_ps(c3, ones);
-                    a = _mm_add_ps(_mm_mul_ps(c0, px), a);
-                    a = _mm_add_ps(_mm_mul_ps(c1, py), a);
-                    clipV = _mm_add_ps(_mm_mul_ps(c2, pz), a);
+                    directMode = true;
+                    directHdr.vertexCount = count;
+                    directHdr.primReg = tagPrim;
+                    directHdr.pre = tagPre ? 1u : 0u;
+                    directHdr.isXyzf2 = (r2 == 0x04u) ? 1u : 0u;
                 }
-                else
-                {
-                    // 0x0a08..0x0a40: ACC = vf01*x + vf02*y + vf03*z + vf04
-                    __m128 a = _mm_mul_ps(c0, px);
-                    a = _mm_add_ps(_mm_mul_ps(c1, py), a);
-                    a = _mm_add_ps(_mm_mul_ps(c2, pz), a);
-                    clipV = _mm_add_ps(_mm_mul_ps(c3, ones), a);
-                }
-
-                const __m128 wVec = _mm_shuffle_ps(clipV, clipV, 0xFF);
-                const float w = _mm_cvtss_f32(wVec);
-                float qVal;
-                if (w == 0.0f)
-                {
-                    const uint32_t sign = (0x3F800000u ^ f32ToBits(w)) & 0x80000000u;
-                    qVal = bitsToF32(sign | 0x7F7FFFFFu);
-                }
-                else
-                {
-                    qVal = 1.0f / w;
-                }
-                const __m128 qVec = _mm_set1_ps(qVal);
-
-                // STQ: vf11 = (uv.x + g56.x, uv.y + g56.y, 1.0f, fastNorm(vf11.w))
-                const __m128 stSrc = _mm_add_ps(uv, g56);
-                const __m128 stq = _mm_mul_ps(_mm_shuffle_ps(stSrc, stZAndW, _MM_SHUFFLE(3, 2, 1, 0)), qVec);
-
-                // XYZF2: FTOI4.xyz(clipV * Q)
-                const __m128 ndc = _mm_mul_ps(clipV, qVec);
-                const __m128i xyzI = _mm_cvttps_epi32(_mm_mul_ps(ndc, immFtoi4));
-
-                // Fog: FTOI12.w(clamp((w - g28.w) * g28.z, 0, 0.99609375f))
-                const __m128 wf = _mm_sub_ss(wVec, g28w);
-                const __m128 fogScaled = _mm_min_ss(_mm_max_ss(_mm_mul_ss(wf, g28z), zero), fogMax);
-                const int32_t fog12 = _mm_cvtsi128_si32(_mm_cvttps_epi32(_mm_mul_ss(fogScaled, immFtoi12)));
-
-                const int32_t posW = s16(readU16(vuData, top + 2u + k, 3u));
-                const int32_t adcWord = s16(static_cast<uint32_t>(fog12 | posW));
-                lastPosW = posW;
-                lastAdcWord = adcWord;
-
-                const __m128i xyzOut = _mm_or_si128(
-                    _mm_and_si128(xyzI, xyzLaneMask),
-                    _mm_slli_si128(_mm_cvtsi32_si128(adcWord), 12));
-
-                const uint32_t outBase = ringA + 1u + 3u * k;
-                storeQ(vuData, outBase + 0u, stq);
-                storeQ(vuData, outBase + 1u, rgba);
-                storeQ(vuData, outBase + 2u, _mm_castsi128_ps(xyzOut));
-                qReg = qVal;
             }
-            // Write GIFtag at ringA + 0 (from top + 1)
-            storeQ(vuData, ringA, loadQ(vuData, top + 1u));
+
+            auto transformAndPack = [&](bool writeToVuData, bool useOverrideAdc)
+            {
+                int32_t lastAdc = 0;
+                int32_t lastPw = 0;
+                for (uint32_t k = 0u; k < count; ++k)
+                {
+                    const __m128 pos = loadQ(vuData, top + 2u + k);
+                    const __m128 uv = loadQ(vuData, top + 130u + k);
+                    const __m128 rgba = loadQ(vuData, top + 66u + k);
+
+                    const __m128 px = clampFltMax(_mm_shuffle_ps(pos, pos, 0x00));
+                    const __m128 py = clampFltMax(_mm_shuffle_ps(pos, pos, 0x55));
+                    const __m128 pz = clampFltMax(_mm_shuffle_ps(pos, pos, 0xAA));
+
+                    __m128 clipV;
+                    if (k == 0u)
+                    {
+                        __m128 a = _mm_mul_ps(c3, ones);
+                        a = _mm_add_ps(_mm_mul_ps(c0, px), a);
+                        a = _mm_add_ps(_mm_mul_ps(c1, py), a);
+                        clipV = _mm_add_ps(_mm_mul_ps(c2, pz), a);
+                    }
+                    else
+                    {
+                        __m128 a = _mm_mul_ps(c0, px);
+                        a = _mm_add_ps(_mm_mul_ps(c1, py), a);
+                        a = _mm_add_ps(_mm_mul_ps(c2, pz), a);
+                        clipV = _mm_add_ps(_mm_mul_ps(c3, ones), a);
+                    }
+
+                    const __m128 wVec = _mm_shuffle_ps(clipV, clipV, 0xFF);
+                    const float w = _mm_cvtss_f32(wVec);
+                    float qVal;
+                    if (w == 0.0f)
+                    {
+                        const uint32_t sign = (0x3F800000u ^ f32ToBits(w)) & 0x80000000u;
+                        qVal = bitsToF32(sign | 0x7F7FFFFFu);
+                    }
+                    else
+                    {
+                        qVal = 1.0f / w;
+                    }
+                    const __m128 qVec = _mm_set1_ps(qVal);
+
+                    const __m128 stSrc = _mm_add_ps(uv, g56);
+                    const __m128 stq = _mm_mul_ps(_mm_shuffle_ps(stSrc, stZAndW, _MM_SHUFFLE(3, 2, 1, 0)), qVec);
+
+                    const __m128 ndc = _mm_mul_ps(clipV, qVec);
+                    const __m128i xyzI = _mm_cvttps_epi32(_mm_mul_ps(ndc, immFtoi4));
+
+                    int32_t adcWord = 0;
+                    if (useOverrideAdc)
+                    {
+                        adcWord = static_cast<int32_t>(directAdcWords[k]);
+                    }
+                    else
+                    {
+                        const __m128 wf = _mm_sub_ss(wVec, g28w);
+                        const __m128 fogScaled = _mm_min_ss(_mm_max_ss(_mm_mul_ss(wf, g28z), zero), fogMax);
+                        const int32_t fog12 = _mm_cvtsi128_si32(_mm_cvttps_epi32(_mm_mul_ss(fogScaled, immFtoi12)));
+                        const int32_t posW = s16(readU16(vuData, top + 2u + k, 3u));
+                        adcWord = s16(static_cast<uint32_t>(fog12 | posW));
+                        lastPw = posW;
+                        lastAdc = adcWord;
+                    }
+
+                    if (writeToVuData)
+                    {
+                        const __m128i xyzOut = _mm_or_si128(
+                            _mm_and_si128(xyzI, xyzLaneMask),
+                            _mm_slli_si128(_mm_cvtsi32_si128(adcWord), 12));
+                        const uint32_t outBase = ringA + 1u + 3u * k;
+                        storeQ(vuData, outBase + 0u, stq);
+                        storeQ(vuData, outBase + 1u, rgba);
+                        storeQ(vuData, outBase + 2u, _mm_castsi128_ps(xyzOut));
+                    }
+                    else
+                    {
+                        alignas(16) float stqArr[4];
+                        alignas(16) uint32_t rgbaArr[4];
+                        alignas(16) uint32_t xyzArr[4];
+                        _mm_store_ps(stqArr, stq);
+                        _mm_store_si128(reinterpret_cast<__m128i *>(rgbaArr), _mm_castps_si128(rgba));
+                        _mm_store_si128(reinterpret_cast<__m128i *>(xyzArr), xyzI);
+
+                        msae_gs::DirectStripVertex &dv = directVerts[k];
+                        const uint16_t vx = static_cast<uint16_t>(xyzArr[0] & 0xFFFFu);
+                        const uint16_t vy = static_cast<uint16_t>(xyzArr[1] & 0xFFFFu);
+                        dv.x = static_cast<float>(vx) * (1.0f / 16.0f);
+                        dv.y = static_cast<float>(vy) * (1.0f / 16.0f);
+                        dv.z = (directHdr.isXyzf2 != 0u)
+                                   ? ((xyzArr[2] >> 4u) & 0xFFFFFFu)
+                                   : xyzArr[2];
+                        dv.s = stqArr[0];
+                        dv.t = stqArr[1];
+                        dv.q = stqArr[2];
+                        dv.r = static_cast<uint8_t>(rgbaArr[0] & 0xFFu);
+                        dv.g = static_cast<uint8_t>(rgbaArr[1] & 0xFFu);
+                        dv.b = static_cast<uint8_t>(rgbaArr[2] & 0xFFu);
+                        dv.a = static_cast<uint8_t>(rgbaArr[3] & 0xFFu);
+                        const uint32_t adcU = static_cast<uint32_t>(adcWord);
+                        dv.fog = static_cast<uint8_t>((adcU >> 4u) & 0xFFu);
+                        dv.adc = static_cast<uint8_t>((adcU >> 15u) & 1u);
+                        dv.pad = 0u;
+                        directAdcWords[k] = adcU;
+                    }
+                    qReg = qVal;
+                }
+                if (writeToVuData)
+                {
+                    storeQ(vuData, ringA, loadQ(vuData, top + 1u));
+                }
+                if (!useOverrideAdc)
+                {
+                    vi[11] = lastPw;
+                    vi[12] = lastAdc;
+                }
+            };
+
+            transformAndPack(!directMode, false);
             iReg = 0.99609375f;
             vi[8] = s16(top + 4u + count);
             vi[9] = s16(top + 4u + count);
             vi[10] = s16(ringA + 1u + 3u * count);
-            vi[11] = lastPosW;
-            vi[12] = lastAdcWord;
             vi[13] = s16(ringA);
+
+            auto readRingAdc = [&](int32_t qAddr) -> uint16_t
+            {
+                if (directMode)
+                {
+                    const int32_t rel = qAddr - static_cast<int32_t>(ringA + 3u);
+                    if (rel >= 0 && (rel % 3) == 0)
+                    {
+                        const uint32_t idx = static_cast<uint32_t>(rel / 3);
+                        if (idx < count)
+                            return static_cast<uint16_t>(directAdcWords[idx] & 0xFFFFu);
+                    }
+                }
+                return readU16(vuData, static_cast<uint32_t>(qAddr), 3u);
+            };
+
+            auto writeRingAdc = [&](int32_t qAddr, uint16_t val)
+            {
+                if (directMode)
+                {
+                    const int32_t rel = qAddr - static_cast<int32_t>(ringA + 3u);
+                    if (rel >= 0 && (rel % 3) == 0)
+                    {
+                        const uint32_t idx = static_cast<uint32_t>(rel / 3);
+                        if (idx < count)
+                        {
+                            directAdcWords[idx] = (directAdcWords[idx] & ~0xFFFFu) | static_cast<uint32_t>(val);
+                            directVerts[idx].adc = static_cast<uint8_t>((val >> 15u) & 1u);
+                            return;
+                        }
+                    }
+                }
+                writeU16(vuData, static_cast<uint32_t>(qAddr), 3u, val);
+            };
 
             // ---- 0x1cd0..0x1d10: optional 0x0c38 secondary clip/ADC pass ----
             const int32_t clipStatus = s16(readU16(vuData, 92u, 0u));
@@ -1616,7 +1726,7 @@ namespace ps2_vu1_hle
                 int32_t cVi10 = s16(readU16(vuData, top + 1u, 0u));
                 cVi07 = s16(static_cast<uint32_t>(cVi07 + 3));
                 cVi03 = s16(static_cast<uint32_t>(cVi03 + 2));
-                int32_t cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+                int32_t cVi02 = s16(readRingAdc(cVi07));
                 cVi10 &= cVi04;
                 cVi04 = s16(static_cast<uint32_t>(cVi04 + 1)); // -32768 (0x8000)
 
@@ -1628,8 +1738,8 @@ namespace ps2_vu1_hle
                 const __m128 cvf8 = loadQ(vuData, 83u);
 
                 cVi02 = s16(static_cast<uint32_t>(cVi02 | cVi04));
-                writeU16(vuData, static_cast<uint32_t>(cVi07), 3u, static_cast<uint16_t>(cVi02));
-                cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07 + 3), 3u));
+                writeRingAdc(cVi07, static_cast<uint16_t>(cVi02));
+                cVi02 = s16(readRingAdc(cVi07 + 3));
 
                 __m128 cvf14 = mat4Mul3PlusW(cvf5, cvf6, cvf7, cvf8, cvf13);
 
@@ -1639,12 +1749,12 @@ namespace ps2_vu1_hle
                 const __m128 cvf12 = loadQ(vuData, 87u);
 
                 cVi02 = s16(static_cast<uint32_t>(cVi02 | cVi04));
-                writeU16(vuData, static_cast<uint32_t>(cVi07 + 3), 3u, static_cast<uint16_t>(cVi02));
+                writeRingAdc(cVi07 + 3, static_cast<uint16_t>(cVi02));
 
                 cvf13 = loadQ(vuData, static_cast<uint32_t>(cVi03));
                 cVi03 = s16(static_cast<uint32_t>(cVi03 + 1));
                 __m128 cvf17 = loadQ(vuData, static_cast<uint32_t>(cVi03 - 2));
-                cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+                cVi02 = s16(readRingAdc(cVi07));
                 cVi10 = s16(static_cast<uint32_t>(cVi10 + cVi03));
 
                 __m128 cvf15 = _mm_setzero_ps();
@@ -1684,7 +1794,7 @@ namespace ps2_vu1_hle
                         {
                             vi[1] = 1;
                             cVi05 = s16(static_cast<uint32_t>(cVi02 | cVi04));
-                            writeU16(vuData, static_cast<uint32_t>(cVi07 - 3), 3u, static_cast<uint16_t>(cVi05));
+                            writeRingAdc(cVi07 - 3, static_cast<uint16_t>(cVi05));
                         }
                         else
                         {
@@ -1707,8 +1817,11 @@ namespace ps2_vu1_hle
                             vi[1] = ((clip & 0x03FFFFu) != 0u) ? 1 : 0;
                             if (vi[1] != 0)
                             {
-                                // Rare polygon clipper at 0x0e60 (BAL 0x0ea0): hand off to JIT.
-                                // Note: in diff mode, caller restores snapshot if we return false.
+                                // Rare polygon clipper at 0x0e60 (BAL 0x0ea0): materialize ring and hand off to JIT.
+                                if (directMode)
+                                {
+                                    transformAndPack(true, true);
+                                }
                                 if (!kernelHleDiffEnabled())
                                 {
                                     _mm_storeu_ps(st->vf[5], cvf5);
@@ -1759,16 +1872,16 @@ namespace ps2_vu1_hle
                             }
                             if (cVi03 == cVi10)
                             {
-                                cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+                                cVi02 = s16(readRingAdc(cVi07));
                                 break;
                             }
-                            cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+                            cVi02 = s16(readRingAdc(cVi07));
                             continue;
                         }
                     }
 
                     cvf17 = loadQ(vuData, static_cast<uint32_t>(cVi03 - 2));
-                    cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+                    cVi02 = s16(readRingAdc(cVi07));
                 } while (cVi03 != cVi10);
 
                 vi[2] = cVi02;
@@ -1779,7 +1892,7 @@ namespace ps2_vu1_hle
                 vi[10] = cVi10;
             }
 
-            // ---- 0x1d10 BAL 0x1f60: kick header + swap ring pair + kick ring ----
+            // ---- 0x1d10 BAL 0x1f60: kick header + swap ring pair + kick ring (or Direct VBO) ----
             const uint32_t hdrQ = readU16(vuData, 92u, 1u) & 0x3FFu;
             const uint16_t rawRingA = readU16(vuData, 32u, 0u);
             const uint16_t rawRingB = readU16(vuData, 32u, 1u);
@@ -1787,7 +1900,14 @@ namespace ps2_vu1_hle
             ctx.xgkick(ctx.xgkickUser, hdrQ);
             writeU16(vuData, 32u, 1u, rawRingA);
             writeU16(vuData, 32u, 0u, rawRingB);
-            ctx.xgkick(ctx.xgkickUser, static_cast<uint32_t>(rawRingA));
+            if (!directMode || !ctx.directTriStrip(ctx.xgkickUser, &directHdr, directVerts))
+            {
+                if (directMode)
+                {
+                    transformAndPack(true, true);
+                }
+                ctx.xgkick(ctx.xgkickUser, static_cast<uint32_t>(rawRingA));
+            }
 
             // ---- 0x1d20 -> 0x1c18 E-bit stop ----
             vi[1] = s16(hdrQ);
@@ -1986,6 +2106,29 @@ namespace ps2_vu1_hle
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
         return s_diff;
+    }
+
+    namespace
+    {
+        std::atomic<int> g_directVboOverride{-1};
+    }
+
+    bool directVboEnabled()
+    {
+        const int ov = g_directVboOverride.load(std::memory_order_acquire);
+        if (ov >= 0)
+            return ov != 0;
+        static const bool s_direct = []()
+        {
+            const char *v = std::getenv("MSAE_DIRECT_VBO");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        return s_direct;
+    }
+
+    void setDirectVboOverrideForTests(int mode)
+    {
+        g_directVboOverride.store(mode, std::memory_order_release);
     }
 
     bool tryRunOverlayALeg(Vu1HleLegContext &ctx)

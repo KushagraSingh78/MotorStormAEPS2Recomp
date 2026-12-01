@@ -18,6 +18,12 @@ struct VU1State;
 //                         same clip-status word 0x0870 would have written)
 //   MSAE_VU1_HLE_DIFF=1   reserved for the vertex differential test; currently the
 //                         probe only (no vertex HLE is submitted yet)
+namespace msae_gs
+{
+    struct DirectTriStripHeader;
+    struct DirectStripVertex;
+}
+
 namespace ps2_vu1_hle
 {
     struct GateResult
@@ -94,11 +100,20 @@ namespace ps2_vu1_hle
         uint32_t dataSize = 0u;
         void *xgkickUser = nullptr;
         void (*xgkick)(void *user, uint32_t qwordAddr) = nullptr;
+        // Optional Direct VBO fast-path callback (MSAE_DIRECT_VBO=1, non-diff, GL backend).
+        // Returns true if the pre-transformed triangle strip was accepted directly by GSGlBackend;
+        // returns false to cleanly fall back to materializing VU1 RAM + xgkick.
+        bool (*directTriStrip)(void *user,
+                               const msae_gs::DirectTriStripHeader *hdr,
+                               const msae_gs::DirectStripVertex *verts) = nullptr;
         uint64_t cyclesExecuted = 0ull;
     };
 
     bool kernelHleEnabled();
     bool kernelHleDiffEnabled();
+    bool directVboEnabled();
+    // Test helper: -1 = follow MSAE_DIRECT_VBO env (default 0), 0 = force off, 1 = force on.
+    void setDirectVboOverrideForTests(int mode);
     bool tryRunOverlayALeg(Vu1HleLegContext &ctx);
 
     // Card 2 - VU1 Overlay B vehicle shader suite (hash 0xa446fbbbee287bb2):
