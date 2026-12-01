@@ -13,6 +13,10 @@ namespace msae::decomp::postfx
 
     int32_t smoothSunOcclusionCount(int32_t currentSmoothed, int32_t rawVisibleCount);
 
+    int32_t scaleSunBloomVisibility(int32_t rawVisibleCount, float bloomScale);
+
+    uint32_t computeExposureFixValue(float smoothedExp, float dynGain, float exposureBias);
+
     void updateAutoExposureState(const uint16_t *pixels,
                                  bool splitScreen,
                                  float ringBuf[2][6],

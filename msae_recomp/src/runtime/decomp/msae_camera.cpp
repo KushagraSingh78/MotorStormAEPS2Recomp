@@ -275,10 +275,10 @@ namespace msae::decomp::camera
             const uint32_t isOrtho = getRegU32(ctx, 4);
             const uint32_t projMat = getRegU32(ctx, 5);
             const uint32_t viewMat = getRegU32(ctx, 6);
-            const float aspect = ctx->f[12];
-            const float fovY = ctx->f[13];
+            float aspect = ctx->f[12];
+            float fovY = ctx->f[13];
             const float nearZ = ctx->f[14];
-            const float farZ = ctx->f[15];
+            float farZ = ctx->f[15];
 
             if (isOrtho != 0u)
             {
@@ -305,6 +305,14 @@ namespace msae::decomp::camera
                 finishHookReturn(ctx);
                 return;
             }
+
+            applyCameraEnhancements(fovY,
+                                    aspect,
+                                    farZ,
+                                    configuredFovScale(),
+                                    configuredFovDeg(),
+                                    configuredCustomAspect(),
+                                    configuredDrawDistScale());
 
             writeU32(rdram, 0x32C200u, 0u);
             bool dirtyFovAspect = false;
@@ -446,7 +454,9 @@ namespace msae::decomp::camera
                 const uint32_t vp = getRegU32(&sub, 2);
                 writeU32(rdram, globalSlot, vp);
 
-                const float baseAspect = bitsToF32(isWidescreen() ? kAddrAspectWide : kAddrAspectStd);
+                const float stockAspect = bitsToF32(isWidescreen() ? kAddrAspectWide : kAddrAspectStd);
+                const float customAsp = configuredCustomAspect();
+                const float baseAspect = (customAsp > 0.0f) ? customAsp : stockAspect;
                 const float finalAspect = (aspectMul == 2.0f) ? (baseAspect + baseAspect) : (baseAspect * aspectMul);
 
                 R5900Context setSub = *ctx;
@@ -508,7 +518,7 @@ namespace msae::decomp::camera
 
             // Global near/far clip defaults
             writeF32(rdram, 0x32D9E8u, 0.5f);
-            writeF32(rdram, 0x32D9ECu, 1000.0f);
+            writeF32(rdram, 0x32D9ECu, 1000.0f * configuredDrawDistScale());
 
             // Render buckets: Solid, Alpha, Stencil
             auto initBucket = [&](uint32_t cap, uint32_t nameAddr, uint32_t slotAddr)
@@ -541,8 +551,56 @@ namespace msae::decomp::camera
 
     bool isEnabled()
     {
-        static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_CAMERA");
+        static const bool autoEnable =
+            (configuredFovScale() != 1.0f) ||
+            (configuredFovDeg() > 0.0f) ||
+            hasNonStandardAspect() ||
+            (configuredDrawDistScale() != 1.0f);
+        static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_CAMERA", autoEnable);
         return enabled;
+    }
+
+    void applyCameraEnhancements(float &fovY,
+                                 float &aspect,
+                                 float &farZ,
+                                 float fovScale,
+                                 float fovDeg,
+                                 float customAspect,
+                                 float drawDistScale)
+    {
+        if (fovDeg > 0.0f)
+        {
+            constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+            fovY = std::max(0.05f, std::min(3.05f, fovDeg * kDegToRad));
+        }
+        else if (fovScale != 1.0f)
+        {
+            fovY = std::max(0.05f, std::min(3.05f, fovY * fovScale));
+        }
+
+        if (customAspect > 0.0f)
+        {
+            constexpr float kStd43 = 4.0f / 3.0f;
+            constexpr float kWide169 = 16.0f / 9.0f;
+            constexpr float kTol = 0.02f;
+            if (std::fabs(aspect - kStd43) < kTol || std::fabs(aspect - kWide169) < kTol)
+            {
+                aspect = customAspect;
+            }
+            else if (std::fabs(aspect - kStd43 * 0.5f) < kTol || std::fabs(aspect - kWide169 * 0.5f) < kTol)
+            {
+                aspect = customAspect * 0.5f;
+            }
+            else if (std::fabs(aspect - kStd43 * 2.0f) < kTol || std::fabs(aspect - kWide169 * 2.0f) < kTol)
+            {
+                aspect = customAspect * 2.0f;
+            }
+        }
+
+        if (drawDistScale != 1.0f)
+        {
+            farZ *= drawDistScale;
+        }
     }
 
     void buildPerspectiveMatrix(float outMat[16],

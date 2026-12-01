@@ -1,7 +1,9 @@
 #include "msae_postfx.h"
 #include "msae_decomp_common.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
 namespace msae::decomp::postfx
@@ -99,7 +101,8 @@ namespace msae::decomp::postfx
                 const uint32_t smoothAddr = 0x32B990u + (vp << 2);
                 const int32_t curSmooth = readS32(rdram, smoothAddr);
                 const int32_t rawVis = readS32(rdram, 0x32B998u + (vp << 2));
-                const int32_t nextSmooth = smoothSunOcclusionCount(curSmooth, rawVis);
+                const int32_t scaledVis = scaleSunBloomVisibility(rawVis, configuredBloomScale());
+                const int32_t nextSmooth = smoothSunOcclusionCount(curSmooth, scaledVis);
                 if (nextSmooth != curSmooth)
                 {
                     writeS32(rdram, smoothAddr, nextSmooth);
@@ -321,8 +324,8 @@ namespace msae::decomp::postfx
 
             auto emitExposureRegion = [&](float smoothedExp, float yTop, float yBot)
             {
-                const float gain = readF32(rdram, obj + 0xA8u) * 128.0f;
-                const uint32_t fixVal = static_cast<uint32_t>(static_cast<int32_t>(smoothedExp * gain)) & 0xFFFFu;
+                const float dynGain = readF32(rdram, obj + 0xA8u);
+                const uint32_t fixVal = computeExposureFixValue(smoothedExp, dynGain, configuredExposureBias());
                 if (fixVal < 0xFFu)
                 {
                     submitQuad(static_cast<uint8_t>(fixVal), yTop, yBot);
@@ -363,6 +366,12 @@ namespace msae::decomp::postfx
         // 0x218F00: Post-process pass entry wrapper -> calls 0x19F398.
         void hook218F00(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            if (configuredBloomScale() <= 0.0f)
+            {
+                setReturnU32(ctx, 0u);
+                finishHookReturn(ctx);
+                return;
+            }
             R5900Context sub = *ctx;
             callGuestAddress(0x19F398u, rdram, &sub, runtime);
             setReturnU32(ctx, getRegU32(&sub, 2));
@@ -372,8 +381,33 @@ namespace msae::decomp::postfx
 
     bool isEnabled()
     {
-        static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_POSTFX");
+        static const bool autoEnable =
+            (configuredExposureBias() != 1.0f) ||
+            (configuredBloomScale() != 1.0f);
+        static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_POSTFX", autoEnable);
         return enabled;
+    }
+
+    int32_t scaleSunBloomVisibility(int32_t rawVisibleCount, float bloomScale)
+    {
+        if (bloomScale == 1.0f)
+            return rawVisibleCount;
+        if (bloomScale <= 0.0f || rawVisibleCount <= 0)
+            return 0;
+        const float scaled = std::round(static_cast<float>(rawVisibleCount) * bloomScale);
+        return static_cast<int32_t>(std::max(0.0f, std::min(256.0f, scaled)));
+    }
+
+    uint32_t computeExposureFixValue(float smoothedExp, float dynGain, float exposureBias)
+    {
+        const float gain = dynGain * 128.0f;
+        if (exposureBias == 1.0f)
+        {
+            return static_cast<uint32_t>(static_cast<int32_t>(smoothedExp * gain)) & 0xFFFFu;
+        }
+        const float scaled = smoothedExp * gain * std::max(0.0f, exposureBias);
+        const float clamped = std::max(0.0f, std::min(510.0f, scaled));
+        return static_cast<uint32_t>(static_cast<int32_t>(clamped));
     }
 
     float computeBt601LuminanceRgb5551(uint16_t pixel)

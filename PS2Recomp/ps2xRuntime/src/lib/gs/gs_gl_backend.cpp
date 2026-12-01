@@ -480,6 +480,7 @@ uniform int uTme;
 uniform int uFst;
 uniform int uIsPaletted;
 uniform int uLinearFilter;
+uniform int uAnisoLevel;
 uniform int uTfx;
 uniform int uTcc;
 uniform ivec2 uWrapMode;
@@ -573,6 +574,23 @@ vec4 fetchTexel(ivec2 coord)
     return t;
 }
 
+vec4 sampleBilinear(vec2 tc, int rs)
+{
+    vec2 s = tc - 0.5;
+    ivec2 p0 = ivec2(floor(s));
+    vec2 f = s - vec2(p0);
+    int u0 = wrapCoordScaled(p0.x,     uTexSize.x, uWrapMode.x, uClampBounds.x, uClampBounds.y, rs);
+    int u1 = wrapCoordScaled(p0.x + 1, uTexSize.x, uWrapMode.x, uClampBounds.x, uClampBounds.y, rs);
+    int v0 = wrapCoordScaled(p0.y,     uTexSize.y, uWrapMode.y, uClampBounds.z, uClampBounds.w, rs);
+    int v1 = wrapCoordScaled(p0.y + 1, uTexSize.y, uWrapMode.y, uClampBounds.z, uClampBounds.w, rs);
+
+    vec4 c00 = fetchTexel(ivec2(u0, v0));
+    vec4 c10 = fetchTexel(ivec2(u1, v0));
+    vec4 c01 = fetchTexel(ivec2(u0, v1));
+    vec4 c11 = fetchTexel(ivec2(u1, v1));
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
 vec4 sampleGsTexture()
 {
     vec2 tc;
@@ -597,19 +615,30 @@ vec4 sampleGsTexture()
         return fetchTexel(ivec2(iu, iv));
     }
 
-    vec2 s = tc - 0.5;
-    ivec2 p0 = ivec2(floor(s));
-    vec2 f = s - vec2(p0);
-    int u0 = wrapCoordScaled(p0.x,     uTexSize.x, uWrapMode.x, uClampBounds.x, uClampBounds.y, rs);
-    int u1 = wrapCoordScaled(p0.x + 1, uTexSize.x, uWrapMode.x, uClampBounds.x, uClampBounds.y, rs);
-    int v0 = wrapCoordScaled(p0.y,     uTexSize.y, uWrapMode.y, uClampBounds.z, uClampBounds.w, rs);
-    int v1 = wrapCoordScaled(p0.y + 1, uTexSize.y, uWrapMode.y, uClampBounds.z, uClampBounds.w, rs);
+    if (uAnisoLevel > 1 && uFst == 0 && rs == 1)
+    {
+        vec2 dx = dFdx(tc);
+        vec2 dy = dFdy(tc);
+        float lenX2 = dot(dx, dx);
+        float lenY2 = dot(dy, dy);
+        vec2 majorAxis = (lenX2 >= lenY2) ? dx : dy;
+        float majorLen = sqrt(max(lenX2, lenY2));
+        float minorLen = sqrt(max(min(lenX2, lenY2), 1.0e-6));
+        int taps = clamp(int(ceil(majorLen / minorLen)), 1, uAnisoLevel);
+        if (taps > 1 && majorLen > 1.0)
+        {
+            vec2 stepVec = majorAxis / float(taps);
+            vec2 startTc = tc - 0.5 * stepVec * float(taps - 1);
+            vec4 acc = vec4(0.0);
+            for (int i = 0; i < taps; ++i)
+            {
+                acc += sampleBilinear(startTc + stepVec * float(i), rs);
+            }
+            return acc / float(taps);
+        }
+    }
 
-    vec4 c00 = fetchTexel(ivec2(u0, v0));
-    vec4 c10 = fetchTexel(ivec2(u1, v0));
-    vec4 c01 = fetchTexel(ivec2(u0, v1));
-    vec4 c11 = fetchTexel(ivec2(u1, v1));
-    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    return sampleBilinear(tc, rs);
 }
 
 bool evalAlphaTest(int aInt)
@@ -1190,6 +1219,8 @@ struct GSGlBackend::Impl
     GLint locFst = -1;
     GLint locIsPaletted = -1;
     GLint locLinearFilter = -1;
+    GLint locAnisoLevel = -1;
+    int anisoLevel = 1;
     GLint locTfx = -1;
     GLint locTcc = -1;
     GLint locWrapMode = -1;
@@ -2586,6 +2617,7 @@ struct GSGlBackend::Impl
         locFst = glGetUniformLocation(gsProgram, "uFst");
         locIsPaletted = glGetUniformLocation(gsProgram, "uIsPaletted");
         locLinearFilter = glGetUniformLocation(gsProgram, "uLinearFilter");
+        locAnisoLevel = glGetUniformLocation(gsProgram, "uAnisoLevel");
         locTfx = glGetUniformLocation(gsProgram, "uTfx");
         locTcc = glGetUniformLocation(gsProgram, "uTcc");
         locWrapMode = glGetUniformLocation(gsProgram, "uWrapMode");
@@ -2609,6 +2641,34 @@ struct GSGlBackend::Impl
         locFpsmisCt24 = glGetUniformLocation(gsProgram, "uFpsmisCt24");
         locPreScaleSrcMode = glGetUniformLocation(gsProgram, "uPreScaleSrcMode");
 
+        anisoLevel = []() -> int
+        {
+            if (const char *diff = std::getenv("MSAE_DECOMP_DIFF"))
+            {
+                if (diff[0] == '1' && diff[1] == '\0')
+                    return 1;
+            }
+            bool gfxEnh = false;
+            if (const char *enh = std::getenv("MSAE_GFX_ENHANCE"))
+            {
+                gfxEnh = (enh[0] == '1' && enh[1] == '\0') ||
+                         std::strcmp(enh, "true") == 0 || std::strcmp(enh, "TRUE") == 0 ||
+                         std::strcmp(enh, "on") == 0 || std::strcmp(enh, "ON") == 0;
+            }
+            int level = gfxEnh ? 16 : 1;
+            if (const char *env = std::getenv("MSAE_ANISO"))
+            {
+                if (env[0] != '\0')
+                {
+                    char *end = nullptr;
+                    const long parsed = std::strtol(env, &end, 10);
+                    if (end != env)
+                        level = std::max(1, std::min(16, static_cast<int>(parsed)));
+                }
+            }
+            return level;
+        }();
+
         glUseProgram(gsProgram);
         glUniform1i(locTexIdx, 0);
         glUniform1i(locClut, 1);
@@ -2617,8 +2677,12 @@ struct GSGlBackend::Impl
         glUniform1i(locRttScale, 1);
         glUniform1i(locShaderBlend, 0);
         glUniform1i(locPreScaleSrcMode, 0);
+        if (locAnisoLevel >= 0)
+            glUniform1i(locAnisoLevel, anisoLevel);
         if (resScale > 1u || msae_perf::enabled())
             std::fprintf(stderr, "[gs_gl] resScale=%ux\n", resScale);
+        if (anisoLevel > 1)
+            std::fprintf(stderr, "[gs_gl] aniso=%dx\n", anisoLevel);
 
         const GLuint pVs = compileShader(GL_VERTEX_SHADER, kPresentVertexShader, "present_vs");
         const GLuint pFs = compileShader(GL_FRAGMENT_SHADER, kPresentFragmentShader, "present_fs");
@@ -4542,8 +4606,24 @@ struct GSGlBackend::Impl
             {
                 if (const char *env = std::getenv("MSAE_ASPECT"))
                 {
-                    if (std::strcmp(env, "4:3") == 0)
-                        return 4.0f / 3.0f;
+                    if (env[0] != '\0')
+                    {
+                        char *end = nullptr;
+                        const float w = std::strtof(env, &end);
+                        if (end != env && std::isfinite(w) && w > 0.0f)
+                        {
+                            float ratio = w;
+                            if (*end == ':')
+                            {
+                                char *endH = nullptr;
+                                const float h = std::strtof(end + 1, &endH);
+                                if (endH != end + 1 && std::isfinite(h) && h > 0.0f)
+                                    ratio = w / h;
+                            }
+                            if (std::isfinite(ratio) && ratio > 0.0f)
+                                return std::max(1.0f, std::min(4.0f, ratio));
+                        }
+                    }
                 }
                 return 16.0f / 9.0f;
             }();

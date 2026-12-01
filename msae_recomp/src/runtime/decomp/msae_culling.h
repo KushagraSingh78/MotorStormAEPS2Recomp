@@ -25,6 +25,9 @@ namespace msae::decomp::culling
                                       const float halfExtB[3],
                                       float scratchCornersOut[8][4]);
 
+    // Scale far clip distance for extended draw distance (identity when drawDistScale == 1.0f).
+    float applyDrawDistanceScale(float farZ, float drawDistScale);
+
     // Register culling/spatial hooks on PS2Runtime when MSAE_DECOMP_CULLING (or MSAE_DECOMP_ALL) is enabled.
     void installHooks(PS2Runtime &runtime);
 } // namespace msae::decomp::culling

@@ -24,6 +24,15 @@ namespace msae::decomp::camera
                                  float dispW,
                                  float dispH);
 
+    // Apply optional FOV, ultrawide aspect, and far-plane scaling (identity when stock values are passed).
+    void applyCameraEnhancements(float &fovY,
+                                 float &aspect,
+                                 float &farZ,
+                                 float fovScale,
+                                 float fovDeg,
+                                 float customAspect,
+                                 float drawDistScale);
+
     // Register camera hooks on PS2Runtime when MSAE_DECOMP_CAMERA (or MSAE_DECOMP_ALL) is enabled.
     void installHooks(PS2Runtime &runtime);
 } // namespace msae::decomp::camera

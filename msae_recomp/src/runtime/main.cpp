@@ -411,6 +411,7 @@ namespace
             getRegU32(ctx, 31),
             false);
         setReturnU32(ctx, ptr);
+        ctx->pc = getRegU32(ctx, 31);
     }
 
     void hostHeapAllocFromEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -424,6 +425,7 @@ namespace
             getRegU32(ctx, 31),
             true);
         setReturnU32(ctx, ptr);
+        ctx->pc = getRegU32(ctx, 31);
     }
 
     void hostHeapFree(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -434,6 +436,7 @@ namespace
             getRegU32(ctx, 4),
             getRegU32(ctx, 5));
         setReturnU32(ctx, freed);
+        ctx->pc = getRegU32(ctx, 31);
     }
 
     void hostSifFreeIopHeap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -469,13 +472,16 @@ namespace
                 *reinterpret_cast<uint32_t *>(rdram + ((obj + 0x14u) & 0x1FFFFFFFu)) = 2u;
                 s_pollCount = 0u;
                 setReturnU32(ctx, 0u);
+                ctx->pc = getRegU32(ctx, 31);
                 return;
             }
             setReturnU32(ctx, 1u);
+            ctx->pc = getRegU32(ctx, 31);
             return;
         }
         s_pollCount = 0u;
         setReturnU32(ctx, 0u);
+        ctx->pc = getRegU32(ctx, 31);
     }
 
     // ---------------------------------------------------------------------
@@ -1813,6 +1819,7 @@ namespace
 
     void hostDecodeIpuFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        const uint32_t callerRa = getRegU32(ctx, 31);
         const uint32_t s0 = getRegU32(ctx, 4) & 0x1FFFFFFFu;
         const uint32_t outBuf = getRegU32(ctx, 5) & 0x1FFFFFFFu;
         const int width = static_cast<int>(*reinterpret_cast<uint32_t *>(rdram + ((s0 + 0x3Cu) & 0x1FFFFFFFu)));
@@ -1824,6 +1831,7 @@ namespace
             ringBase == 0u || ringSize == 0u || ringBase + ringSize > 0x2000000u ||
             outBuf == 0u || outBuf + static_cast<uint32_t>(((width + 15) / 16) * ((height + 15) / 16) * 1024) > 0x2000000u)
         {
+            ctx->pc = callerRa;
             return;
         }
 
@@ -1920,6 +1928,7 @@ namespace
 
         if (!foundEnd || frameData.size() < 8u)
         {
+            ctx->pc = callerRa;
             return;
         }
 
@@ -1933,6 +1942,7 @@ namespace
             std::fprintf(stderr, "[ipu] frame #%d %dx%d bytes=%zu out=%08x ok=%d\n",
                          s_ipuLogCount, width, height, frameData.size(), outBuf, ok ? 1 : 0);
         }
+        ctx->pc = callerRa;
     }
 } // namespace
 

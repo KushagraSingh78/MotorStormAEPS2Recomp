@@ -303,6 +303,61 @@ namespace
         check(p1.valid && p1.spu2Mode == 1u && p1.depthL == 0xCCCu && p1.depthR == 0xCCCu,
               "reverb_240C18", "zone 1 preset mode=1 depth=0xCCC");
     }
+
+    void testGraphicsEnhancements()
+    {
+        // 1. parseAspectRatio
+        checkNear(msae::decomp::parseAspectRatio("21:9", 0.0f), 21.0f / 9.0f, 1e-5f, "enh_aspect", "21:9 parsed");
+        checkNear(msae::decomp::parseAspectRatio("32:9", 0.0f), 32.0f / 9.0f, 1e-5f, "enh_aspect", "32:9 parsed");
+        checkNear(msae::decomp::parseAspectRatio("16:9", 0.0f), 16.0f / 9.0f, 1e-5f, "enh_aspect", "16:9 parsed");
+        checkNear(msae::decomp::parseAspectRatio("4:3", 0.0f), 4.0f / 3.0f, 1e-5f, "enh_aspect", "4:3 parsed");
+        checkNear(msae::decomp::parseAspectRatio("2.39", 0.0f), 2.39f, 1e-5f, "enh_aspect", "float aspect parsed");
+        checkNear(msae::decomp::parseAspectRatio("bad", 1.5f), 1.5f, 1e-5f, "enh_aspect", "invalid returns default");
+
+        // 2. applyCameraEnhancements: 1:1 stock identity
+        {
+            float fovY = 1.0f;
+            float aspect = 16.0f / 9.0f;
+            float farZ = 1000.0f;
+            msae::decomp::camera::applyCameraEnhancements(fovY, aspect, farZ, 1.0f, 0.0f, 0.0f, 1.0f);
+            checkNear(fovY, 1.0f, 1e-6f, "enh_cam_stock", "fovY unchanged");
+            checkNear(aspect, 16.0f / 9.0f, 1e-6f, "enh_cam_stock", "aspect unchanged");
+            checkNear(farZ, 1000.0f, 1e-6f, "enh_cam_stock", "farZ unchanged");
+        }
+
+        // 3. applyCameraEnhancements: ultrawide + fovScale + drawDistScale + splitscreen
+        {
+            float fovY = 1.0f;
+            float aspect = 16.0f / 9.0f;
+            float farZ = 1000.0f;
+            const float wide = 21.0f / 9.0f;
+            msae::decomp::camera::applyCameraEnhancements(fovY, aspect, farZ, 1.15f, 0.0f, wide, 1.5f);
+            checkNear(fovY, 1.15f, 1e-6f, "enh_cam_wide", "fovY scaled by 1.15");
+            checkNear(aspect, wide, 1e-5f, "enh_cam_wide", "fullscreen maps to 21:9");
+            checkNear(farZ, 1500.0f, 1e-5f, "enh_cam_wide", "farZ scaled by 1.5");
+
+            float splitAspect = (16.0f / 9.0f) * 0.5f;
+            msae::decomp::camera::applyCameraEnhancements(fovY, splitAspect, farZ, 1.0f, 75.0f, wide, 1.0f);
+            checkNear(fovY, 75.0f * (3.14159265358979323846f / 180.0f), 1e-5f, "enh_cam_deg", "fovDeg overrides");
+            checkNear(splitAspect, wide * 0.5f, 1e-5f, "enh_cam_split", "vertical split preserves half aspect");
+
+            float squareAspect = 1.0f;
+            msae::decomp::camera::applyCameraEnhancements(fovY, squareAspect, farZ, 1.0f, 0.0f, wide, 1.0f);
+            checkNear(squareAspect, 1.0f, 1e-6f, "enh_cam_square", "utility 1.0 aspect untouched");
+        }
+
+        // 4. applyDrawDistanceScale
+        checkNear(msae::decomp::culling::applyDrawDistanceScale(1000.0f, 1.0f), 1000.0f, 1e-6f, "enh_draw_stock", "1.0x identity");
+        checkNear(msae::decomp::culling::applyDrawDistanceScale(1000.0f, 2.0f), 2000.0f, 1e-5f, "enh_draw_ext", "2.0x scaled");
+
+        // 5. computeExposureFixValue & scaleSunBloomVisibility
+        check(msae::decomp::postfx::computeExposureFixValue(1.0f, 1.0f, 1.0f) == 128u, "enh_exp_stock", "1.0 bias -> 128");
+        check(msae::decomp::postfx::computeExposureFixValue(1.0f, 1.0f, 0.95f) == 121u, "enh_exp_enh", "0.95 bias -> 121");
+        check(msae::decomp::postfx::computeExposureFixValue(2.0f, 2.0f, 2.0f) == 510u, "enh_exp_clamp", "clamped at 510");
+        check(msae::decomp::postfx::scaleSunBloomVisibility(200, 1.0f) == 200, "enh_bloom_stock", "1.0x identity");
+        check(msae::decomp::postfx::scaleSunBloomVisibility(200, 0.95f) == 190, "enh_bloom_enh", "0.95x scaled");
+        check(msae::decomp::postfx::scaleSunBloomVisibility(200, 0.0f) == 0, "enh_bloom_zero", "0.0x disabled");
+    }
 } // namespace
 
 int main()
@@ -314,6 +369,7 @@ int main()
     testMusicModule();
     testAudio3DModule();
     testVoiceAndReverbModules();
+    testGraphicsEnhancements();
 
     if (g_failures == 0)
     {

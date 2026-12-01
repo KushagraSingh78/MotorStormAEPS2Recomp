@@ -14,6 +14,7 @@
 
 #include "ps2_runtime.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -43,18 +44,58 @@ namespace msae::decomp
         return std::atoi(val) != 0;
     }
 
+    inline float parseEnvFloat(const char *val, float defaultValue, float minVal, float maxVal)
+    {
+        if (!val || val[0] == '\0')
+            return defaultValue;
+        char *end = nullptr;
+        const float parsed = std::strtof(val, &end);
+        if (end == val || !std::isfinite(parsed))
+            return defaultValue;
+        return std::max(minVal, std::min(maxVal, parsed));
+    }
+
+    inline int parseEnvInt(const char *val, int defaultValue, int minVal, int maxVal)
+    {
+        if (!val || val[0] == '\0')
+            return defaultValue;
+        char *end = nullptr;
+        const long parsed = std::strtol(val, &end, 10);
+        if (end == val)
+            return defaultValue;
+        return std::max(minVal, std::min(maxVal, static_cast<int>(parsed)));
+    }
+
+    inline float parseAspectRatio(const char *val, float defaultValue)
+    {
+        if (!val || val[0] == '\0')
+            return defaultValue;
+        char *end = nullptr;
+        const float w = std::strtof(val, &end);
+        if (end == val || !std::isfinite(w) || w <= 0.0f)
+            return defaultValue;
+        float ratio = w;
+        if (*end == ':')
+        {
+            char *endH = nullptr;
+            const float h = std::strtof(end + 1, &endH);
+            if (endH == end + 1 || !std::isfinite(h) || h <= 0.0f)
+                return defaultValue;
+            ratio = w / h;
+        }
+        if (!std::isfinite(ratio) || ratio <= 0.0f)
+            return defaultValue;
+        return std::max(1.0f, std::min(4.0f, ratio));
+    }
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
     inline bool masterDecompEnabled()
     {
         static const bool enabled = parseEnvBool(std::getenv("MSAE_DECOMP_ALL"), false);
         return enabled;
-    }
-
-    inline bool moduleToggleEnabled(const char *envName)
-    {
-        const char *specific = std::getenv(envName);
-        if (specific && specific[0] != '\0')
-            return parseEnvBool(specific, false);
-        return masterDecompEnabled();
     }
 
     inline bool diffVerifyEnabled()
@@ -62,6 +103,107 @@ namespace msae::decomp
         static const bool enabled = parseEnvBool(std::getenv("MSAE_DECOMP_DIFF"), false);
         return enabled;
     }
+
+    inline bool moduleToggleEnabled(const char *envName, bool autoEnable = false)
+    {
+        const char *specific = std::getenv(envName);
+        if (specific && specific[0] != '\0')
+            return parseEnvBool(specific, false);
+        return masterDecompEnabled() || autoEnable;
+    }
+
+    inline bool gfxEnhanceEnabled()
+    {
+        if (diffVerifyEnabled())
+            return false;
+        static const bool enabled = parseEnvBool(std::getenv("MSAE_GFX_ENHANCE"), false);
+        return enabled;
+    }
+
+    inline float configuredFovScale()
+    {
+        if (diffVerifyEnabled())
+            return 1.0f;
+        static const float val = parseEnvFloat(std::getenv("MSAE_FOV_SCALE"), 1.0f, 0.5f, 2.0f);
+        return val;
+    }
+
+    inline float configuredFovDeg()
+    {
+        if (diffVerifyEnabled())
+            return 0.0f;
+        static const float val = []() -> float
+        {
+            const char *raw = std::getenv("MSAE_FOV_DEG");
+            if (!raw || raw[0] == '\0')
+                return 0.0f;
+            const float v = parseEnvFloat(raw, 0.0f, 0.0f, 130.0f);
+            if (v <= 0.0f)
+                return 0.0f;
+            return std::max(30.0f, std::min(130.0f, v));
+        }();
+        return val;
+    }
+
+    inline float configuredCustomAspect()
+    {
+        if (diffVerifyEnabled())
+            return 0.0f;
+        static const float val = parseAspectRatio(std::getenv("MSAE_ASPECT"), 0.0f);
+        return val;
+    }
+
+    inline bool hasNonStandardAspect()
+    {
+        const float aspect = configuredCustomAspect();
+        if (aspect <= 0.0f)
+            return false;
+        return std::fabs(aspect - (4.0f / 3.0f)) > 0.02f &&
+               std::fabs(aspect - (16.0f / 9.0f)) > 0.02f;
+    }
+
+    inline float configuredDrawDistScale()
+    {
+        if (diffVerifyEnabled())
+            return 1.0f;
+        static const float val = parseEnvFloat(std::getenv("MSAE_DRAW_DIST_SCALE"),
+                                               gfxEnhanceEnabled() ? 1.5f : 1.0f,
+                                               0.5f, 4.0f);
+        return val;
+    }
+
+    inline float configuredExposureBias()
+    {
+        if (diffVerifyEnabled())
+            return 1.0f;
+        static const float val = parseEnvFloat(std::getenv("MSAE_EXPOSURE_BIAS"),
+                                               gfxEnhanceEnabled() ? 0.95f : 1.0f,
+                                               0.0f, 2.0f);
+        return val;
+    }
+
+    inline float configuredBloomScale()
+    {
+        if (diffVerifyEnabled())
+            return 1.0f;
+        static const float val = parseEnvFloat(std::getenv("MSAE_BLOOM_SCALE"),
+                                               gfxEnhanceEnabled() ? 0.95f : 1.0f,
+                                               0.0f, 2.0f);
+        return val;
+    }
+
+    inline int configuredAnisoLevel()
+    {
+        if (diffVerifyEnabled())
+            return 1;
+        static const int val = parseEnvInt(std::getenv("MSAE_ANISO"),
+                                           gfxEnhanceEnabled() ? 16 : 1,
+                                           1, 16);
+        return val;
+    }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     struct DiffStats
     {

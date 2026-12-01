@@ -169,8 +169,9 @@ namespace msae::decomp::culling
             }
 
             float minZ = (outMinZAddr != 0u) ? readF32(rdram, outMinZAddr) : 0.0f;
+            const float effectiveFarZ = applyDrawDistanceScale(farZ, configuredDrawDistScale());
             const uint32_t visible = frustumCullCorners(
-                viewMat, planes, nearZ, farZ, cornersPtr, count, worldPtr,
+                viewMat, planes, nearZ, effectiveFarZ, cornersPtr, count, worldPtr,
                 (outMinZAddr != 0u) ? &minZ : nullptr);
             if (outMinZAddr != 0u)
                 writeF32(rdram, outMinZAddr, minZ);
@@ -396,8 +397,16 @@ namespace msae::decomp::culling
 
     bool isEnabled()
     {
-        static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_CULLING");
+        static const bool autoEnable = (configuredDrawDistScale() != 1.0f);
+        static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_CULLING", autoEnable);
         return enabled;
+    }
+
+    float applyDrawDistanceScale(float farZ, float drawDistScale)
+    {
+        if (drawDistScale == 1.0f || drawDistScale <= 0.0f)
+            return farZ;
+        return farZ * drawDistScale;
     }
 
     uint32_t frustumCullCorners(const float viewMat[16],
