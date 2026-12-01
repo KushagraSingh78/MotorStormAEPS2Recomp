@@ -1,9 +1,11 @@
 #include "msae_render_buckets.h"
 #include "msae_decomp_common.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace msae::decomp::buckets
@@ -34,9 +36,32 @@ namespace msae::decomp::buckets
         void hook23E6E0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t bucket = getRegU32(ctx, 4);
-            const uint32_t items = readU32(rdram, bucket + 0x08u);
+            const uint32_t itemsAddr = readU32(rdram, bucket + 0x08u);
             const uint32_t count = readU32(rdram, bucket + 0x14u);
-            callGuestQsort(rdram, ctx, runtime, items, count, 4u, 0x23E0A8u);
+            if (count > 1u)
+            {
+                if (diffVerifyEnabled())
+                {
+                    callGuestQsort(rdram, ctx, runtime, itemsAddr, count, 4u, 0x23E0A8u);
+                }
+                else
+                {
+                    thread_local std::vector<uint32_t> tlsItems;
+                    thread_local std::vector<uint32_t> tlsKeys;
+                    tlsItems.resize(count);
+                    tlsKeys.resize(count);
+                    for (uint32_t i = 0u; i < count; ++i)
+                    {
+                        const uint32_t item = readU32(rdram, itemsAddr + (i << 2));
+                        tlsItems[i] = item;
+                        const uint32_t mat = (item != 0u) ? readU32(rdram, item + 0x40u) : 0u;
+                        tlsKeys[i] = (mat != 0u) ? readU32(rdram, mat + 0x1Cu) : 0u;
+                    }
+                    sortBucketMaterialDesc(tlsItems.data(), tlsKeys.data(), count);
+                    for (uint32_t i = 0u; i < count; ++i)
+                        writeU32(rdram, itemsAddr + (i << 2), tlsItems[i]);
+                }
+            }
             finishHookReturn(ctx);
         }
 
@@ -50,12 +75,19 @@ namespace msae::decomp::buckets
             const float camZ = readF32(rdram, camObj + 0x78u);
 
             const uint32_t count = readU32(rdram, bucket + 0x14u);
+            const uint32_t itemsAddr = readU32(rdram, bucket + 0x08u);
+            thread_local std::vector<uint32_t> tlsItems;
+            thread_local std::vector<float> tlsDists;
             if (count != 0u)
             {
+                if (!diffVerifyEnabled())
+                {
+                    tlsItems.resize(count);
+                    tlsDists.resize(count);
+                }
                 for (uint32_t i = 0u; i < count; ++i)
                 {
-                    const uint32_t items = readU32(rdram, bucket + 0x08u);
-                    const uint32_t item = readU32(rdram, items + (i << 2));
+                    const uint32_t item = readU32(rdram, itemsAddr + (i << 2));
                     float dist = readF32(rdram, item + 0x54u);
                     if (dist == 0.0f)
                     {
@@ -71,19 +103,35 @@ namespace msae::decomp::buckets
                     const uint32_t matType = readU32(rdram, mat + 0x18u);
                     if (matType >= 0x65u)
                     {
-                        writeF32(rdram, item + 0x54u, readF32(rdram, item + 0x54u) - 0.5f);
+                        dist -= 0.5f;
+                        writeF32(rdram, item + 0x54u, dist);
                     }
                     else if (static_cast<uint32_t>(matType - 0x11u) < 5u)
                     {
-                        writeF32(rdram, item + 0x54u, readF32(rdram, item + 0x54u) - 1.0f);
+                        dist -= 1.0f;
+                        writeF32(rdram, item + 0x54u, dist);
+                    }
+                    if (!diffVerifyEnabled())
+                    {
+                        tlsItems[i] = item;
+                        tlsDists[i] = dist;
                     }
                 }
             }
 
-            callGuestQsort(rdram, ctx, runtime,
-                           readU32(rdram, bucket + 0x08u),
-                           readU32(rdram, bucket + 0x14u),
-                           4u, 0x23E0D8u);
+            if (count > 1u)
+            {
+                if (diffVerifyEnabled())
+                {
+                    callGuestQsort(rdram, ctx, runtime, itemsAddr, count, 4u, 0x23E0D8u);
+                }
+                else
+                {
+                    sortBucketCamDistDesc(tlsItems.data(), tlsDists.data(), count);
+                    for (uint32_t i = 0u; i < count; ++i)
+                        writeU32(rdram, itemsAddr + (i << 2), tlsItems[i]);
+                }
+            }
             finishHookReturn(ctx);
         }
 
@@ -97,27 +145,50 @@ namespace msae::decomp::buckets
             const float camZ = readF32(rdram, camObj + 0x78u);
 
             const uint32_t count = readU32(rdram, bucket + 0x14u);
+            const uint32_t itemsAddr = readU32(rdram, bucket + 0x08u);
+            thread_local std::vector<uint32_t> tlsItems;
+            thread_local std::vector<float> tlsDists;
             if (count != 0u)
             {
+                if (!diffVerifyEnabled())
+                {
+                    tlsItems.resize(count);
+                    tlsDists.resize(count);
+                }
                 for (uint32_t i = 0u; i < count; ++i)
                 {
-                    const uint32_t items = readU32(rdram, bucket + 0x08u);
-                    const uint32_t item = readU32(rdram, items + (i << 2));
-                    if (readF32(rdram, item + 0x54u) == 0.0f)
+                    const uint32_t item = readU32(rdram, itemsAddr + (i << 2));
+                    float dist = readF32(rdram, item + 0x54u);
+                    if (dist == 0.0f)
                     {
                         const uint32_t xform = readU32(rdram, item + 0x44u);
                         const float dx = readF32(rdram, xform + 0x60u) - camX;
                         const float dy = readF32(rdram, xform + 0x64u) - camY;
                         const float dz = readF32(rdram, xform + 0x68u) - camZ;
-                        writeF32(rdram, item + 0x54u, std::sqrt(dx * dx + dy * dy + dz * dz));
+                        dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        writeF32(rdram, item + 0x54u, dist);
+                    }
+                    if (!diffVerifyEnabled())
+                    {
+                        tlsItems[i] = item;
+                        tlsDists[i] = dist;
                     }
                 }
             }
 
-            callGuestQsort(rdram, ctx, runtime,
-                           readU32(rdram, bucket + 0x08u),
-                           readU32(rdram, bucket + 0x14u),
-                           4u, 0x23E118u);
+            if (count > 1u)
+            {
+                if (diffVerifyEnabled())
+                {
+                    callGuestQsort(rdram, ctx, runtime, itemsAddr, count, 4u, 0x23E118u);
+                }
+                else
+                {
+                    sortBucketCamDistAsc(tlsItems.data(), tlsDists.data(), count);
+                    for (uint32_t i = 0u; i < count; ++i)
+                        writeU32(rdram, itemsAddr + (i << 2), tlsItems[i]);
+                }
+            }
             finishHookReturn(ctx);
         }
 
@@ -742,12 +813,50 @@ namespace msae::decomp::buckets
             run289FF0Body(rdram, ctx, runtime, getRegU32(ctx, 4), getRegU32(ctx, 5));
             finishHookReturn(ctx);
         }
+        template <typename KeyT, typename Cmp>
+        void sortBucketImpl(uint32_t *items, const KeyT *keys, uint32_t count, Cmp cmp)
+        {
+            if (!items || !keys || count < 2u)
+                return;
+            struct SortEntry
+            {
+                uint32_t item;
+                KeyT key;
+                uint32_t origIdx;
+            };
+            thread_local std::vector<SortEntry> entries;
+            entries.resize(count);
+            for (uint32_t i = 0u; i < count; ++i)
+                entries[i] = SortEntry{items[i], keys[i], i};
+            std::sort(entries.begin(), entries.end(), [&](const SortEntry &a, const SortEntry &b) {
+                if (a.key != b.key)
+                    return cmp(a.key, b.key);
+                return a.origIdx < b.origIdx;
+            });
+            for (uint32_t i = 0u; i < count; ++i)
+                items[i] = entries[i].item;
+        }
     } // namespace
 
     bool isEnabled()
     {
-        static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_BUCKETS");
+        static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_BUCKETS", gfxEnhanceEnabled());
         return enabled;
+    }
+
+    void sortBucketMaterialDesc(uint32_t *items, const uint32_t *keys, uint32_t count)
+    {
+        sortBucketImpl(items, keys, count, [](uint32_t a, uint32_t b) { return a > b; });
+    }
+
+    void sortBucketCamDistDesc(uint32_t *items, const float *camDists, uint32_t count)
+    {
+        sortBucketImpl(items, camDists, count, [](float a, float b) { return a > b; });
+    }
+
+    void sortBucketCamDistAsc(uint32_t *items, const float *camDists, uint32_t count)
+    {
+        sortBucketImpl(items, camDists, count, [](float a, float b) { return a < b; });
     }
 
     uint64_t encodeGsTex0(uint16_t basePage,
@@ -797,14 +906,11 @@ namespace msae::decomp::buckets
         if (!isEnabled())
             return;
 
+        const bool fullBuckets = moduleToggleEnabled("MSAE_DECOMP_BUCKETS", false);
+
         g_orig23E6E0 = runtime.lookupFunction(0x23E6E0u);
         g_orig23E710 = runtime.lookupFunction(0x23E710u);
         g_orig23E870 = runtime.lookupFunction(0x23E870u);
-        g_orig23E988 = runtime.lookupFunction(0x23E988u);
-        g_orig281830 = runtime.lookupFunction(0x281830u);
-        g_orig282168 = runtime.lookupFunction(0x282168u);
-        g_orig289E88 = runtime.lookupFunction(0x289E88u);
-        g_orig289FF0 = runtime.lookupFunction(0x289FF0u);
 
         if (g_orig23E6E0)
             runtime.replaceFunction(0x23E6E0u, hook23E6E0);
@@ -812,6 +918,16 @@ namespace msae::decomp::buckets
             runtime.replaceFunction(0x23E710u, hook23E710);
         if (g_orig23E870)
             runtime.replaceFunction(0x23E870u, hook23E870);
+
+        if (!fullBuckets)
+            return;
+
+        g_orig23E988 = runtime.lookupFunction(0x23E988u);
+        g_orig281830 = runtime.lookupFunction(0x281830u);
+        g_orig282168 = runtime.lookupFunction(0x282168u);
+        g_orig289E88 = runtime.lookupFunction(0x289E88u);
+        g_orig289FF0 = runtime.lookupFunction(0x289FF0u);
+
         if (g_orig23E988)
             runtime.replaceFunction(0x23E988u, hook23E988);
         if (g_orig281830)

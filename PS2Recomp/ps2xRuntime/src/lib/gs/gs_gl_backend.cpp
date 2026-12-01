@@ -61,6 +61,9 @@ namespace
     constexpr size_t kRawGifDescRingMask = kRawGifDescRingCapacity - 1u;
     constexpr size_t kGpuVboBytes = 32u << 20u;        // 32 MiB persistent streaming VBO
     constexpr uint32_t kMaxCoalescedVerts = 65532u;
+    constexpr GLenum kGlTextureMaxAnisotropyExt = 0x84FE;
+    constexpr GLenum kGlMaxTextureMaxAnisotropyExt = 0x84FF;
+    constexpr size_t kHostRgbaTexCacheCapacity = 2048u;
 
     struct RawGifDesc
     {
@@ -481,6 +484,7 @@ uniform int uFst;
 uniform int uIsPaletted;
 uniform int uLinearFilter;
 uniform int uAnisoLevel;
+uniform int uHwSample;
 uniform int uTfx;
 uniform int uTcc;
 uniform ivec2 uWrapMode;
@@ -593,6 +597,12 @@ vec4 sampleBilinear(vec2 tc, int rs)
 
 vec4 sampleGsTexture()
 {
+    if (uHwSample != 0)
+    {
+        float q = (abs(vSTQ.z) > 1.0e-8) ? vSTQ.z : 1.0;
+        return texture(uTexColor, vSTQ.xy / q);
+    }
+
     vec2 tc;
     if (uFst != 0)
     {
@@ -953,6 +963,85 @@ void main()
         uint64_t lastUsedSeq = 0ull;
     };
 
+    struct HostRgbaTexKey
+    {
+        uint64_t vramHash = 0ull;
+        uint64_t clutHash = 0ull;
+        uint16_t texW = 1u;
+        uint16_t texH = 1u;
+        uint8_t tbw = 1u;
+        uint8_t psm = 0u;
+        uint8_t blockOff = 0u;
+        uint8_t cpsm = 0u;
+        uint8_t csm = 0u;
+        uint8_t csa = 0u;
+        uint8_t ta0 = 0u;
+        uint8_t ta1 = 0u;
+        uint8_t aem = 0u;
+        bool operator==(const HostRgbaTexKey &o) const noexcept
+        {
+            return vramHash == o.vramHash && clutHash == o.clutHash &&
+                   texW == o.texW && texH == o.texH && tbw == o.tbw &&
+                   psm == o.psm && blockOff == o.blockOff &&
+                   cpsm == o.cpsm && csm == o.csm && csa == o.csa &&
+                   ta0 == o.ta0 && ta1 == o.ta1 && aem == o.aem;
+        }
+    };
+    struct HostRgbaTexHash
+    {
+        size_t operator()(const HostRgbaTexKey &k) const noexcept
+        {
+            size_t h = static_cast<size_t>(k.vramHash ^ (k.clutHash * 0x9E3779B97F4A7C15ull));
+            h = h * 1315423911u + (static_cast<size_t>(k.texW) | (static_cast<size_t>(k.texH) << 16u));
+            h = h * 1315423911u + (static_cast<size_t>(k.tbw) | (static_cast<size_t>(k.psm) << 8u) | (static_cast<size_t>(k.blockOff) << 16u));
+            h = h * 1315423911u + (static_cast<size_t>(k.cpsm) | (static_cast<size_t>(k.csm) << 8u) | (static_cast<size_t>(k.csa) << 16u));
+            h = h * 1315423911u + (static_cast<size_t>(k.ta0) | (static_cast<size_t>(k.ta1) << 8u) | (static_cast<size_t>(k.aem) << 16u));
+            return h;
+        }
+    };
+    struct HostRgbaTexEntry
+    {
+        HostRgbaTexKey key{};
+        GLuint glTex = 0u;
+        uint64_t lastUsedSeq = 0ull;
+        uint8_t lastWrapS = 0xFFu;
+        uint8_t lastWrapT = 0xFFu;
+    };
+
+    struct AsyncPboKey
+    {
+        uint32_t sbp = 0u;
+        uint32_t sbw = 1u;
+        uint8_t spsm = 0u;
+        uint16_t rrw = 0u;
+        uint16_t rrh = 0u;
+        bool operator==(const AsyncPboKey &o) const noexcept
+        {
+            return sbp == o.sbp && sbw == o.sbw && spsm == o.spsm && rrw == o.rrw && rrh == o.rrh;
+        }
+    };
+    struct AsyncPboKeyHash
+    {
+        size_t operator()(const AsyncPboKey &k) const noexcept
+        {
+            size_t h = k.sbp;
+            h = h * 1315423911u + k.sbw;
+            h = h * 1315423911u + k.spsm;
+            h = h * 1315423911u + (static_cast<size_t>(k.rrw) | (static_cast<size_t>(k.rrh) << 16u));
+            return h;
+        }
+    };
+    struct AsyncPboReadbackSlot
+    {
+        GLuint pbo[2] = {0u, 0u};
+        GLsync fence[2] = {nullptr, nullptr};
+        size_t pboBytes = 0u;
+        uint32_t copyW[2] = {0u, 0u};
+        uint32_t copyH[2] = {0u, 0u};
+        uint32_t writeIdx = 0u;
+        std::vector<uint8_t> lastCompletedBytes;
+    };
+
     struct RtStateCache
     {
         bool initialized = false;
@@ -981,6 +1070,7 @@ void main()
         int lastTexSizeW = -1, lastTexSizeH = -1;
         int lastActW = -1, lastActH = -1;
         int lastIsPal = -1;
+        int lastHwSample = -1;
         int lastTexaMode = -1;
         int lastDate = -1, lastDatm = -1;
         int lastRttScale = -1;
@@ -1001,6 +1091,7 @@ void main()
             ztst = colorMaskBits = depthMaskVal = abe = pabe = 0xFFu;
             alpha = UINT64_MAX;
             uniformsValid = false;
+            lastHwSample = -1;
             lastAteMode = -1;
             lastShaderBlend = -1;
             lastPreScaleSrcMode = -1;
@@ -1220,7 +1311,11 @@ struct GSGlBackend::Impl
     GLint locIsPaletted = -1;
     GLint locLinearFilter = -1;
     GLint locAnisoLevel = -1;
+    GLint locHwSample = -1;
     int anisoLevel = 1;
+    float maxGpuAniso = 1.0f;
+    bool hwTexCacheEnabled = false;
+    bool asyncReadbackEnabled = false;
     GLint locTfx = -1;
     GLint locTcc = -1;
     GLint locWrapMode = -1;
@@ -1263,6 +1358,10 @@ struct GSGlBackend::Impl
     std::unordered_map<DepthKey, GLuint, DepthKeyHash> depthTargets;
     std::unordered_map<GlFboPairKey, GLuint, GlFboPairHash> fbos;
     std::unordered_map<TexCacheKey, TexCacheEntry, TexCacheHash> texCache;
+    std::vector<HostRgbaTexEntry> hostRgbaTexCache;
+    std::unordered_map<HostRgbaTexKey, size_t, HostRgbaTexHash> hostRgbaTexIndex;
+    uint64_t hostRgbaLruSeq = 1ull;
+    std::unordered_map<AsyncPboKey, AsyncPboReadbackSlot, AsyncPboKeyHash> asyncPboSlots;
     std::vector<ClutCacheEntry> clutCache;
     std::unordered_map<ClutKey, size_t, ClutKeyHash> clutCacheIndex;
     uint64_t clutLruSeq = 1ull;
@@ -1311,6 +1410,19 @@ struct GSGlBackend::Impl
         for (auto &kv : texCache)
             glDeleteTextures(1, &kv.second.glTex);
         texCache.clear();
+        for (auto &e : hostRgbaTexCache)
+            if (e.glTex) glDeleteTextures(1, &e.glTex);
+        hostRgbaTexCache.clear();
+        hostRgbaTexIndex.clear();
+        for (auto &kv : asyncPboSlots)
+        {
+            for (int i = 0; i < 2; ++i)
+            {
+                if (kv.second.fence[i]) glDeleteSync(kv.second.fence[i]);
+                if (kv.second.pbo[i]) glDeleteBuffers(1, &kv.second.pbo[i]);
+            }
+        }
+        asyncPboSlots.clear();
         for (auto &c : clutCache)
             glDeleteTextures(1, &c.glTex);
         clutCache.clear();
@@ -2055,51 +2167,127 @@ struct GSGlBackend::Impl
                 const uint32_t ry1 = std::min<uint32_t>(static_cast<uint32_t>(ssay + rrh) * scale, bestDepthKey->height);
                 const uint32_t copyW = (rx1 > rx0) ? (rx1 - rx0) : 0u;
                 const uint32_t copyH = (ry1 > ry0) ? (ry1 - ry0) : 0u;
-                l2hDepthScratch.assign(static_cast<size_t>(copyW) * copyH, 0.0f);
-                if (copyW > 0u && copyH > 0u)
+
+                auto encodeDepth = [&](const float *depthPtr, uint32_t cw, uint32_t ch, std::vector<uint8_t> &out)
                 {
-                    glPixelStorei(GL_PACK_ALIGNMENT, 4);
-                    glReadPixels(static_cast<GLint>(rx0), static_cast<GLint>(ry0),
-                                 static_cast<GLsizei>(copyW), static_cast<GLsizei>(copyH),
-                                 GL_DEPTH_COMPONENT, GL_FLOAT, l2hDepthScratch.data());
+                    out.clear();
+                    out.reserve((static_cast<size_t>(total) * bpp + 7u) / 8u);
+                    const double maxZ = (spsm == GS_PSM_Z16 || spsm == GS_PSM_Z16S)
+                                            ? 65535.0
+                                            : ((spsm == GS_PSM_Z32) ? 4294967295.0 : 16777215.0);
+                    for (uint32_t y = 0u; y < rrh; ++y)
+                    {
+                        const uint32_t sy = std::min<uint32_t>(y * scale + scale / 2u, ch > 0u ? (ch - 1u) : 0u);
+                        for (uint32_t x = 0u; x < rrw; ++x)
+                        {
+                            const uint32_t sx = std::min<uint32_t>(x * scale + scale / 2u, cw > 0u ? (cw - 1u) : 0u);
+                            const float d = (cw > 0u && ch > 0u && depthPtr)
+                                                ? depthPtr[static_cast<size_t>(sy) * cw + sx]
+                                                : 0.0f;
+                            const uint32_t zVal = static_cast<uint32_t>(std::llround(std::clamp(static_cast<double>(d), 0.0, 1.0) * maxZ));
+                            if (bpp == 32u)
+                            {
+                                out.push_back(static_cast<uint8_t>(zVal));
+                                out.push_back(static_cast<uint8_t>(zVal >> 8u));
+                                out.push_back(static_cast<uint8_t>(zVal >> 16u));
+                                out.push_back(static_cast<uint8_t>(zVal >> 24u));
+                            }
+                            else if (bpp == 24u)
+                            {
+                                out.push_back(static_cast<uint8_t>(zVal));
+                                out.push_back(static_cast<uint8_t>(zVal >> 8u));
+                                out.push_back(static_cast<uint8_t>(zVal >> 16u));
+                            }
+                            else
+                            {
+                                out.push_back(static_cast<uint8_t>(zVal));
+                                out.push_back(static_cast<uint8_t>(zVal >> 8u));
+                            }
+                        }
+                    }
+                };
+
+                if (asyncReadbackEnabled && glFenceSync && copyW > 0u && copyH > 0u)
+                {
+                    const AsyncPboKey pkey{sbp, sbw, spsm, static_cast<uint16_t>(rrw), static_cast<uint16_t>(rrh)};
+                    AsyncPboReadbackSlot &slot = asyncPboSlots[pkey];
+                    const size_t neededBytes = static_cast<size_t>(copyW) * copyH * sizeof(float);
+                    if (slot.pbo[0] == 0u)
+                        glGenBuffers(2, slot.pbo);
+                    if (slot.pboBytes < neededBytes)
+                    {
+                        for (int i = 0; i < 2; ++i)
+                        {
+                            if (slot.fence[i]) { glDeleteSync(slot.fence[i]); slot.fence[i] = nullptr; }
+                            glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo[i]);
+                            glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(neededBytes), nullptr, GL_STREAM_READ);
+                        }
+                        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                        slot.pboBytes = neededBytes;
+                        slot.lastCompletedBytes.clear();
+                    }
+                    auto tryHarvestDepth = [&](uint32_t idx)
+                    {
+                        if (!slot.fence[idx])
+                            return;
+                        const GLenum wr = glClientWaitSync(slot.fence[idx], 0, 0);
+                        if (wr == GL_ALREADY_SIGNALED || wr == GL_CONDITION_SATISFIED)
+                        {
+                            glDeleteSync(slot.fence[idx]);
+                            slot.fence[idx] = nullptr;
+                            const size_t bytes = static_cast<size_t>(slot.copyW[idx]) * slot.copyH[idx] * sizeof(float);
+                            glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo[idx]);
+                            const void *mapped = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(bytes), GL_MAP_READ_BIT);
+                            if (mapped)
+                            {
+                                encodeDepth(static_cast<const float *>(mapped), slot.copyW[idx], slot.copyH[idx], slot.lastCompletedBytes);
+                                glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                            }
+                            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                        }
+                    };
+                    tryHarvestDepth(slot.writeIdx ^ 1u);
+                    tryHarvestDepth(slot.writeIdx);
+
+                    if (slot.fence[slot.writeIdx] == nullptr)
+                    {
+                        const uint32_t wi = slot.writeIdx;
+                        slot.copyW[wi] = copyW;
+                        slot.copyH[wi] = copyH;
+                        glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo[wi]);
+                        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                        glReadPixels(static_cast<GLint>(rx0), static_cast<GLint>(ry0),
+                                     static_cast<GLsizei>(copyW), static_cast<GLsizei>(copyH),
+                                     GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+                        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                        slot.fence[wi] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                        slot.writeIdx = wi ^ 1u;
+                    }
+                    if (slot.lastCompletedBytes.empty())
+                    {
+                        l2hDepthScratch.assign(static_cast<size_t>(copyW) * copyH, 0.0f);
+                        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                        glReadPixels(static_cast<GLint>(rx0), static_cast<GLint>(ry0),
+                                     static_cast<GLsizei>(copyW), static_cast<GLsizei>(copyH),
+                                     GL_DEPTH_COMPONENT, GL_FLOAT, l2hDepthScratch.data());
+                        encodeDepth(l2hDepthScratch.data(), copyW, copyH, slot.lastCompletedBytes);
+                    }
+                    buf = slot.lastCompletedBytes;
+                }
+                else
+                {
+                    l2hDepthScratch.assign(static_cast<size_t>(copyW) * copyH, 0.0f);
+                    if (copyW > 0u && copyH > 0u)
+                    {
+                        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                        glReadPixels(static_cast<GLint>(rx0), static_cast<GLint>(ry0),
+                                     static_cast<GLsizei>(copyW), static_cast<GLsizei>(copyH),
+                                     GL_DEPTH_COMPONENT, GL_FLOAT, l2hDepthScratch.data());
+                    }
+                    encodeDepth(l2hDepthScratch.data(), copyW, copyH, buf);
                 }
                 glBindFramebuffer(GL_FRAMEBUFFER, 0u);
                 didGlRead = true;
-
-                const double maxZ = (spsm == GS_PSM_Z16 || spsm == GS_PSM_Z16S)
-                                        ? 65535.0
-                                        : ((spsm == GS_PSM_Z32) ? 4294967295.0 : 16777215.0);
-                buf.reserve((static_cast<size_t>(total) * bpp + 7u) / 8u);
-                for (uint32_t y = 0u; y < rrh; ++y)
-                {
-                    const uint32_t sy = std::min<uint32_t>(y * scale + scale / 2u, copyH > 0u ? (copyH - 1u) : 0u);
-                    for (uint32_t x = 0u; x < rrw; ++x)
-                    {
-                        const uint32_t sx = std::min<uint32_t>(x * scale + scale / 2u, copyW > 0u ? (copyW - 1u) : 0u);
-                        const float d = (copyW > 0u && copyH > 0u)
-                                            ? l2hDepthScratch[static_cast<size_t>(sy) * copyW + sx]
-                                            : 0.0f;
-                        const uint32_t zVal = static_cast<uint32_t>(std::llround(std::clamp(static_cast<double>(d), 0.0, 1.0) * maxZ));
-                        if (bpp == 32u)
-                        {
-                            buf.push_back(static_cast<uint8_t>(zVal));
-                            buf.push_back(static_cast<uint8_t>(zVal >> 8u));
-                            buf.push_back(static_cast<uint8_t>(zVal >> 16u));
-                            buf.push_back(static_cast<uint8_t>(zVal >> 24u));
-                        }
-                        else if (bpp == 24u)
-                        {
-                            buf.push_back(static_cast<uint8_t>(zVal));
-                            buf.push_back(static_cast<uint8_t>(zVal >> 8u));
-                            buf.push_back(static_cast<uint8_t>(zVal >> 16u));
-                        }
-                        else
-                        {
-                            buf.push_back(static_cast<uint8_t>(zVal));
-                            buf.push_back(static_cast<uint8_t>(zVal >> 8u));
-                        }
-                    }
-                }
                 activeTransferState.copiedPixels = total;
             }
         }
@@ -2167,42 +2355,113 @@ struct GSGlBackend::Impl
                                           GL_COLOR_BUFFER_BIT, (scale > 1) ? GL_LINEAR : GL_NEAREST);
                     }
 
-                    glBindFramebuffer(GL_READ_FRAMEBUFFER, mirrorDrawFbo);
-                    l2hPixelScratch.resize(total);
-                    glPixelStorei(GL_PACK_ALIGNMENT, 4);
-                    glReadPixels(0, 0, static_cast<GLsizei>(rrw), static_cast<GLsizei>(rrh),
-                                 GL_RGBA, GL_UNSIGNED_BYTE, l2hPixelScratch.data());
-                    glBindFramebuffer(GL_FRAMEBUFFER, 0u);
-                    didGlRead = true;
-
-                    buf.reserve((static_cast<size_t>(total) * bpp + 7u) / 8u);
-                    for (uint32_t pixel = 0u; pixel < total; ++pixel)
+                    auto encodeColor = [&](const uint32_t *rgbaPtr, std::vector<uint8_t> &out)
                     {
-                        const uint32_t value = l2hPixelScratch[pixel];
-                        switch (bpp)
+                        out.clear();
+                        out.reserve((static_cast<size_t>(total) * bpp + 7u) / 8u);
+                        for (uint32_t pixel = 0u; pixel < total; ++pixel)
                         {
-                        case 32:
-                            buf.push_back(static_cast<uint8_t>(value));
-                            buf.push_back(static_cast<uint8_t>(value >> 8u));
-                            buf.push_back(static_cast<uint8_t>(value >> 16u));
-                            buf.push_back(static_cast<uint8_t>(value >> 24u));
-                            break;
-                        case 24:
-                            buf.push_back(static_cast<uint8_t>(value));
-                            buf.push_back(static_cast<uint8_t>(value >> 8u));
-                            buf.push_back(static_cast<uint8_t>(value >> 16u));
-                            break;
-                        case 16:
+                            const uint32_t value = rgbaPtr[pixel];
+                            switch (bpp)
+                            {
+                            case 32:
+                                out.push_back(static_cast<uint8_t>(value));
+                                out.push_back(static_cast<uint8_t>(value >> 8u));
+                                out.push_back(static_cast<uint8_t>(value >> 16u));
+                                out.push_back(static_cast<uint8_t>(value >> 24u));
+                                break;
+                            case 24:
+                                out.push_back(static_cast<uint8_t>(value));
+                                out.push_back(static_cast<uint8_t>(value >> 8u));
+                                out.push_back(static_cast<uint8_t>(value >> 16u));
+                                break;
+                            case 16:
+                            {
+                                const uint16_t p16 = Rgba8888ToRgba5551(value);
+                                out.push_back(static_cast<uint8_t>(p16));
+                                out.push_back(static_cast<uint8_t>(p16 >> 8u));
+                                break;
+                            }
+                            default:
+                                break;
+                            }
+                        }
+                    };
+
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, mirrorDrawFbo);
+                    if (asyncReadbackEnabled && glFenceSync)
+                    {
+                        const AsyncPboKey pkey{sbp, sbw, spsm, static_cast<uint16_t>(rrw), static_cast<uint16_t>(rrh)};
+                        AsyncPboReadbackSlot &slot = asyncPboSlots[pkey];
+                        const size_t neededBytes = static_cast<size_t>(total) * sizeof(uint32_t);
+                        if (slot.pbo[0] == 0u)
+                            glGenBuffers(2, slot.pbo);
+                        if (slot.pboBytes < neededBytes)
                         {
-                            const uint16_t p16 = Rgba8888ToRgba5551(value);
-                            buf.push_back(static_cast<uint8_t>(p16));
-                            buf.push_back(static_cast<uint8_t>(p16 >> 8u));
-                            break;
+                            for (int i = 0; i < 2; ++i)
+                            {
+                                if (slot.fence[i]) { glDeleteSync(slot.fence[i]); slot.fence[i] = nullptr; }
+                                glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo[i]);
+                                glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(neededBytes), nullptr, GL_STREAM_READ);
+                            }
+                            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                            slot.pboBytes = neededBytes;
+                            slot.lastCompletedBytes.clear();
                         }
-                        default:
-                            break;
+                        auto tryHarvestColor = [&](uint32_t idx)
+                        {
+                            if (!slot.fence[idx])
+                                return;
+                            const GLenum wr = glClientWaitSync(slot.fence[idx], 0, 0);
+                            if (wr == GL_ALREADY_SIGNALED || wr == GL_CONDITION_SATISFIED)
+                            {
+                                glDeleteSync(slot.fence[idx]);
+                                slot.fence[idx] = nullptr;
+                                glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo[idx]);
+                                const void *mapped = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(neededBytes), GL_MAP_READ_BIT);
+                                if (mapped)
+                                {
+                                    encodeColor(static_cast<const uint32_t *>(mapped), slot.lastCompletedBytes);
+                                    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                                }
+                                glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                            }
+                        };
+                        tryHarvestColor(slot.writeIdx ^ 1u);
+                        tryHarvestColor(slot.writeIdx);
+
+                        if (slot.fence[slot.writeIdx] == nullptr)
+                        {
+                            const uint32_t wi = slot.writeIdx;
+                            glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo[wi]);
+                            glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                            glReadPixels(0, 0, static_cast<GLsizei>(rrw), static_cast<GLsizei>(rrh),
+                                         GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                            slot.fence[wi] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                            slot.writeIdx = wi ^ 1u;
                         }
+                        if (slot.lastCompletedBytes.empty())
+                        {
+                            l2hPixelScratch.resize(total);
+                            glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                            glReadPixels(0, 0, static_cast<GLsizei>(rrw), static_cast<GLsizei>(rrh),
+                                         GL_RGBA, GL_UNSIGNED_BYTE, l2hPixelScratch.data());
+                            encodeColor(l2hPixelScratch.data(), slot.lastCompletedBytes);
+                        }
+                        buf = slot.lastCompletedBytes;
                     }
+                    else
+                    {
+                        l2hPixelScratch.resize(total);
+                        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                        glReadPixels(0, 0, static_cast<GLsizei>(rrw), static_cast<GLsizei>(rrh),
+                                     GL_RGBA, GL_UNSIGNED_BYTE, l2hPixelScratch.data());
+                        encodeColor(l2hPixelScratch.data(), buf);
+                    }
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+                    rtStateCache.invalidateTarget();
+                    didGlRead = true;
                     activeTransferState.copiedPixels = total;
                 }
             }
@@ -2618,6 +2877,7 @@ struct GSGlBackend::Impl
         locIsPaletted = glGetUniformLocation(gsProgram, "uIsPaletted");
         locLinearFilter = glGetUniformLocation(gsProgram, "uLinearFilter");
         locAnisoLevel = glGetUniformLocation(gsProgram, "uAnisoLevel");
+        locHwSample = glGetUniformLocation(gsProgram, "uHwSample");
         locTfx = glGetUniformLocation(gsProgram, "uTfx");
         locTcc = glGetUniformLocation(gsProgram, "uTcc");
         locWrapMode = glGetUniformLocation(gsProgram, "uWrapMode");
@@ -2641,21 +2901,38 @@ struct GSGlBackend::Impl
         locFpsmisCt24 = glGetUniformLocation(gsProgram, "uFpsmisCt24");
         locPreScaleSrcMode = glGetUniformLocation(gsProgram, "uPreScaleSrcMode");
 
-        anisoLevel = []() -> int
+        auto parseBoolEnvLocal = [](const char *name, bool defaultVal) -> bool
         {
-            if (const char *diff = std::getenv("MSAE_DECOMP_DIFF"))
-            {
-                if (diff[0] == '1' && diff[1] == '\0')
-                    return 1;
-            }
-            bool gfxEnh = false;
-            if (const char *enh = std::getenv("MSAE_GFX_ENHANCE"))
-            {
-                gfxEnh = (enh[0] == '1' && enh[1] == '\0') ||
-                         std::strcmp(enh, "true") == 0 || std::strcmp(enh, "TRUE") == 0 ||
-                         std::strcmp(enh, "on") == 0 || std::strcmp(enh, "ON") == 0;
-            }
-            int level = gfxEnh ? 16 : 1;
+            const char *val = std::getenv(name);
+            if (!val || val[0] == '\0')
+                return defaultVal;
+            if (val[0] == '0' && val[1] == '\0')
+                return false;
+            if (val[0] == '1' && val[1] == '\0')
+                return true;
+            if (std::strcmp(val, "false") == 0 || std::strcmp(val, "FALSE") == 0 ||
+                std::strcmp(val, "off") == 0 || std::strcmp(val, "OFF") == 0)
+                return false;
+            if (std::strcmp(val, "true") == 0 || std::strcmp(val, "TRUE") == 0 ||
+                std::strcmp(val, "on") == 0 || std::strcmp(val, "ON") == 0)
+                return true;
+            return std::atoi(val) != 0;
+        };
+
+        const bool diffActive = parseBoolEnvLocal("MSAE_DECOMP_DIFF", false);
+        const bool gfxEnhActive = !diffActive && parseBoolEnvLocal("MSAE_GFX_ENHANCE", false);
+
+        maxGpuAniso = 1.0f;
+        glGetFloatv(kGlMaxTextureMaxAnisotropyExt, &maxGpuAniso);
+        while (glGetError() != GL_NO_ERROR) {}
+        if (!std::isfinite(maxGpuAniso) || maxGpuAniso < 1.0f)
+            maxGpuAniso = 1.0f;
+
+        anisoLevel = [&]() -> int
+        {
+            if (diffActive)
+                return 1;
+            int level = gfxEnhActive ? 16 : 1;
             if (const char *env = std::getenv("MSAE_ANISO"))
             {
                 if (env[0] != '\0')
@@ -2666,8 +2943,11 @@ struct GSGlBackend::Impl
                         level = std::max(1, std::min(16, static_cast<int>(parsed)));
                 }
             }
-            return level;
+            return std::min(level, static_cast<int>(maxGpuAniso));
         }();
+
+        hwTexCacheEnabled = !diffActive && parseBoolEnvLocal("MSAE_HW_TEX_CACHE", gfxEnhActive || anisoLevel > 1);
+        asyncReadbackEnabled = !diffActive && parseBoolEnvLocal("MSAE_ASYNC_READBACK", gfxEnhActive);
 
         glUseProgram(gsProgram);
         glUniform1i(locTexIdx, 0);
@@ -2677,12 +2957,18 @@ struct GSGlBackend::Impl
         glUniform1i(locRttScale, 1);
         glUniform1i(locShaderBlend, 0);
         glUniform1i(locPreScaleSrcMode, 0);
+        if (locHwSample >= 0)
+            glUniform1i(locHwSample, 0);
         if (locAnisoLevel >= 0)
             glUniform1i(locAnisoLevel, anisoLevel);
         if (resScale > 1u || msae_perf::enabled())
             std::fprintf(stderr, "[gs_gl] resScale=%ux\n", resScale);
         if (anisoLevel > 1)
             std::fprintf(stderr, "[gs_gl] aniso=%dx\n", anisoLevel);
+        if (hwTexCacheEnabled)
+            std::fprintf(stderr, "[gs_gl] hwTexCache=on (maxAniso=%.0fx)\n", maxGpuAniso);
+        if (asyncReadbackEnabled)
+            std::fprintf(stderr, "[gs_gl] asyncReadback=on\n");
 
         const GLuint pVs = compileShader(GL_VERTEX_SHADER, kPresentVertexShader, "present_vs");
         const GLuint pFs = compileShader(GL_FRAGMENT_SHADER, kPresentFragmentShader, "present_fs");
@@ -3259,55 +3545,51 @@ struct GSGlBackend::Impl
         return fbo;
     }
 
-    GLuint GetOrUploadClut(const GlDrawKey &k)
+    void computeClutParams(const GlDrawKey &k, bool &outFourBit, uint32_t &outCount, bool &outSixteenBit,
+                           uint32_t &outClutBase, bool &outEightBitCsm1) const noexcept
     {
-        const bool fourBit = isFourBitIndexedPsm(k.tpsm);
-        const uint32_t count = fourBit ? 16u : 256u;
-        const bool sixteenBit = k.cpsm == GS_PSM_CT16 || k.cpsm == GS_PSM_CT16S;
-        const uint32_t csaMask = sixteenBit ? 0x1Fu : 0x0Fu;
-        const uint32_t clutBase = (static_cast<uint32_t>(k.csa) & csaMask) << 4u;
-        const bool eightBitCsm1 = !sixteenBit && k.csm == 0u && isEightBitIndexedPsm(k.tpsm);
-        const GSTexaReg texa{k.ta0, k.aem != 0u, k.ta1};
+        outFourBit = isFourBitIndexedPsm(k.tpsm);
+        outCount = outFourBit ? 16u : 256u;
+        outSixteenBit = (k.cpsm == GS_PSM_CT16 || k.cpsm == GS_PSM_CT16S);
+        const uint32_t csaMask = outSixteenBit ? 0x1Fu : 0x0Fu;
+        outClutBase = (static_cast<uint32_t>(k.csa) & csaMask) << 4u;
+        outEightBitCsm1 = !outSixteenBit && k.csm == 0u && isEightBitIndexedPsm(k.tpsm);
+    }
 
-        auto clutIndexOf = [&](uint32_t srcIdx) -> uint32_t
+    uint32_t resolveClutIndex(uint32_t srcIdx, bool sixteenBit, uint32_t clutBase, bool eightBitCsm1) const noexcept
+    {
+        if (eightBitCsm1)
         {
-            if (eightBitCsm1)
-            {
-                const uint32_t block = std::min((srcIdx & 0xF0u) + clutBase, 240u);
-                return block + (srcIdx & 0x0Fu);
-            }
-            return (clutBase + srcIdx) & (sixteenBit ? 0x1FFu : 0x0FFu);
-        };
+            const uint32_t block = std::min((srcIdx & 0xF0u) + clutBase, 240u);
+            return block + (srcIdx & 0x0Fu);
+        }
+        return (clutBase + srcIdx) & (sixteenBit ? 0x1FFu : 0x0FFu);
+    }
 
-        // Key the cache on the CLUT content actually consumed by this draw. Keying on a
-        // global "a CLUT load happened" generation invalidated every cached palette on
-        // every load, which forced one 256x1 re-upload per draw.
+    uint64_t computeClutContentHash(const GlDrawKey &k, bool fourBit, uint32_t count, bool sixteenBit,
+                                    uint32_t clutBase, bool eightBitCsm1) const noexcept
+    {
         uint64_t contentHash = 0xcbf29ce484222325ull;
         for (uint32_t i = 0u; i < count; ++i)
         {
             const uint32_t srcIdx = fourBit ? (i & 0x0Fu) : i;
-            const uint32_t clutIndex = clutIndexOf(srcIdx);
+            const uint32_t clutIndex = resolveClutIndex(srcIdx, sixteenBit, clutBase, eightBitCsm1);
             const uint32_t lo = clut[clutIndex];
             contentHash = (contentHash ^ lo) * 0x100000001b3ull;
             if (!sixteenBit)
                 contentHash = (contentHash ^ clut[clutIndex + 256u]) * 0x100000001b3ull;
         }
+        return contentHash;
+    }
 
-        const ClutKey ckey{contentHash, k.cpsm, k.csm, k.csa, fourBit ? 1u : 0u, k.ta0, k.ta1, k.aem};
-        auto idxIt = clutCacheIndex.find(ckey);
-        if (idxIt != clutCacheIndex.end())
-        {
-            auto &e = clutCache[idxIt->second];
-            e.lastUsedSeq = ++clutLruSeq;
-            return e.glTex;
-        }
-
-        std::array<uint32_t, 256> decoded{};
-
+    void decodeClutEntries(const GlDrawKey &k, bool fourBit, uint32_t count, bool sixteenBit,
+                           uint32_t clutBase, bool eightBitCsm1, std::array<uint32_t, 256> &decoded) const noexcept
+    {
+        const GSTexaReg texa{k.ta0, k.aem != 0u, k.ta1};
         for (uint32_t i = 0u; i < count; ++i)
         {
             const uint32_t srcIdx = fourBit ? (i & 0x0Fu) : i;
-            const uint32_t clutIndex = clutIndexOf(srcIdx);
+            const uint32_t clutIndex = resolveClutIndex(srcIdx, sixteenBit, clutBase, eightBitCsm1);
             uint32_t rgba = 0xFFFF00FFu;
             switch (k.cpsm)
             {
@@ -3332,6 +3614,30 @@ struct GSGlBackend::Impl
             }
             decoded[i] = rgba;
         }
+    }
+
+    GLuint GetOrUploadClut(const GlDrawKey &k)
+    {
+        bool fourBit = false, sixteenBit = false, eightBitCsm1 = false;
+        uint32_t count = 0u, clutBase = 0u;
+        computeClutParams(k, fourBit, count, sixteenBit, clutBase, eightBitCsm1);
+
+        // Key the cache on the CLUT content actually consumed by this draw. Keying on a
+        // global "a CLUT load happened" generation invalidated every cached palette on
+        // every load, which forced one 256x1 re-upload per draw.
+        const uint64_t contentHash = computeClutContentHash(k, fourBit, count, sixteenBit, clutBase, eightBitCsm1);
+
+        const ClutKey ckey{contentHash, k.cpsm, k.csm, k.csa, fourBit ? 1u : 0u, k.ta0, k.ta1, k.aem};
+        auto idxIt = clutCacheIndex.find(ckey);
+        if (idxIt != clutCacheIndex.end())
+        {
+            auto &e = clutCache[idxIt->second];
+            e.lastUsedSeq = ++clutLruSeq;
+            return e.glTex;
+        }
+
+        std::array<uint32_t, 256> decoded{};
+        decodeClutEntries(k, fourBit, count, sixteenBit, clutBase, eightBitCsm1, decoded);
 
         GLuint tex = 0u;
         glActiveTexture(GL_TEXTURE4);
@@ -3362,6 +3668,235 @@ struct GSGlBackend::Impl
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, decoded.data());
         ++dgClutUploadCalls;
+        return tex;
+    }
+
+    GLuint GetOrUploadHwRgbaTexture(const GlDrawKey &k)
+    {
+        if (!vram)
+            return 0u;
+
+        const bool paletted = isIndexedPsm(k.tpsm);
+        uint32_t startPage = 0u, pages = 1u;
+        calcPageSpan(k.tbp0, k.tbw, k.tpsm, k.texW, k.texH, startPage, pages);
+
+        // Defer live GPU render targets to GetOrUploadTexture().
+        if (!paletted && (k.tbp0 & 31u) == 0u &&
+            (k.tpsm == GS_PSM_CT32 || k.tpsm == GS_PSM_CT24 || k.tpsm == GS_PSM_CT16 || k.tpsm == GS_PSM_CT16S))
+        {
+            const uint64_t dirtyGen = MaxPageGen(startPage, pages);
+            const uint32_t fbp = k.tbp0 >> 5u;
+            const uint32_t effTbw = std::max<uint32_t>(k.tbw, 1u);
+            for (auto &kv : fboTargets)
+            {
+                if (kv.first.fbp != fbp || kv.first.fbw != effTbw ||
+                    !areColorFormatsCompatible(kv.first.psm, k.tpsm))
+                    continue;
+                if (kv.second.lastGpuWriteGen == 0ull)
+                    continue;
+                const uint64_t freshGen = std::max(kv.second.lastGpuWriteGen, kv.second.lastVramWriteGen);
+                if (freshGen >= dirtyGen)
+                    return 0u;
+            }
+        }
+
+        uint64_t vramContentHash = 0xcbf29ce484222325ull;
+        for (uint32_t i = 0u; i < pages; ++i)
+            vramContentHash = (vramContentHash ^ PageContentHash(startPage + i)) * 0x100000001b3ull;
+
+        bool fourBit = false, sixteenBit = false, eightBitCsm1 = false;
+        uint32_t clutCount = 0u, clutBase = 0u;
+        uint64_t clutHash = 0ull;
+        if (paletted)
+        {
+            computeClutParams(k, fourBit, clutCount, sixteenBit, clutBase, eightBitCsm1);
+            clutHash = computeClutContentHash(k, fourBit, clutCount, sixteenBit, clutBase, eightBitCsm1);
+        }
+
+        const HostRgbaTexKey key{
+            vramContentHash,
+            clutHash,
+            k.texW,
+            k.texH,
+            k.tbw,
+            k.tpsm,
+            static_cast<uint8_t>(k.tbp0 & 31u),
+            paletted ? k.cpsm : static_cast<uint8_t>(0u),
+            paletted ? k.csm : static_cast<uint8_t>(0u),
+            paletted ? k.csa : static_cast<uint8_t>(0u),
+            k.ta0,
+            k.ta1,
+            k.aem};
+
+        const uint8_t wrapS = static_cast<uint8_t>(k.clamp & 0x3u);
+        const uint8_t wrapT = static_cast<uint8_t>((k.clamp >> 2u) & 0x3u);
+
+        auto idxIt = hostRgbaTexIndex.find(key);
+        if (idxIt != hostRgbaTexIndex.end())
+        {
+            HostRgbaTexEntry &entry = hostRgbaTexCache[idxIt->second];
+            entry.lastUsedSeq = ++hostRgbaLruSeq;
+            if (entry.lastWrapS != wrapS || entry.lastWrapT != wrapT)
+            {
+                glActiveTexture(GL_TEXTURE4);
+                glBindTexture(GL_TEXTURE_2D, entry.glTex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (wrapS == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (wrapT == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                entry.lastWrapS = wrapS;
+                entry.lastWrapT = wrapT;
+            }
+            return entry.glTex;
+        }
+
+        const uint32_t w = k.texW;
+        const uint32_t h = k.texH;
+        const uint32_t bw = k.tbw;
+        const uint32_t tbp0 = k.tbp0;
+        const GSTexaReg texa{k.ta0, k.aem != 0u, k.ta1};
+
+        texScratch.resize(static_cast<size_t>(w) * h * 4u);
+        uint32_t *dst = reinterpret_cast<uint32_t *>(texScratch.data());
+
+        if (paletted)
+        {
+            std::array<uint32_t, 256> decoded{};
+            decodeClutEntries(k, fourBit, clutCount, sixteenBit, clutBase, eightBitCsm1, decoded);
+            if (k.tpsm == GS_PSM_T8)
+            {
+                const uint32_t pagesPerRow = std::max<uint32_t>(1u, bw >> 1u);
+                for (uint32_t y = 0u; y < h; ++y)
+                {
+                    const uint32_t pageRow = (tbp0 >> 5u) + (y >> 6u) * pagesPerRow;
+                    const uint32_t blockOff = tbp0 & 0x1Fu;
+                    const uint8_t *blockRow = GSPSMT8::blockTable8[(y >> 4u) & 3u];
+                    const uint8_t *colRow = GSPSMT8::columnTable8[y & 0x0Fu];
+                    for (uint32_t x = 0u; x < w; ++x)
+                    {
+                        const uint32_t page = pageRow + (x >> 7u);
+                        const uint32_t blockId = blockOff + blockRow[(x >> 4u) & 7u];
+                        const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) + (blockId & 0x1Fu) * 256u +
+                                               static_cast<uint32_t>(colRow[x & 0x0Fu])) &
+                                              kVramMask8;
+                        dst[y * w + x] = decoded[vram[addr]];
+                    }
+                }
+            }
+            else if (k.tpsm == GS_PSM_T4)
+            {
+                const uint32_t pagesPerRow = std::max<uint32_t>(1u, bw >> 1u);
+                for (uint32_t y = 0u; y < h; ++y)
+                {
+                    const uint32_t pageRow = (tbp0 >> 5u) + (y >> 7u) * pagesPerRow;
+                    const uint32_t blockOff = tbp0 & 0x1Fu;
+                    const uint8_t *blockRow = GSPSMT4::blockTable4[(y >> 4u) & 7u];
+                    const uint16_t *colRow = GSPSMT4::columnTable4[y & 0x0Fu];
+                    for (uint32_t x = 0u; x < w; ++x)
+                    {
+                        const uint32_t page = pageRow + (x >> 7u);
+                        const uint32_t blockId = blockOff + blockRow[(x >> 5u) & 3u];
+                        const uint32_t nibbleAddr = (page << 14u) + ((blockId >> 5u) << 14u) + (blockId & 0x1Fu) * 512u +
+                                                    static_cast<uint32_t>(colRow[x & 0x1Fu]);
+                        const uint8_t packed = vram[(nibbleAddr >> 1u) & kVramMask8];
+                        dst[y * w + x] = decoded[(packed >> ((nibbleAddr & 1u) * 4u)) & 0x0Fu];
+                    }
+                }
+            }
+            else
+            {
+                for (uint32_t y = 0u; y < h; ++y)
+                    for (uint32_t x = 0u; x < w; ++x)
+                        dst[y * w + x] = decoded[ReadVramPixel(k.tpsm, tbp0, bw, x, y) & 0xFFu];
+            }
+        }
+        else if (k.tpsm == GS_PSM_CT32 || k.tpsm == GS_PSM_CT24)
+        {
+            for (uint32_t y = 0u; y < h; ++y)
+            {
+                const uint32_t pageRow = (tbp0 >> 5u) + (y >> 5u) * bw;
+                const uint32_t blockOff = tbp0 & 0x1Fu;
+                const uint8_t *blockRow = GSPSMCT32::blockTable32[(y >> 3u) & 3u];
+                const uint8_t *colRow = GSPSMCT32::columnTable32[y & 7u];
+                for (uint32_t x = 0u; x < w; ++x)
+                {
+                    const uint32_t page = pageRow + (x >> 6u);
+                    const uint32_t blockId = blockOff + blockRow[(x >> 3u) & 7u];
+                    const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) + (blockId & 0x1Fu) * 256u +
+                                           static_cast<uint32_t>(colRow[x & 7u]) * 4u) &
+                                          kVramMask32;
+                    uint32_t px;
+                    std::memcpy(&px, vram + addr, 4u);
+                    if (k.tpsm == GS_PSM_CT24)
+                        px = applyTexa(texa, GS_PSM_CT24, px & 0x00FFFFFFu);
+                    dst[y * w + x] = px;
+                }
+            }
+        }
+        else if (k.tpsm == GS_PSM_CT16 || k.tpsm == GS_PSM_CT16S)
+        {
+            const auto &bTable = (k.tpsm == GS_PSM_CT16S) ? GSPSMCT16::blockTable16S : GSPSMCT16::blockTable16;
+            for (uint32_t y = 0u; y < h; ++y)
+            {
+                const uint32_t pageRow = (tbp0 >> 5u) + (y >> 6u) * bw;
+                const uint32_t blockOff = tbp0 & 0x1Fu;
+                const uint32_t colOff = ((y >> 1u) & 3u) * 64u;
+                const uint8_t *blockRow = bTable[(y >> 3u) & 7u];
+                const uint8_t *colRow = GSPSMCT16::columnTable16[y & 1u];
+                for (uint32_t x = 0u; x < w; ++x)
+                {
+                    const uint32_t page = pageRow + (x >> 6u);
+                    const uint32_t blockId = blockOff + blockRow[(x >> 4u) & 3u];
+                    const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) + (blockId & 0x1Fu) * 256u +
+                                           colOff + static_cast<uint32_t>(colRow[x & 0x0Fu]) * 2u) &
+                                          kVramMask16;
+                    uint16_t raw;
+                    std::memcpy(&raw, vram + addr, 2u);
+                    dst[y * w + x] = applyTexa(texa, k.tpsm, Rgba5551ToRgba8888(raw));
+                }
+            }
+        }
+        else
+        {
+            for (uint32_t y = 0u; y < h; ++y)
+                for (uint32_t x = 0u; x < w; ++x)
+                    dst[y * w + x] = applyTexa(texa, k.tpsm, ReadVramPixel(k.tpsm, tbp0, bw, x, y));
+        }
+
+        GLuint tex = 0u;
+        glActiveTexture(GL_TEXTURE4);
+        if (hostRgbaTexCache.size() >= kHostRgbaTexCacheCapacity)
+        {
+            auto oldest = std::min_element(hostRgbaTexCache.begin(), hostRgbaTexCache.end(),
+                                           [](const HostRgbaTexEntry &a, const HostRgbaTexEntry &b)
+                                           { return a.lastUsedSeq < b.lastUsedSeq; });
+            const size_t slotIdx = static_cast<size_t>(oldest - hostRgbaTexCache.begin());
+            hostRgbaTexIndex.erase(oldest->key);
+            tex = oldest->glTex;
+            oldest->key = key;
+            oldest->lastUsedSeq = ++hostRgbaLruSeq;
+            oldest->lastWrapS = wrapS;
+            oldest->lastWrapT = wrapT;
+            hostRgbaTexIndex.emplace(key, slotIdx);
+        }
+        else
+        {
+            glGenTextures(1, &tex);
+            const size_t slotIdx = hostRgbaTexCache.size();
+            hostRgbaTexCache.push_back({key, tex, ++hostRgbaLruSeq, wrapS, wrapT});
+            hostRgbaTexIndex.emplace(key, slotIdx);
+        }
+
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, dst);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (wrapS == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (wrapT == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+        if (anisoLevel > 1)
+            glTexParameterf(GL_TEXTURE_2D, kGlTextureMaxAnisotropyExt, static_cast<float>(anisoLevel));
+        ++dgTexUploadCalls;
         return tex;
     }
 
@@ -3941,6 +4476,7 @@ struct GSGlBackend::Impl
         }
 
         bool isPaletted = false;
+        bool hwSample = false;
         uint32_t actualW = k.texW;
         uint32_t actualH = k.texH;
         bool isRtt = false;
@@ -3949,9 +4485,23 @@ struct GSGlBackend::Impl
         const auto tTex0 = s_blendAuditOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (k.tme)
         {
-            boundTex = GetOrUploadTexture(k, isPaletted, actualW, actualH, isRtt);
-            if (isPaletted)
-                boundClut = GetOrUploadClut(k);
+            const uint32_t wrapS = static_cast<uint32_t>(k.clamp & 0x3u);
+            const uint32_t wrapT = static_cast<uint32_t>((k.clamp >> 2u) & 0x3u);
+            if (hwTexCacheEnabled && k.fst == 0 && k.linearFilter != 0 && wrapS <= 1u && wrapT <= 1u)
+            {
+                const GLuint hwTex = GetOrUploadHwRgbaTexture(k);
+                if (hwTex != 0u)
+                {
+                    boundTex = hwTex;
+                    hwSample = true;
+                }
+            }
+            if (!hwSample)
+            {
+                boundTex = GetOrUploadTexture(k, isPaletted, actualW, actualH, isRtt);
+                if (isPaletted)
+                    boundClut = GetOrUploadClut(k);
+            }
         }
         if (s_blendAuditOn)
         {
@@ -3962,9 +4512,9 @@ struct GSGlBackend::Impl
                 ++rtTexBinds;
         }
 
-        const GLuint wantT0 = (k.tme && isPaletted) ? boundTex : fallbackIdxTex;
-        const GLuint wantT1 = boundClut;
-        const GLuint wantT2 = (k.tme && !isPaletted) ? boundTex : fallbackWhiteTex;
+        const GLuint wantT0 = (k.tme && !hwSample && isPaletted) ? boundTex : fallbackIdxTex;
+        const GLuint wantT1 = (!hwSample && isPaletted) ? boundClut : fallbackClutTex;
+        const GLuint wantT2 = (k.tme && (hwSample || !isPaletted)) ? boundTex : fallbackWhiteTex;
         if (sc.tex0 != wantT0)
         {
             glActiveTexture(GL_TEXTURE0);
@@ -3985,12 +4535,13 @@ struct GSGlBackend::Impl
         }
 
         int texaMode = 0;
-        if (!isPaletted && k.tme)
+        if (!hwSample && !isPaletted && k.tme)
         {
             if (k.tpsm == GS_PSM_CT24) texaMode = 1;
             else if (k.tpsm == GS_PSM_CT16 || k.tpsm == GS_PSM_CT16S) texaMode = 2;
         }
 
+        const int hwSampleVal = hwSample ? 1 : 0;
         const int rttScaleVal = isRtt ? static_cast<int>(resScale) : 1;
         const int sbVal = useShaderBlend ? 1 : 0;
         const int preScaleMode = getPreScaleSrcMode(k.abe, k.alpha, k.pabe);
@@ -4011,6 +4562,8 @@ struct GSGlBackend::Impl
             glUniform1i(locFst, k.fst);
             glUniform1i(locIsPaletted, isPaletted ? 1 : 0);
             glUniform1i(locLinearFilter, k.linearFilter);
+            if (locHwSample >= 0)
+                glUniform1i(locHwSample, hwSampleVal);
             glUniform1i(locTfx, k.tfx);
             glUniform1i(locTcc, k.tcc);
             glUniform2i(locWrapMode, static_cast<int>(k.clamp & 0x3u), static_cast<int>((k.clamp >> 2u) & 0x3u));
@@ -4049,6 +4602,7 @@ struct GSGlBackend::Impl
             if (lk.fst != k.fst) glUniform1i(locFst, k.fst);
             if (sc.lastIsPal != (isPaletted ? 1 : 0)) glUniform1i(locIsPaletted, isPaletted ? 1 : 0);
             if (lk.linearFilter != k.linearFilter) glUniform1i(locLinearFilter, k.linearFilter);
+            if (locHwSample >= 0 && sc.lastHwSample != hwSampleVal) glUniform1i(locHwSample, hwSampleVal);
             if (lk.tfx != k.tfx) glUniform1i(locTfx, k.tfx);
             if (lk.tcc != k.tcc) glUniform1i(locTcc, k.tcc);
             if (lk.clamp != k.clamp)
@@ -4097,6 +4651,7 @@ struct GSGlBackend::Impl
         sc.lastActW = static_cast<int>(actualW);
         sc.lastActH = static_cast<int>(actualH);
         sc.lastIsPal = isPaletted ? 1 : 0;
+        sc.lastHwSample = hwSampleVal;
         sc.lastTexaMode = texaMode;
         sc.lastDate = needDateTex ? 1 : 0;
         sc.lastDatm = static_cast<int>(datm);

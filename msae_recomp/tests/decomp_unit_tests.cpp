@@ -166,6 +166,30 @@ namespace
         // 2. VIF1 UNPACK V4_32 header (0x282168)
         const uint32_t hdr = msae::decomp::buckets::encodeVif1UnpackHeader(9u, 0x30u);
         check(hdr == 0x6C090030u, "buckets_282168", "VIF1 UNPACK V4_32 header encoding");
+
+        // 3. Native bucket sorters (0x23E6E0, 0x23E710, 0x23E870)
+        {
+            uint32_t itemsMat[4] = {0x10u, 0x20u, 0x30u, 0x40u};
+            const uint32_t keysMat[4] = {5u, 100u, 5u, 20u};
+            msae::decomp::buckets::sortBucketMaterialDesc(itemsMat, keysMat, 4u);
+            check(itemsMat[0] == 0x20u && itemsMat[1] == 0x40u &&
+                  itemsMat[2] == 0x10u && itemsMat[3] == 0x30u,
+                  "buckets_23E6E0", "material descending preserves tie order");
+
+            uint32_t itemsAlpha[4] = {0xA1u, 0xA2u, 0xA3u, 0xA4u};
+            const float distsAlpha[4] = {12.5f, 99.0f, 12.5f, 3.0f};
+            msae::decomp::buckets::sortBucketCamDistDesc(itemsAlpha, distsAlpha, 4u);
+            check(itemsAlpha[0] == 0xA2u && itemsAlpha[1] == 0xA1u &&
+                  itemsAlpha[2] == 0xA3u && itemsAlpha[3] == 0xA4u,
+                  "buckets_23E710", "camDist descending back-to-front");
+
+            uint32_t itemsOpaque[4] = {0xB1u, 0xB2u, 0xB3u, 0xB4u};
+            const float distsOpaque[4] = {40.0f, 5.0f, 20.0f, 5.0f};
+            msae::decomp::buckets::sortBucketCamDistAsc(itemsOpaque, distsOpaque, 4u);
+            check(itemsOpaque[0] == 0xB2u && itemsOpaque[1] == 0xB4u &&
+                  itemsOpaque[2] == 0xB3u && itemsOpaque[3] == 0xB1u,
+                  "buckets_23E870", "camDist ascending front-to-back");
+        }
     }
 
     void testPostFxModule()

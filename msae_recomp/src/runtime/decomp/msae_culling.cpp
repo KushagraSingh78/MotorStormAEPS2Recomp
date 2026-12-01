@@ -5,6 +5,9 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#if defined(_M_X64) || defined(__SSE__)
+#include <xmmintrin.h>
+#endif
 
 namespace msae::decomp::culling
 {
@@ -15,20 +18,49 @@ namespace msae::decomp::culling
         PS2Runtime::RecompiledFunction g_orig26C480 = nullptr;
         PS2Runtime::RecompiledFunction g_orig202E08 = nullptr;
 
-        void mat4MulVec4(const float m[16], const float v[4], float out[4])
+        inline void mat4MulVec4(const float m[16], const float v[4], float out[4])
         {
+#if defined(_M_X64) || defined(__SSE__)
+            const __m128 c0 = _mm_loadu_ps(m + 0);
+            const __m128 c1 = _mm_loadu_ps(m + 4);
+            const __m128 c2 = _mm_loadu_ps(m + 8);
+            const __m128 c3 = _mm_loadu_ps(m + 12);
+            const __m128 vv = _mm_loadu_ps(v);
+            __m128 res = _mm_mul_ps(c0, _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(0, 0, 0, 0)));
+            res = _mm_add_ps(res, _mm_mul_ps(c1, _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(1, 1, 1, 1))));
+            res = _mm_add_ps(res, _mm_mul_ps(c2, _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(2, 2, 2, 2))));
+            res = _mm_add_ps(res, _mm_mul_ps(c3, _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(3, 3, 3, 3))));
+            _mm_storeu_ps(out, res);
+#else
             for (int r = 0; r < 4; ++r)
             {
                 out[r] = m[0 + r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r] * v[3];
             }
+#endif
         }
 
-        void mat4MulMat4(const float lhs[16], const float rhs[16], float out[16])
+        inline void mat4MulMat4(const float lhs[16], const float rhs[16], float out[16])
         {
+#if defined(_M_X64) || defined(__SSE__)
+            const __m128 c0 = _mm_loadu_ps(lhs + 0);
+            const __m128 c1 = _mm_loadu_ps(lhs + 4);
+            const __m128 c2 = _mm_loadu_ps(lhs + 8);
+            const __m128 c3 = _mm_loadu_ps(lhs + 12);
+            for (int c = 0; c < 4; ++c)
+            {
+                const __m128 r = _mm_loadu_ps(rhs + c * 4);
+                __m128 res = _mm_mul_ps(c0, _mm_shuffle_ps(r, r, _MM_SHUFFLE(0, 0, 0, 0)));
+                res = _mm_add_ps(res, _mm_mul_ps(c1, _mm_shuffle_ps(r, r, _MM_SHUFFLE(1, 1, 1, 1))));
+                res = _mm_add_ps(res, _mm_mul_ps(c2, _mm_shuffle_ps(r, r, _MM_SHUFFLE(2, 2, 2, 2))));
+                res = _mm_add_ps(res, _mm_mul_ps(c3, _mm_shuffle_ps(r, r, _MM_SHUFFLE(3, 3, 3, 3))));
+                _mm_storeu_ps(out + c * 4, res);
+            }
+#else
             for (int c = 0; c < 4; ++c)
             {
                 mat4MulVec4(lhs, rhs + c * 4, out + c * 4);
             }
+#endif
         }
 
         int32_t callGuestFloatToInt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, float v)
@@ -438,30 +470,59 @@ namespace msae::decomp::culling
         float corner7[4] = {};
         float lastCorner[4] = {};
 
+#if defined(_M_X64) || defined(__SSE__)
+        const __m128 xf0 = _mm_loadu_ps(xform + 0);
+        const __m128 xf1 = _mm_loadu_ps(xform + 4);
+        const __m128 xf2 = _mm_loadu_ps(xform + 8);
+        const __m128 xf3 = _mm_loadu_ps(xform + 12);
+
+        __m128 px = _mm_loadu_ps(frustumPlanes[0]);
+        __m128 py = _mm_loadu_ps(frustumPlanes[1]);
+        __m128 pz = _mm_loadu_ps(frustumPlanes[2]);
+        __m128 pw = _mm_loadu_ps(frustumPlanes[3]);
+        _MM_TRANSPOSE4_PS(px, py, pz, pw);
+        const __m128 vZero = _mm_setzero_ps();
+#endif
+
         for (uint32_t i = 0u; i < count; ++i)
         {
+            alignas(16) float v[4];
+#if defined(_M_X64) || defined(__SSE__)
+            const __m128 vv = _mm_add_ps(
+                _mm_add_ps(_mm_mul_ps(xf0, _mm_set1_ps(corners[i][0])),
+                           _mm_mul_ps(xf1, _mm_set1_ps(corners[i][1]))),
+                _mm_add_ps(_mm_mul_ps(xf2, _mm_set1_ps(corners[i][2])), xf3));
+            _mm_store_ps(v, vv);
+#else
             const float inPt[4] = {corners[i][0], corners[i][1], corners[i][2], 1.0f};
-            float v[4];
             mat4MulVec4(xform, inPt, v);
+#endif
             std::memcpy(lastCorner, v, sizeof(v));
 
             if (i == 0u)
             {
-                corner0[0] = v[0];
-                corner0[1] = v[1];
-                corner0[2] = v[2];
-                corner0[3] = v[3];
+                std::memcpy(corner0, v, sizeof(v));
             }
             else if (i == 7u)
             {
-                corner7[0] = v[0];
-                corner7[1] = v[1];
-                corner7[2] = v[2];
-                corner7[3] = v[3];
+                std::memcpy(corner7, v, sizeof(v));
             }
 
             if (insidePlaneMask == 0u || insideDepthMask == 0u)
             {
+#if defined(_M_X64) || defined(__SSE__)
+                const __m128 vx = _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(0, 0, 0, 0));
+                const __m128 vy = _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(1, 1, 1, 1));
+                const __m128 vz = _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(2, 2, 2, 2));
+                const __m128 vw = _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(3, 3, 3, 3));
+                const __m128 dots = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(px, vx), _mm_mul_ps(py, vy)),
+                    _mm_add_ps(_mm_mul_ps(pz, vz), _mm_mul_ps(pw, vw)));
+                if (_mm_movemask_ps(_mm_cmplt_ps(dots, vZero)) == 0)
+                {
+                    insidePlaneMask |= bit;
+                }
+#else
                 insidePlaneMask |= bit;
                 for (uint32_t p = 0u; p < 4u; ++p)
                 {
@@ -475,6 +536,7 @@ namespace msae::decomp::culling
                         break;
                     }
                 }
+#endif
                 if (nearZ < v[2] && v[2] < farZ)
                 {
                     insideDepthMask |= bit;
@@ -580,6 +642,21 @@ namespace msae::decomp::culling
             outCenter[1] = rel[3][1];
             outCenter[2] = rel[3][2];
 
+#if defined(_M_X64) || defined(__SSE__)
+            const __m128 r0 = _mm_set_ps(0.0f, rel[0][2], rel[0][1], rel[0][0]);
+            const __m128 r1 = _mm_set_ps(0.0f, rel[1][2], rel[1][1], rel[1][0]);
+            const __m128 r2 = _mm_set_ps(0.0f, rel[2][2], rel[2][1], rel[2][0]);
+            const __m128 r3 = _mm_set_ps(0.0f, rel[3][2], rel[3][1], rel[3][0]);
+            for (int i = 0; i < 8; ++i)
+            {
+                const __m128 lc = _mm_loadu_ps(localCorners[i]);
+                const __m128 pt = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(r0, _mm_shuffle_ps(lc, lc, _MM_SHUFFLE(0, 0, 0, 0))),
+                               _mm_mul_ps(r1, _mm_shuffle_ps(lc, lc, _MM_SHUFFLE(1, 1, 1, 1)))),
+                    _mm_add_ps(_mm_mul_ps(r2, _mm_shuffle_ps(lc, lc, _MM_SHUFFLE(2, 2, 2, 2))), r3));
+                _mm_storeu_ps(outPts[i], pt);
+            }
+#else
             for (int i = 0; i < 8; ++i)
             {
                 for (int k = 0; k < 3; ++k)
@@ -591,6 +668,7 @@ namespace msae::decomp::culling
                 }
                 outPts[i][3] = 0.0f;
             }
+#endif
         };
 
         float ptsA[8][4], ptsB[8][4];

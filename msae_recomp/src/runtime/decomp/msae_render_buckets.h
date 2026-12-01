@@ -23,6 +23,11 @@ namespace msae::decomp::buckets
 
     uint32_t encodeVif1UnpackHeader(uint32_t qwordCount, uint32_t vuDestAddr);
 
+    // Native bucket sorters matching guest qsort comparators (0x23E0A8, 0x23E0D8, 0x23E118).
+    void sortBucketMaterialDesc(uint32_t *items, const uint32_t *keys, uint32_t count);
+    void sortBucketCamDistDesc(uint32_t *items, const float *camDists, uint32_t count);
+    void sortBucketCamDistAsc(uint32_t *items, const float *camDists, uint32_t count);
+
     // Register render-bucket and GS/VIF1 packet hooks when MSAE_DECOMP_BUCKETS (or MSAE_DECOMP_ALL) is enabled.
     void installHooks(PS2Runtime &runtime);
 } // namespace msae::decomp::buckets
