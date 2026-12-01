@@ -22,6 +22,7 @@ namespace ps2x::iop
     uint64_t getSpu2HeliMuteCount();
     uint64_t getSpu2HeliSignatureHash();
     void setSpu2HeliSignatureOverrideForTest(uint64_t hash);
+    void syncActiveSpu2IopCycles(uint64_t iopTotalCycles) noexcept;
 }
 
 namespace ps2x::iop::detail
@@ -433,6 +434,9 @@ namespace ps2x::iop::detail
             std::atomic<uint64_t> keyOnCount{0};
             std::atomic<uint64_t> nonZeroSamples{0};
             std::atomic<uint64_t> heliMuteCount{0};
+            std::atomic<uint64_t> iopSamplePos{0};
+            std::atomic<bool> iopClockSeen{false};
+            uint64_t sweepSamplePos = 0ull;
 
             struct AudioDiagState
             {
@@ -734,6 +738,9 @@ namespace ps2x::iop::detail
                 shelfLpL = 0.0f;
                 shelfLpR = 0.0f;
                 ditherState = 0x12345678u;
+                sweepSamplePos = 0ull;
+                iopSamplePos.store(0, std::memory_order_relaxed);
+                iopClockSeen.store(false, std::memory_order_relaxed);
                 irqPending.store(false, std::memory_order_relaxed);
                 dmaBytes.store(0, std::memory_order_relaxed);
                 keyOnCount.store(0, std::memory_order_relaxed);
@@ -875,6 +882,47 @@ namespace ps2x::iop::detail
                 }
             }
 
+            void stepAllVolSweepsUnlocked(uint32_t steps)
+            {
+                for (uint32_t step = 0u; step < steps; ++step)
+                {
+                    for (uint32_t c = 0u; c < 2u; ++c)
+                    {
+                        Spu2CoreState &core = cores[c];
+                        core.mvolStateL.stepSweep();
+                        core.mvolStateR.stepSweep();
+                        core.masterL = core.mvolStateL.gain;
+                        core.masterR = core.mvolStateR.gain;
+                        for (uint32_t v = 0u; v < 24u; ++v)
+                        {
+                            Spu2Voice &voice = core.voices[v];
+                            if (!voice.active &&
+                                (voice.volStateL.raw & 0x8000u) == 0u &&
+                                (voice.volStateR.raw & 0x8000u) == 0u)
+                            {
+                                continue;
+                            }
+                            voice.volStateL.stepSweep();
+                            voice.volStateR.stepSweep();
+                            voice.gainL = voice.volStateL.gain;
+                            voice.gainR = voice.volStateR.gain;
+                        }
+                    }
+                }
+            }
+
+            void flushIopVolSweepsUnlocked()
+            {
+                if (!iopClockSeen.load(std::memory_order_acquire))
+                    return;
+                const uint64_t targetPos = iopSamplePos.load(std::memory_order_acquire);
+                if (targetPos <= sweepSamplePos)
+                    return;
+                const uint64_t delta = targetPos - sweepSamplePos;
+                sweepSamplePos = targetPos;
+                stepAllVolSweepsUnlocked(static_cast<uint32_t>(std::min<uint64_t>(delta, 4096ull)));
+            }
+
             uint16_t readReg16Unlocked(uint32_t phys)
             {
                 const uint32_t offset = phys - IopMemory::Spu2Base;
@@ -885,7 +933,7 @@ namespace ps2x::iop::detail
                 {
                     const uint32_t coreIdx = (offset >= 0x400u) ? 1u : 0u;
                     const uint32_t cOff = offset - coreIdx * 0x400u;
-                    const Spu2CoreState &core = cores[coreIdx];
+                    Spu2CoreState &core = cores[coreIdx];
 
                     if (cOff < 0x180u)
                     {
@@ -897,9 +945,15 @@ namespace ps2x::iop::detail
                             if (sub == 0xAu)
                                 return static_cast<uint16_t>(std::clamp(voice.envLevel, 0, 0x7FFF));
                             if (sub == 0xCu)
+                            {
+                                flushIopVolSweepsUnlocked();
                                 return static_cast<uint16_t>(std::clamp(std::abs(voice.volStateL.level), 0, 0x7FFF));
+                            }
                             if (sub == 0xEu)
+                            {
+                                flushIopVolSweepsUnlocked();
                                 return static_cast<uint16_t>(std::clamp(std::abs(voice.volStateR.level), 0, 0x7FFF));
+                            }
                         }
                     }
                     else if (cOff >= 0x1C0u && cOff < 0x2E0u)
@@ -975,6 +1029,7 @@ namespace ps2x::iop::detail
 
                 if (offset == 0x760u)
                 {
+                    flushIopVolSweepsUnlocked();
                     cores[0].mvolL = value;
                     cores[0].mvolStateL.set(value);
                     cores[0].masterL = cores[0].mvolStateL.gain;
@@ -982,6 +1037,7 @@ namespace ps2x::iop::detail
                 }
                 if (offset == 0x762u)
                 {
+                    flushIopVolSweepsUnlocked();
                     cores[0].mvolR = value;
                     cores[0].mvolStateR.set(value);
                     cores[0].masterR = cores[0].mvolStateR.gain;
@@ -999,6 +1055,7 @@ namespace ps2x::iop::detail
                 }
                 if (offset == 0x788u)
                 {
+                    flushIopVolSweepsUnlocked();
                     cores[1].mvolL = value;
                     cores[1].mvolStateL.set(value);
                     cores[1].masterL = cores[1].mvolStateL.gain;
@@ -1006,6 +1063,7 @@ namespace ps2x::iop::detail
                 }
                 if (offset == 0x78Au)
                 {
+                    flushIopVolSweepsUnlocked();
                     cores[1].mvolR = value;
                     cores[1].mvolStateR.set(value);
                     cores[1].masterR = cores[1].mvolStateR.gain;
@@ -1045,11 +1103,13 @@ namespace ps2x::iop::detail
                         switch (sub)
                         {
                         case 0x0u:
+                            flushIopVolSweepsUnlocked();
                             voice.volL = value;
                             voice.volStateL.set(value);
                             voice.gainL = voice.volStateL.gain;
                             break;
                         case 0x2u:
+                            flushIopVolSweepsUnlocked();
                             voice.volR = value;
                             voice.volStateR.set(value);
                             voice.gainR = voice.volStateR.gain;
@@ -1486,19 +1546,38 @@ namespace ps2x::iop::detail
                 uint32_t cbMaxAct0 = 0u;
                 uint32_t cbMaxAct1 = 0u;
 
+                uint64_t sweepBudget = frames;
+                if (iopClockSeen.load(std::memory_order_acquire))
+                {
+                    const uint64_t targetPos = iopSamplePos.load(std::memory_order_acquire);
+                    sweepBudget = (targetPos > sweepSamplePos)
+                                      ? std::min<uint64_t>(targetPos - sweepSamplePos, static_cast<uint64_t>(frames) * 2ull)
+                                      : 0ull;
+                    sweepSamplePos = targetPos;
+                }
+                uint64_t sweepAcc = 0ull;
+
                 uint64_t nz = 0u;
                 for (size_t i = 0u; i < frames; ++i)
                 {
+                    sweepAcc += sweepBudget;
+                    uint32_t sweepSteps = 0u;
+                    while (sweepAcc >= frames)
+                    {
+                        sweepAcc -= frames;
+                        ++sweepSteps;
+                    }
+                    if (sweepSteps > 0u)
+                    {
+                        stepAllVolSweepsUnlocked(sweepSteps);
+                    }
+
                     float coreSumL[2]{0.0f, 0.0f};
                     float coreSumR[2]{0.0f, 0.0f};
                     uint32_t coreAct[2]{0u, 0u};
                     for (uint32_t c = 0u; c < 2u; ++c)
                     {
                         Spu2CoreState &core = cores[c];
-                        core.mvolStateL.stepSweep();
-                        core.mvolStateR.stepSweep();
-                        core.masterL = core.mvolStateL.gain;
-                        core.masterR = core.mvolStateR.gain;
                         stepCoreNoise(core);
                         const float mL = core.masterL;
                         const float mR = core.masterR;
@@ -1609,11 +1688,6 @@ namespace ps2x::iop::detail
                                     voice.firstBlock = false;
                                 }
                             }
-
-                            voice.volStateL.stepSweep();
-                            voice.volStateR.stepSweep();
-                            voice.gainL = voice.volStateL.gain;
-                            voice.gainR = voice.volStateR.gain;
 
                             stepVoiceEnvelope(voice);
                             if (!voice.active)
@@ -2493,5 +2567,12 @@ namespace ps2x::iop
     {
         std::lock_guard<std::mutex> lock(detail::activeSpu2().mutex);
         detail::spu2HeliSignatureOverride() = hash;
+    }
+
+    void syncActiveSpu2IopCycles(uint64_t iopTotalCycles) noexcept
+    {
+        auto &spu = detail::activeSpu2();
+        spu.iopSamplePos.store(iopTotalCycles / 768ull, std::memory_order_release);
+        spu.iopClockSeen.store(true, std::memory_order_release);
     }
 }

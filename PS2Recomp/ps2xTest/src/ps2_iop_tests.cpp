@@ -16,6 +16,7 @@ namespace ps2x::iop
     uint64_t getSpu2HeliMuteCount();
     uint64_t getSpu2HeliSignatureHash();
     void setSpu2HeliSignatureOverrideForTest(uint64_t hash);
+    void syncActiveSpu2IopCycles(uint64_t iopTotalCycles) noexcept;
 }
 
 namespace
@@ -348,6 +349,43 @@ void register_ps2_iop_tests()
                      "muteHeli=false must not mute helicopter voice");
             t.IsTrue(stereoRms(pcmUnmuted) > 50.0,
                      "muteHeli=false must allow helicopter voice to play");
+
+            mem.reset();
+            ps2x::iop::resetSpu2AudioConfigFromEnv();
+        });
+
+        tc.Run("spu2 volume sweep tracks IOP clock rather than wall-clock mix frames", [](TestCase &t)
+        {
+            ps2x::iop::detail::IopMemory mem;
+            initSpu2Mixers(mem);
+            ps2x::iop::configureSpu2AudioForTest(0, true, false, 1.08f, 1.00f);
+
+            const std::vector<uint8_t> toneAdpcm = makeAdpcmToneBlocks(16u, true, false);
+            writeSpu2RamBlocks(mem, 0u, 0x10000u, toneAdpcm);
+            keyOnVoice(mem, 0u, 0u, 0x10000u, 0x1000u);
+
+            // Reset initial fixed volume to 0, then arm linear increase sweep 0x8023 (+32/sample).
+            mem.write16(0x1F900000u, 0x0000u);
+            mem.write16(0x1F900002u, 0x0000u);
+            ps2x::iop::syncActiveSpu2IopCycles(0ull);
+            mem.write16(0x1F900000u, 0x8023u);
+            mem.write16(0x1F900002u, 0x8023u);
+
+            // Advance IOP clock by 800 samples (800 * 768 cycles) while mixing 2400 wall-clock frames.
+            // Sweep must advance by 800 samples (= 25600, 0x6400) instead of slamming to 0x7FFF.
+            ps2x::iop::syncActiveSpu2IopCycles(800ull * 768ull);
+            std::vector<int16_t> pcm(2400u * 2u, 0);
+            ps2x::iop::mixActiveSpu2Audio(pcm.data(), 2400u);
+
+            const uint16_t volxl = mem.read16(0x1F90000Cu);
+            const uint16_t volxr = mem.read16(0x1F90000Eu);
+            t.Equals(volxl, uint16_t{0x6400u}, "VOLXL must match 800 IOP-clocked steps (0x6400)");
+            t.Equals(volxr, uint16_t{0x6400u}, "VOLXR must match 800 IOP-clocked steps (0x6400)");
+
+            // Direct register read after IOP advance with no audio mix must also flush sweep.
+            ps2x::iop::syncActiveSpu2IopCycles(900ull * 768ull);
+            const uint16_t volxlFlushed = mem.read16(0x1F90000Cu);
+            t.Equals(volxlFlushed, uint16_t{0x7080u}, "VOLXL must flush pending IOP steps (900 * 32 = 0x7080)");
 
             mem.reset();
             ps2x::iop::resetSpu2AudioConfigFromEnv();

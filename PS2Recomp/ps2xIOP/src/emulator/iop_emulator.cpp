@@ -28,6 +28,7 @@
 namespace ps2x::iop
 {
     bool consumeActiveSpu2Irq();
+    void syncActiveSpu2IopCycles(uint64_t iopTotalCycles) noexcept;
 }
 
 namespace ps2x::iop::detail
@@ -585,11 +586,13 @@ namespace ps2x::iop::detail
                         continue;
                     }
                     const uint64_t before = totalCycles;
+                    ps2x::iop::syncActiveSpu2IopCycles(totalCycles);
                     runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
                     kernel.endTimeslice(*next, kThreadReturnSentinel);
                     if (totalCycles == before)
                         ++totalCycles;
                 }
+                ps2x::iop::syncActiveSpu2IopCycles(totalCycles);
             }
             catch (...)
             {
