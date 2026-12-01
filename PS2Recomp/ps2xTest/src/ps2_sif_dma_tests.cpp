@@ -8,9 +8,20 @@
 #include "runtime/ee_scheduler.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
+#include <thread>
 #include <vector>
+
+void ps2InstallVif1AsyncIrqHandler(PS2Runtime *runtime, uint32_t handlerPc, bool (*fn)(PS2Memory &));
+void ps2SetVif1AsyncForceEnabled(int mode);
+void ps2Vif1WorkerSync(uint32_t tag);
+void ps2Vif1WorkerStop();
+bool ps2Vif1OnWorker();
+bool ps2Vif1AsyncWorkerIrq(PS2Memory &mem);
 
 namespace ps2_stubs
 {
@@ -482,6 +493,333 @@ void register_ps2_sif_dma_tests()
                      "failed sceSifGetOtherData should not modify destination");
             t.Equals(readGuestU32(env.rdram.data(), kRdAddr + 0x10u), 0x11111111u,
                      "failed sceSifGetOtherData should not overwrite rd metadata");
+        });
+    });
+
+    MiniTest::Case("PS2AsyncVif1", [](TestCase &tc)
+    {
+        struct Vif1AsyncTestGuard
+        {
+            Vif1AsyncTestGuard()
+            {
+                ps2Vif1WorkerStop();
+                ps2InstallVif1AsyncIrqHandler(nullptr, 0u, nullptr);
+                ps2SetVif1AsyncForceEnabled(1);
+            }
+            ~Vif1AsyncTestGuard()
+            {
+                ps2Vif1WorkerStop();
+                ps2InstallVif1AsyncIrqHandler(nullptr, 0u, nullptr);
+                ps2SetVif1AsyncForceEnabled(-1);
+            }
+        };
+
+        struct ChainBuilder
+        {
+            static void writeDmaTag(uint8_t *rdram, uint32_t addr, uint16_t qwc, uint8_t id, uint32_t nextAddr, bool irq = false)
+            {
+                const uint32_t lo = static_cast<uint32_t>(qwc) |
+                                    (static_cast<uint32_t>(id & 7u) << 28u) |
+                                    (irq ? (1u << 31u) : 0u);
+                writeGuestU32(rdram, addr + 0u, lo);
+                writeGuestU32(rdram, addr + 4u, nextAddr);
+                writeGuestU32(rdram, addr + 8u, 0u);
+                writeGuestU32(rdram, addr + 12u, 0u);
+            }
+
+            // Writes a VIF1 chain (CNT QWC=2 -> STCYCL(1,1), UNPACK V4_32 1 vec at vuAddr=0,
+            // NOP+I-bit; followed by END QWC=0) and a tiny PATH3 GIF chain (TEXFLUSH A+D).
+            static void buildVif1AndPath3Chains(uint8_t *rdram,
+                                                uint32_t vifChainAddr,
+                                                uint32_t gifChainAddr,
+                                                uint32_t payloadWord)
+            {
+                writeDmaTag(rdram, vifChainAddr, 2u, 1u, 0u, false);
+                const uint32_t pkt = vifChainAddr + 16u;
+                writeGuestU32(rdram, pkt + 0u, 0x01000101u);
+                writeGuestU32(rdram, pkt + 4u, 0x6C010000u);
+                writeGuestU32(rdram, pkt + 8u, payloadWord);
+                writeGuestU32(rdram, pkt + 12u, payloadWord ^ 0xA5A5A5A5u);
+                writeGuestU32(rdram, pkt + 16u, payloadWord + 1u);
+                writeGuestU32(rdram, pkt + 20u, payloadWord + 2u);
+                writeGuestU32(rdram, pkt + 24u, 0x80000000u);
+                writeGuestU32(rdram, pkt + 28u, 0x00000000u);
+                writeDmaTag(rdram, vifChainAddr + 48u, 0u, 7u, 0u, false);
+
+                writeDmaTag(rdram, gifChainAddr, 2u, 7u, 0u, false);
+                const uint32_t gifPkt = gifChainAddr + 16u;
+                writeGuestU32(rdram, gifPkt + 0u, 0x00008001u);
+                writeGuestU32(rdram, gifPkt + 4u, 0x10000000u);
+                writeGuestU32(rdram, gifPkt + 8u, 0x0000000Eu);
+                writeGuestU32(rdram, gifPkt + 12u, 0x00000000u);
+                writeGuestU32(rdram, gifPkt + 16u, 0u);
+                writeGuestU32(rdram, gifPkt + 20u, 0u);
+                writeGuestU32(rdram, gifPkt + 24u, 0x3Fu);
+                writeGuestU32(rdram, gifPkt + 28u, 0u);
+            }
+        };
+
+        tc.Run("async VIF1 rapid chains with I-bit IRQ PATH3 kick and D1_CHCR/D_STAT polling", [](TestCase &t)
+        {
+            Vif1AsyncTestGuard guard;
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "memory should initialize");
+            t.IsTrue(runtime.syncCoreSubsystems(), "runtime core subsystems should bind");
+            PS2Memory &mem = runtime.memory();
+            uint8_t *rdram = mem.getRDRAM();
+
+            static std::atomic<uint32_t> s_irqCount{0u};
+            static std::atomic<bool> s_ranOnWorker{true};
+            s_irqCount.store(0u, std::memory_order_release);
+            s_ranOnWorker.store(true, std::memory_order_release);
+
+            constexpr uint32_t kVifChainAddr = 0x00040000u;
+            constexpr uint32_t kGifChainAddr = 0x00041000u;
+
+            auto nativeIrq = [](PS2Memory &m) -> bool
+            {
+                if (!ps2Vif1OnWorker())
+                {
+                    s_ranOnWorker.store(false, std::memory_order_release);
+                }
+                // Mirrors MotorStorm's 0x27FA00 native handler:
+                // D_STAT = 4; GIF_TADR = kGifChainAddr; GIF_CHCR = 0x185; VIF1_FBRST = 8;
+                m.writeIORegister(0x1000E010u, 4u);
+                m.writeIORegister(0x1000A030u, kGifChainAddr);
+                m.writeIORegister(0x1000A020u, 0u);
+                m.writeIORegister(0x1000A000u, 0x185u);
+                m.writeIORegister(0x10003C10u, 8u);
+                s_irqCount.fetch_add(1u, std::memory_order_acq_rel);
+                return true;
+            };
+            ps2InstallVif1AsyncIrqHandler(&runtime, 0u, nativeIrq);
+
+            // Enable DMAC (D_CTRL.DMAE = 1)
+            mem.writeIORegister(0x1000E000u, 1u);
+
+            constexpr uint32_t kIterations = 150u;
+            for (uint32_t i = 0u; i < kIterations; ++i)
+            {
+                const uint32_t payload = 0x12340000u + i;
+                ChainBuilder::buildVif1AndPath3Chains(rdram, kVifChainAddr, kGifChainAddr, payload);
+
+                // Ack previous VIF1 D_STAT bit 1, kick VIF1 chain (CHCR=0x185).
+                mem.writeIORegister(0x1000E010u, 1u << 1u);
+                mem.writeIORegister(0x10009020u, 0u);
+                mem.writeIORegister(0x10009030u, kVifChainAddr);
+                mem.writeIORegister(0x10009000u, 0x185u);
+
+                // Poll D1_CHCR and D_STAT on the EE thread until completion.
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while ((mem.readIORegister(0x10009000u) & 0x100u) != 0u ||
+                       (mem.readIORegister(0x1000E010u) & (1u << 1u)) == 0u)
+                {
+                    if (std::chrono::steady_clock::now() >= deadline)
+                    {
+                        t.Fail("timed out polling D1_CHCR / D_STAT for async VIF1 chain completion");
+                        return;
+                    }
+                    std::this_thread::yield();
+                }
+
+                uint32_t vuWord0 = 0u;
+                std::memcpy(&vuWord0, mem.getVU1Data(), sizeof(vuWord0));
+                t.Equals(vuWord0, payload, "VU1 data should observe UNPACK payload after D1 completion");
+            }
+
+            ps2Vif1WorkerSync(0x10009000u);
+            t.Equals(s_irqCount.load(std::memory_order_acquire), kIterations,
+                     "native VIF1 IRQ handler should fire once per async chain");
+            t.IsTrue(s_ranOnWorker.load(std::memory_order_acquire),
+                     "native VIF1 IRQ handler should execute on the VIF1 worker thread");
+            t.Equals(mem.readIORegister(0x10009020u), 0u, "D1_QWC should be 0 after chain completion");
+            t.IsTrue(mem.gifCopyCount() >= kIterations,
+                     "PATH3 GIF chain kicked by native VIF1 IRQ should complete on every iteration");
+        });
+
+        tc.Run("async VIF1 tolerates concurrent VIF0 DMA, EE timers, and VU0 on EE thread", [](TestCase &t)
+        {
+            Vif1AsyncTestGuard guard;
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "memory should initialize");
+            t.IsTrue(runtime.syncCoreSubsystems(), "runtime core subsystems should bind");
+            PS2Memory &mem = runtime.memory();
+            uint8_t *rdram = mem.getRDRAM();
+
+            static std::atomic<uint32_t> s_irqCount{0u};
+            s_irqCount.store(0u, std::memory_order_release);
+
+            constexpr uint32_t kVif1ChainAddr = 0x00042000u;
+            constexpr uint32_t kGifChainAddr = 0x00043000u;
+            constexpr uint32_t kVif0DataAddr = 0x00044000u;
+
+            // Prepare a small VIF0 normal-mode DMA payload (4x NOP).
+            for (uint32_t off = 0u; off < 16u; off += 4u)
+            {
+                writeGuestU32(rdram, kVif0DataAddr + off, 0u);
+            }
+            // Prepare a 2-instruction VU0 microprogram (NOP; NOP[E] + NOP; NOP) in VU0 code[0..15].
+            std::memset(mem.getVU0Code(), 0, 32u);
+            const uint32_t vu0UpperE = 0x400002FFu;
+            const uint32_t vu0LowerNop = 0x8000033Cu;
+            std::memcpy(mem.getVU0Code() + 0u, &vu0LowerNop, 4u);
+            std::memcpy(mem.getVU0Code() + 4u, &vu0UpperE, 4u);
+            std::memcpy(mem.getVU0Code() + 8u, &vu0LowerNop, 4u);
+            std::memcpy(mem.getVU0Code() + 12u, &vu0LowerNop, 4u);
+
+            auto nativeIrq = [](PS2Memory &m) -> bool
+            {
+                m.writeIORegister(0x1000E010u, 4u);
+                m.writeIORegister(0x1000A030u, kGifChainAddr);
+                m.writeIORegister(0x1000A020u, 0u);
+                m.writeIORegister(0x1000A000u, 0x185u);
+                m.writeIORegister(0x10003C10u, 8u);
+                s_irqCount.fetch_add(1u, std::memory_order_acq_rel);
+                return true;
+            };
+            ps2InstallVif1AsyncIrqHandler(&runtime, 0u, nativeIrq);
+
+            mem.writeIORegister(0x1000E000u, 1u);
+            // Enable EE Timer 0 (CUE=1, BUSCLK/16) so advanceEeTimers exercises live timer state.
+            mem.writeIORegister(0x10000000u, 0u);
+            mem.writeIORegister(0x10000020u, 0x1000u);
+            mem.writeIORegister(0x10000010u, 0x0081u);
+
+            constexpr uint32_t kIterations = 80u;
+            for (uint32_t i = 0u; i < kIterations; ++i)
+            {
+                ChainBuilder::buildVif1AndPath3Chains(rdram, kVif1ChainAddr, kGifChainAddr, 0xCAFE0000u + i);
+                mem.writeIORegister(0x10009020u, 0u);
+                mem.writeIORegister(0x10009030u, kVif1ChainAddr);
+                mem.writeIORegister(0x10009000u, 0x185u);
+
+                // Immediately exercise exempt EE paths concurrently while the VIF1 worker is busy:
+                // 1) VIF0 normal-mode DMA kick (pre-populated D0 registers)
+                mem.writeIORegister(0x10008010u, kVif0DataAddr);
+                mem.writeIORegister(0x10008020u, 1u);
+                mem.writeIORegister(0x10008000u, 0x101u);
+                // 2) EE timers advance (exercises g_gifFqcDirty + timer registers concurrently)
+                mem.advanceEeTimers(2048u);
+                (void)mem.readIORegister(0x10000000u);
+                // 3) VU0 data write + VU0 microprogram run (exercises VU0 vs VU1 shared state)
+                mem.write32(0x11004000u, 0x55AA0000u + i);
+                runtime.vu0().execute(mem.getVU0Code(), PS2_VU0_CODE_SIZE,
+                                      mem.getVU0Data(), PS2_VU0_DATA_SIZE,
+                                      runtime.gs(), &mem, 0u, 0u, 0u, 256);
+
+                ps2Vif1WorkerSync(0x10009000u);
+            }
+
+            t.Equals(s_irqCount.load(std::memory_order_acquire), kIterations,
+                     "all async VIF1 chains should complete cleanly alongside concurrent VIF0/timers/VU0");
+        });
+
+        tc.Run("async VIF1 worker start/sync/stop/reset across multiple PS2Memory instances", [](TestCase &t)
+        {
+            Vif1AsyncTestGuard guard;
+            static std::atomic<uint32_t> s_irqCount{0u};
+            s_irqCount.store(0u, std::memory_order_release);
+
+            constexpr uint32_t kVif1ChainAddr = 0x00045000u;
+            constexpr uint32_t kGifChainAddr = 0x00046000u;
+
+            auto nativeIrq = [](PS2Memory &m) -> bool
+            {
+                m.writeIORegister(0x10003C10u, 8u);
+                s_irqCount.fetch_add(1u, std::memory_order_acq_rel);
+                return true;
+            };
+
+            constexpr uint32_t kTransitions = 12u;
+            for (uint32_t tr = 0u; tr < kTransitions; ++tr)
+            {
+                PS2Runtime runtime;
+                t.IsTrue(runtime.memory().initialize(), "memory transition init");
+                t.IsTrue(runtime.syncCoreSubsystems(), "core subsystems transition bind");
+                ps2InstallVif1AsyncIrqHandler(&runtime, 0u, nativeIrq);
+
+                PS2Memory &mem = runtime.memory();
+                uint8_t *rdram = mem.getRDRAM();
+                mem.writeIORegister(0x1000E000u, 1u);
+                ChainBuilder::buildVif1AndPath3Chains(rdram, kVif1ChainAddr, kGifChainAddr, 0xBEEF0000u + tr);
+
+                // Kick chain #1, then immediately hit previously unguarded barrier entry points:
+                mem.writeIORegister(0x10009020u, 0u);
+                mem.writeIORegister(0x10009030u, kVif1ChainAddr);
+                mem.writeIORegister(0x10009000u, 0x185u);
+                mem.processPendingTransfers();
+                runtime.gs().reset();
+
+                // Re-initialize memory mid-flight (tests vif1AsyncQuiesceForMemory + IO key re-population),
+                // then kick chain #2 and destroy PS2Runtime/PS2Memory without an explicit manual sync!
+                t.IsTrue(mem.initialize(PS2_RAM_SIZE), "mem re-initialize should succeed");
+                t.IsTrue(runtime.syncCoreSubsystems(), "core subsystems rebind after mem init");
+                mem.writeIORegister(0x1000E000u, 1u);
+                ChainBuilder::buildVif1AndPath3Chains(mem.getRDRAM(), kVif1ChainAddr, kGifChainAddr, 0xDEAD0000u + tr);
+                mem.writeIORegister(0x10009020u, 0u);
+                mem.writeIORegister(0x10009030u, kVif1ChainAddr);
+                mem.writeIORegister(0x10009000u, 0x185u);
+
+                if ((tr & 1u) == 1u)
+                {
+                    ps2Vif1WorkerStop();
+                }
+                // Destructor of PS2Runtime/PS2Memory must quiesce any in-flight job safely (no UAF).
+            }
+
+            t.Equals(s_irqCount.load(std::memory_order_acquire), kTransitions * 2u,
+                     "every transition chain should execute cleanly across memory resets and destructions");
+        });
+
+        tc.Run("async VIF1 worker exception safety clears busy and recovers", [](TestCase &t)
+        {
+            Vif1AsyncTestGuard guard;
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "memory init");
+            t.IsTrue(runtime.syncCoreSubsystems(), "core subsystems bind");
+            PS2Memory &mem = runtime.memory();
+            uint8_t *rdram = mem.getRDRAM();
+
+            static std::atomic<uint32_t> s_calls{0u};
+            s_calls.store(0u, std::memory_order_release);
+
+            constexpr uint32_t kVif1ChainAddr = 0x00047000u;
+            constexpr uint32_t kGifChainAddr = 0x00048000u;
+
+            auto throwingOnceIrq = [](PS2Memory &m) -> bool
+            {
+                const uint32_t n = s_calls.fetch_add(1u, std::memory_order_acq_rel);
+                if (n == 0u)
+                {
+                    throw std::runtime_error("simulated worker IRQ exception");
+                }
+                m.writeIORegister(0x10003C10u, 8u);
+                return true;
+            };
+            ps2InstallVif1AsyncIrqHandler(&runtime, 0u, throwingOnceIrq);
+
+            mem.writeIORegister(0x1000E000u, 1u);
+            ChainBuilder::buildVif1AndPath3Chains(rdram, kVif1ChainAddr, kGifChainAddr, 0x11111111u);
+
+            // Chain 1 triggers an exception inside the worker. Worker must catch it,
+            // clear busy, and notify waiters so ps2Vif1WorkerSync returns immediately.
+            mem.writeIORegister(0x10009020u, 0u);
+            mem.writeIORegister(0x10009030u, kVif1ChainAddr);
+            mem.writeIORegister(0x10009000u, 0x185u);
+            ps2Vif1WorkerSync(0x10009000u);
+
+            // Chain 2 must still execute cleanly on the recovered worker thread.
+            ChainBuilder::buildVif1AndPath3Chains(rdram, kVif1ChainAddr, kGifChainAddr, 0x22222222u);
+            mem.writeIORegister(0x10009020u, 0u);
+            mem.writeIORegister(0x10009030u, kVif1ChainAddr);
+            mem.writeIORegister(0x10009000u, 0x185u);
+            ps2Vif1WorkerSync(0x10009000u);
+
+            t.Equals(s_calls.load(std::memory_order_acquire), 2u,
+                     "worker should recover from an exception and process subsequent chains");
+            uint32_t vuWord0 = 0u;
+            std::memcpy(&vuWord0, mem.getVU1Data(), sizeof(vuWord0));
+            t.Equals(vuWord0, 0x22222222u, "subsequent chain after exception should unpack VU1 data");
         });
     });
 }

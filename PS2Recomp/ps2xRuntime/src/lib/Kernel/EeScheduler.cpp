@@ -34,7 +34,9 @@ namespace msae_perf
     bool enabled();
     void recordEeWait(double ms);
 }
+bool ps2Vif1AsyncHasDmacPending();     // ps2_runtime.cpp (MSAE_ASYNC_VIF1)
 bool ps2Vif1AsyncConsumeDmacPending(); // ps2_runtime.cpp (MSAE_ASYNC_VIF1)
+void ps2Vif1WorkerSync(uint32_t tag);  // ps2_memory.cpp (MSAE_ASYNC_VIF1)
 
 namespace
 {
@@ -130,6 +132,7 @@ EeScheduler::~EeScheduler()
 
 void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
 {
+    ps2Vif1WorkerSync(0x10009000u);
     m_executorThread = std::this_thread::get_id();
     m_rdram = rdram;
     m_readyQueues = {};
@@ -213,6 +216,7 @@ void EeScheduler::run()
             const uint64_t nextCycle = m_nextDeadlineCycle.load(std::memory_order_relaxed);
             if (m_checkpointPending.load(std::memory_order_acquire) ||
                 m_pendingEeTimerInterrupts != 0u ||
+                ps2Vif1AsyncHasDmacPending() ||
                 (nextCycle != 0u && m_eeCycle >= nextCycle))
             {
                 processPendingEvents();
@@ -323,7 +327,8 @@ void EeScheduler::run()
             continue;
         }
 
-        PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
+        PS2Runtime::RecompiledFunction function =
+            m_runtime.hasFunction(context.pc) ? m_runtime.lookupFunction(context.pc) : nullptr;
         if (!function)
         {
             if (!running->invocations.empty())
@@ -380,6 +385,7 @@ void EeScheduler::run()
             const uint64_t nextCycle = m_nextDeadlineCycle.load(std::memory_order_relaxed);
             if (m_checkpointPending.load(std::memory_order_acquire) ||
                 m_pendingEeTimerInterrupts != 0u ||
+                ps2Vif1AsyncHasDmacPending() ||
                 (nextCycle != 0u && m_eeCycle >= nextCycle))
             {
                 processPendingEvents();
@@ -404,8 +410,11 @@ void EeScheduler::run()
 
 void EeScheduler::requestStop()
 {
-    m_stopRequested.store(true, std::memory_order_release);
-    m_checkpointPending.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(m_eventMutex);
+        m_stopRequested.store(true, std::memory_order_release);
+        m_checkpointPending.store(true, std::memory_order_release);
+    }
     m_eventCv.notify_all();
 }
 
@@ -1995,6 +2004,8 @@ void EeScheduler::processPendingEvents()
     {
         processEvent(event);
     }
+    if (ps2Vif1AsyncConsumeDmacPending())
+        m_runtime.drainCompletedDmacHandlers(m_rdram);
 
     {
         std::lock_guard lock(m_eventMutex);
@@ -2005,7 +2016,9 @@ void EeScheduler::processPendingEvents()
                                     std::chrono::steady_clock::now().time_since_epoch())
                                     .count() >= nextHostNs);
         const bool cycleEventDue = nextEventCycle != 0u && m_eeCycle >= nextEventCycle && hostReady;
-        const bool pendingWork = !m_events.empty() || cycleEventDue || m_stopRequested.load(std::memory_order_acquire);
+        const bool pendingWork = !m_events.empty() || cycleEventDue ||
+                                 ps2Vif1AsyncHasDmacPending() ||
+                                 m_stopRequested.load(std::memory_order_acquire);
         m_checkpointPending.store(pendingWork, std::memory_order_release);
     }
     applyPendingPreemption();
@@ -2135,6 +2148,10 @@ void EeScheduler::processEvent(const EeEvent &event)
         dispatchIrq(false, 3u);
         break;
     case EeEventType::Dmac:
+        if (ps2Vif1AsyncConsumeDmacPending())
+        {
+            m_runtime.drainCompletedDmacHandlers(m_rdram);
+        }
         break;
     case EeEventType::Alarm:
     {
@@ -2224,7 +2241,7 @@ void EeScheduler::waitForEvent()
 {
     flushPendingDeviceCycles();
     std::unique_lock lock(m_eventMutex);
-    if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
+    if (!m_events.empty() || ps2Vif1AsyncHasDmacPending() || m_stopRequested.load(std::memory_order_acquire))
     {
         return;
     }
@@ -2235,7 +2252,9 @@ void EeScheduler::waitForEvent()
         const bool perfOn = msae_perf::enabled();
         const auto wt0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         m_eventCv.wait(lock, [this]()
-                       { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); });
+                       { return !m_events.empty() ||
+                                ps2Vif1AsyncHasDmacPending() ||
+                                m_stopRequested.load(std::memory_order_acquire); });
         if (perfOn)
         {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
@@ -2294,6 +2313,7 @@ void EeScheduler::waitForEvent()
     const auto wt0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
                                                { return !m_events.empty() ||
+                                                        ps2Vif1AsyncHasDmacPending() ||
                                                         m_stopRequested.load(std::memory_order_acquire); });
     if (perfOn)
     {

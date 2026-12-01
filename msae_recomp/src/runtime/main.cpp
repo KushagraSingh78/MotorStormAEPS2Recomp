@@ -14,6 +14,7 @@
 // the game finds FE.PAK / MAIN.PAK / IRX beside the ELF in game_data/.
 
 #include "app_info.h"
+#include "host_heap.h"
 
 #include "ps2_runtime.h"
 #include "ps2_stubs.h"
@@ -382,146 +383,56 @@ namespace
         }
     }
 
-    std::mutex g_msaeHeapMutex;
-    std::map<uint32_t, uint32_t> g_msaeFreeBlocks;
-    std::map<uint32_t, uint32_t> g_msaeAllocations;
-    bool g_msaeHeapReady = false;
-    uint32_t g_msaeHeapStart = 0;
-    uint32_t g_msaeHeapEnd = 0;
-
-    void ensureHostHeap(uint8_t *rdram, uint32_t self)
+    bool hostHeapFixEnabled()
     {
-        if (g_msaeHeapReady)
+        static const bool enabled = []
         {
-            return;
-        }
-        const uint32_t mask = 0x1FFFFFFFu;
-        uint32_t start = *reinterpret_cast<uint32_t *>(rdram + ((self + 0x38) & mask));
-        uint32_t size = *reinterpret_cast<uint32_t *>(rdram + ((self + 0x40) & mask)) & 0x0FFFFFFFu;
-        if (start < 0x100000u || start >= 0x2000000u || size == 0u || start + size > 0x2000000u)
-        {
-            start = 0x398890u;
-            size = 0x1BF4CE0u;
-        }
-        g_msaeHeapStart = start;
-        g_msaeHeapEnd = start + size;
-        g_msaeFreeBlocks[start] = size;
-        g_msaeHeapReady = true;
-        std::fprintf(stderr, "[bringup] host heap [%08x, %08x) size=%08x\n", start, g_msaeHeapEnd, size);
+            const char *value = std::getenv("MSAE_HEAP_FIX");
+            return value == nullptr || value[0] == '\0' || value[0] != '0';
+        }();
+        return enabled;
+    }
+
+    msae::HostHeapManager &hostHeapManager()
+    {
+        static msae::HostHeapManager s_manager(hostHeapFixEnabled(), true, PS2_RAM_SIZE);
+        return s_manager;
     }
 
     void hostHeapAlloc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         (void)runtime;
-        const uint32_t self = getRegU32(ctx, 4);
-        uint32_t align = getRegU32(ctx, 5);
-        const uint32_t size = getRegU32(ctx, 6);
-        if (align < 4u || (align & (align - 1u)) != 0u)
-        {
-            align = 4u;
-        }
-        if (size == 0u)
-        {
-            setReturnU32(ctx, 0u);
-            return;
-        }
+        const uint32_t ptr = hostHeapManager().alloc(
+            rdram,
+            getRegU32(ctx, 4),
+            getRegU32(ctx, 5),
+            getRegU32(ctx, 6),
+            getRegU32(ctx, 31),
+            false);
+        setReturnU32(ctx, ptr);
+    }
 
-        std::lock_guard<std::mutex> lock(g_msaeHeapMutex);
-        ensureHostHeap(rdram, self);
-
-        for (auto it = g_msaeFreeBlocks.begin(); it != g_msaeFreeBlocks.end(); ++it)
-        {
-            const uint32_t blockStart = it->first;
-            const uint32_t blockSize = it->second;
-            const uint64_t blockEnd = static_cast<uint64_t>(blockStart) + blockSize;
-            const uint32_t aligned = (blockStart + align - 1u) & ~(align - 1u);
-            if (aligned < blockStart)
-            {
-                continue;
-            }
-            const uint64_t allocEnd = static_cast<uint64_t>(aligned) + size;
-            if (allocEnd > blockEnd)
-            {
-                continue;
-            }
-
-            g_msaeFreeBlocks.erase(it);
-            if (aligned > blockStart)
-            {
-                g_msaeFreeBlocks[blockStart] = aligned - blockStart;
-            }
-            if (allocEnd < blockEnd)
-            {
-                g_msaeFreeBlocks[static_cast<uint32_t>(allocEnd)] = static_cast<uint32_t>(blockEnd - allocEnd);
-            }
-            g_msaeAllocations[aligned] = size;
-            setReturnU32(ctx, aligned);
-            return;
-        }
-
-        static uint32_t s_oomLogCount = 0u;
-        if (s_oomLogCount < 10u)
-        {
-            ++s_oomLogCount;
-            uint64_t totalFree = 0ull;
-            uint32_t largestFree = 0u;
-            for (const auto &entry : g_msaeFreeBlocks)
-            {
-                totalFree += entry.second;
-                if (entry.second > largestFree)
-                {
-                    largestFree = entry.second;
-                }
-            }
-            std::fprintf(stderr,
-                         "[bringup] host heap OOM size=%08x align=%08x ra=%08x totalFree=%08llx largestFree=%08x blocks=%zu allocs=%zu\n",
-                         size, align, getRegU32(ctx, 31),
-                         static_cast<unsigned long long>(totalFree), largestFree,
-                         g_msaeFreeBlocks.size(), g_msaeAllocations.size());
-        }
-        setReturnU32(ctx, 0u);
+    void hostHeapAllocFromEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)runtime;
+        const uint32_t ptr = hostHeapManager().alloc(
+            rdram,
+            getRegU32(ctx, 4),
+            getRegU32(ctx, 5),
+            getRegU32(ctx, 6),
+            getRegU32(ctx, 31),
+            true);
+        setReturnU32(ctx, ptr);
     }
 
     void hostHeapFree(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         (void)runtime;
-        const uint32_t pointerSlot = getRegU32(ctx, 5) & 0x1FFFFFFFu;
-        const uint32_t pointer = *reinterpret_cast<uint32_t *>(rdram + pointerSlot) & 0x1FFFFFFFu;
-        if (pointer == 0u)
-        {
-            setReturnU32(ctx, 0u);
-            return;
-        }
-
-        std::lock_guard<std::mutex> lock(g_msaeHeapMutex);
-        auto allocation = g_msaeAllocations.find(pointer);
-        if (allocation == g_msaeAllocations.end())
-        {
-            setReturnU32(ctx, 0u);
-            return;
-        }
-        uint32_t size = allocation->second;
-        g_msaeAllocations.erase(allocation);
-
-        auto next = g_msaeFreeBlocks.lower_bound(pointer);
-        if (next != g_msaeFreeBlocks.end() && pointer + size == next->first)
-        {
-            size += next->second;
-            g_msaeFreeBlocks.erase(next);
-        }
-        auto prev = g_msaeFreeBlocks.lower_bound(pointer);
-        if (prev != g_msaeFreeBlocks.begin())
-        {
-            --prev;
-            if (prev->first + prev->second == pointer)
-            {
-                prev->second += size;
-                setReturnU32(ctx, 1u);
-                return;
-            }
-        }
-        g_msaeFreeBlocks[pointer] = size;
-        setReturnU32(ctx, 1u);
+        const uint32_t freed = hostHeapManager().freeSlot(
+            rdram,
+            getRegU32(ctx, 4),
+            getRegU32(ctx, 5));
+        setReturnU32(ctx, freed);
     }
 
     void hostSifFreeIopHeap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -2117,7 +2028,7 @@ int main(int argc, char *argv[])
         // points with a host free-list allocator over the same guest region; the
         // game's callers still see the original ABI.
         runtime.replaceFunction(0x233010u, hostHeapAlloc);
-        runtime.replaceFunction(0x233348u, hostHeapAlloc);
+        runtime.replaceFunction(0x233348u, hostHeapAllocFromEnd);
         runtime.replaceFunction(0x233880u, hostHeapFree);
         runtime.replaceFunction(0x2A7870u, hostSifFreeIopHeap);
         runtime.replaceFunction(0x2A78E8u, hostSifFreeIopHeap);

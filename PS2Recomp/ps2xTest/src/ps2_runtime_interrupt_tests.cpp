@@ -15,6 +15,11 @@
 
 using namespace ps2_syscalls;
 
+void ps2InstallVif1AsyncIrqHandler(PS2Runtime *runtime, uint32_t handlerPc, bool (*fn)(PS2Memory &));
+void ps2SetVif1AsyncForceEnabled(int mode);
+void ps2Vif1WorkerSync(uint32_t tag);
+void ps2Vif1WorkerStop();
+
 namespace
 {
     constexpr int KE_OK = 0;
@@ -72,6 +77,13 @@ namespace
     constexpr uint32_t kInvocationQueuePc = 0x00160530u;
     constexpr uint32_t kInvocationQueueResumePc = 0x00160540u;
     constexpr uint32_t kInvocationQueueHandlerPc = 0x00160550u;
+    constexpr uint32_t kAsyncVif1NativeIrqPc = 0x00160600u;
+    constexpr uint32_t kAsyncVif1DmacHandlerPc = 0x00160610u;
+    constexpr uint32_t kAsyncVif1DriverPc = 0x00160620u;
+    constexpr uint32_t kAsyncVif1ResumePc = 0x00160630u;
+    constexpr uint32_t kAsyncVif1AltIrqPc = 0x00160640u;
+    constexpr uint32_t kAsyncVif1ChurnDriverPc = 0x00160650u;
+    constexpr uint32_t kAsyncVif1ChainAddr = 0x00050000u;
 
     constexpr uint32_t kTimer2Count = 0x10001000u;
     constexpr uint32_t kTimer2Mode = 0x10001010u;
@@ -97,6 +109,15 @@ namespace
     uint32_t g_invocationQueueRuns = 0u;
     uint32_t g_invocationQueueSp = 0u;
     bool g_invocationQueueSpChanged = false;
+
+    std::atomic<uint32_t> g_asyncVif1NativeCount{0u};
+    std::atomic<uint32_t> g_asyncVif1DmacCount{0u};
+    std::atomic<uint32_t> g_asyncVif1AltIrqCount{0u};
+    std::atomic<uint32_t> g_asyncVif1CompletedIters{0u};
+    int g_asyncVif1SemaId = 0;
+    uint32_t g_asyncVif1TargetIters = 0u;
+    int g_asyncVif1InstalledHandlerId = 0;
+    uint32_t g_asyncVif1ChurnStep = 0u;
 
     void setRegU32(R5900Context &ctx, int reg, uint32_t value)
     {
@@ -746,6 +767,240 @@ void register_ps2_runtime_interrupt_tests()
                       "the scheduler stop path should not throw");
 
             cleanupRuntime(env);
+        });
+
+        tc.Run("async VIF1 DMAC completion wakes sleeping guest thread across 60 iterations", [](TestCase &t)
+        {
+            struct Guard
+            {
+                Guard()
+                {
+                    ps2Vif1WorkerStop();
+                    ps2InstallVif1AsyncIrqHandler(nullptr, 0u, nullptr);
+                    ps2SetVif1AsyncForceEnabled(1);
+                }
+                ~Guard()
+                {
+                    ps2Vif1WorkerStop();
+                    ps2InstallVif1AsyncIrqHandler(nullptr, 0u, nullptr);
+                    ps2SetVif1AsyncForceEnabled(-1);
+                }
+            } guard;
+
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "memory initialize");
+            t.IsTrue(runtime.syncCoreSubsystems(), "core subsystems bind");
+            uint8_t *rdram = runtime.memory().getRDRAM();
+
+            // Write a minimal VIF1 chain: CNT QWC=1 (NOP+I-bit, NOP, NOP, NOP) + END QWC=0.
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 0u, (1u << 28u) | 1u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 4u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 8u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 12u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 16u, 0x80000000u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 20u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 24u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 28u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 32u, (7u << 28u));
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 36u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 40u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 44u, 0u);
+
+            g_asyncVif1NativeCount.store(0u, std::memory_order_release);
+            g_asyncVif1DmacCount.store(0u, std::memory_order_release);
+            g_asyncVif1CompletedIters.store(0u, std::memory_order_release);
+            g_asyncVif1SemaId = 0;
+            g_asyncVif1TargetIters = 60u;
+
+            auto nativeIrq = [](PS2Memory &m) -> bool
+            {
+                m.writeIORegister(0x10003C10u, 8u);
+                g_asyncVif1NativeCount.fetch_add(1u, std::memory_order_acq_rel);
+                return true;
+            };
+            ps2InstallVif1AsyncIrqHandler(&runtime, kAsyncVif1NativeIrqPc, nativeIrq);
+
+            runtime.registerFunction(kAsyncVif1NativeIrqPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *)
+            {
+                ctx->pc = 0u;
+            });
+            runtime.registerFunction(kAsyncVif1DmacHandlerPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *rt)
+            {
+                g_asyncVif1DmacCount.fetch_add(1u, std::memory_order_acq_rel);
+                rt->eeScheduler().signalSemaphore(g_asyncVif1SemaId, true);
+                ctx->pc = 0u;
+            });
+            runtime.registerFunction(kAsyncVif1DriverPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *rt)
+            {
+                EeScheduler &ee = rt->eeScheduler();
+                if (g_asyncVif1SemaId == 0)
+                {
+                    g_asyncVif1SemaId = ee.createSemaphore(0, 16, 0u, 0u);
+                    ee.addIrqHandler(false, 5u, kAsyncVif1NativeIrqPc, true, 0u, 0u, 0u);
+                    ee.addIrqHandler(true, 1u, kAsyncVif1DmacHandlerPc, true, 0u, 0u, 0u);
+                    rt->memory().writeIORegister(0x1000E000u, 1u);
+                }
+                rt->memory().writeIORegister(0x10009020u, 0u);
+                rt->memory().writeIORegister(0x10009030u, kAsyncVif1ChainAddr);
+                rt->memory().writeIORegister(0x10009000u, 0x185u);
+                ctx->pc = kAsyncVif1ResumePc;
+                ee.waitSemaphore(g_asyncVif1SemaId);
+            });
+            runtime.registerFunction(kAsyncVif1ResumePc, [](uint8_t *, R5900Context *ctx, PS2Runtime *rt)
+            {
+                const uint32_t done = g_asyncVif1CompletedIters.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                if (done < g_asyncVif1TargetIters)
+                {
+                    ctx->pc = kAsyncVif1DriverPc;
+                }
+                else
+                {
+                    ctx->pc = 0u;
+                    rt->requestStop();
+                }
+            });
+
+            R5900Context mainContext{};
+            mainContext.pc = kAsyncVif1DriverPc;
+            std::atomic<bool> finished{false};
+            std::atomic<bool> threw{false};
+            std::thread eeThread([&]()
+            {
+                try
+                {
+                    runtime.eeScheduler().reset(rdram, mainContext);
+                    runtime.eeScheduler().run();
+                }
+                catch (...)
+                {
+                    threw.store(true, std::memory_order_release);
+                }
+                finished.store(true, std::memory_order_release);
+            });
+
+            const bool ok = waitUntil([&]()
+            {
+                return finished.load(std::memory_order_acquire);
+            }, std::chrono::milliseconds(5000));
+            if (!ok)
+            {
+                runtime.requestStop();
+            }
+            eeThread.join();
+
+            t.IsTrue(ok, "all 60 async VIF1 DMAC wakeups should complete without stranding EeScheduler");
+            t.IsFalse(threw.load(std::memory_order_acquire), "async VIF1 DMAC wakeup path should not throw");
+            t.Equals(g_asyncVif1CompletedIters.load(std::memory_order_acquire), g_asyncVif1TargetIters,
+                     "all 60 guest sleep/wake iterations should finish");
+            t.Equals(g_asyncVif1NativeCount.load(std::memory_order_acquire), g_asyncVif1TargetIters,
+                     "native worker IRQ should fire once per iteration");
+            t.Equals(g_asyncVif1DmacCount.load(std::memory_order_acquire), g_asyncVif1TargetIters,
+                     "DMAC channel 1 completion handler should fire once per iteration");
+        });
+
+        tc.Run("async VIF1 falls back to sync when INTC-5 handler changes during transition", [](TestCase &t)
+        {
+            struct Guard
+            {
+                Guard()
+                {
+                    ps2Vif1WorkerStop();
+                    ps2InstallVif1AsyncIrqHandler(nullptr, 0u, nullptr);
+                    ps2SetVif1AsyncForceEnabled(1);
+                }
+                ~Guard()
+                {
+                    ps2Vif1WorkerStop();
+                    ps2InstallVif1AsyncIrqHandler(nullptr, 0u, nullptr);
+                    ps2SetVif1AsyncForceEnabled(-1);
+                }
+            } guard;
+
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "memory initialize");
+            t.IsTrue(runtime.syncCoreSubsystems(), "core subsystems bind");
+            uint8_t *rdram = runtime.memory().getRDRAM();
+
+            // Write a minimal VIF1 chain with I-bit set.
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 0u, (1u << 28u) | 1u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 4u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 8u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 12u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 16u, 0x80000000u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 20u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 24u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 28u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 32u, (7u << 28u));
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 36u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 40u, 0u);
+            writeGuestU32(rdram, kAsyncVif1ChainAddr + 44u, 0u);
+
+            g_asyncVif1NativeCount.store(0u, std::memory_order_release);
+            g_asyncVif1AltIrqCount.store(0u, std::memory_order_release);
+            g_asyncVif1InstalledHandlerId = 0;
+            g_asyncVif1ChurnStep = 0u;
+
+            auto nativeIrq = [](PS2Memory &m) -> bool
+            {
+                m.writeIORegister(0x10003C10u, 8u);
+                g_asyncVif1NativeCount.fetch_add(1u, std::memory_order_acq_rel);
+                return true;
+            };
+            ps2InstallVif1AsyncIrqHandler(&runtime, kAsyncVif1NativeIrqPc, nativeIrq);
+
+            runtime.registerFunction(kAsyncVif1NativeIrqPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *)
+            {
+                ctx->pc = 0u;
+            });
+            runtime.registerFunction(kAsyncVif1AltIrqPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *rt)
+            {
+                rt->memory().writeIORegister(0x10003C10u, 8u);
+                g_asyncVif1AltIrqCount.fetch_add(1u, std::memory_order_acq_rel);
+                ctx->pc = 0u;
+            });
+            runtime.registerFunction(kAsyncVif1ChurnDriverPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *rt)
+            {
+                EeScheduler &ee = rt->eeScheduler();
+                rt->memory().writeIORegister(0x1000E000u, 1u);
+
+                // Alternate 10 times between native INTC-5 handler (runs async on worker)
+                // and a different guest INTC-5 handler (must fall back to sync on EE instead
+                // of silently dropping the I-bit IRQ!).
+                if (g_asyncVif1InstalledHandlerId > 0)
+                {
+                    ee.removeIrqHandler(false, 5u, g_asyncVif1InstalledHandlerId);
+                    g_asyncVif1InstalledHandlerId = 0;
+                }
+                const bool useNative = ((g_asyncVif1ChurnStep & 1u) == 0u);
+                g_asyncVif1InstalledHandlerId = ee.addIrqHandler(
+                    false, 5u, useNative ? kAsyncVif1NativeIrqPc : kAsyncVif1AltIrqPc, true, 0u, 0u, 0u);
+
+                rt->memory().writeIORegister(0x10009020u, 0u);
+                rt->memory().writeIORegister(0x10009030u, kAsyncVif1ChainAddr);
+                rt->memory().writeIORegister(0x10009000u, 0x185u);
+                ps2Vif1WorkerSync(0x10009000u);
+
+                ++g_asyncVif1ChurnStep;
+                if (g_asyncVif1ChurnStep < 10u)
+                {
+                    ctx->pc = kAsyncVif1ChurnDriverPc;
+                }
+                else
+                {
+                    ctx->pc = 0u;
+                    rt->requestStop();
+                }
+            });
+
+            R5900Context mainContext{};
+            mainContext.pc = kAsyncVif1ChurnDriverPc;
+            runtime.eeScheduler().reset(rdram, mainContext);
+            runtime.eeScheduler().run();
+
+            t.Equals(g_asyncVif1NativeCount.load(std::memory_order_acquire), 5u,
+                     "matching INTC-5 handler should offload 5 chains to the native async worker");
+            t.Equals(g_asyncVif1AltIrqCount.load(std::memory_order_acquire), 5u,
+                     "non-matching INTC-5 handler must fall back to sync EE dispatch instead of dropping I-bit IRQs");
         });
     });
 }
