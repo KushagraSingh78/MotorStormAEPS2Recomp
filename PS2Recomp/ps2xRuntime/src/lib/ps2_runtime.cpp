@@ -77,6 +77,173 @@ namespace msae_clock
 
 namespace
 {
+#if !defined(PS2X_RUNTIME_HEADLESS) && !defined(PLATFORM_VITA)
+    enum class HostWindowMode : uint8_t
+    {
+        Windowed = 0,
+        BorderlessFullscreen = 1,
+        Fullscreen = 2
+    };
+
+    struct HostDisplayState
+    {
+        HostWindowMode currentMode = HostWindowMode::Windowed;
+        int savedWindowedW = 1280;
+        int savedWindowedH = 720;
+        int savedWindowedX = 0;
+        int savedWindowedY = 0;
+        bool hasSavedWindowedPos = false;
+    };
+
+    HostDisplayState g_hostDisplay{};
+
+    const char *hostWindowModeName(HostWindowMode mode)
+    {
+        switch (mode)
+        {
+        case HostWindowMode::Windowed:
+            return "windowed";
+        case HostWindowMode::BorderlessFullscreen:
+            return "borderless";
+        case HostWindowMode::Fullscreen:
+            return "fullscreen";
+        }
+        return "borderless";
+    }
+
+    HostWindowMode parseHostWindowMode(const char *raw)
+    {
+        if (!raw || raw[0] == '\0')
+            return HostWindowMode::BorderlessFullscreen;
+
+        std::string lower;
+        lower.reserve(std::strlen(raw));
+        for (const unsigned char *p = reinterpret_cast<const unsigned char *>(raw); *p != '\0'; ++p)
+        {
+            unsigned char ch = *p;
+            if (ch >= 'A' && ch <= 'Z')
+                ch = static_cast<unsigned char>(ch - 'A' + 'a');
+            lower.push_back(static_cast<char>(ch));
+        }
+
+        if (lower == "windowed" || lower == "window" || lower == "win" || lower == "0")
+            return HostWindowMode::Windowed;
+        if (lower == "fullscreen" || lower == "exclusive" || lower == "exclusive_fullscreen" ||
+            lower == "fs" || lower == "1")
+            return HostWindowMode::Fullscreen;
+        if (lower == "borderless" || lower == "borderless_fullscreen" ||
+            lower == "borderless-fullscreen" || lower == "borderless_windowed" || lower == "2")
+            return HostWindowMode::BorderlessFullscreen;
+
+        return HostWindowMode::BorderlessFullscreen;
+    }
+
+    void applyHostWindowMode(HostWindowMode target, bool forceLog = false)
+    {
+        if (!forceLog && g_hostDisplay.currentMode == target)
+            return;
+
+        if (g_hostDisplay.currentMode == HostWindowMode::Windowed && target != HostWindowMode::Windowed)
+        {
+            const int curW = GetScreenWidth();
+            const int curH = GetScreenHeight();
+            if (curW >= 320 && curH >= 240)
+            {
+                g_hostDisplay.savedWindowedW = curW;
+                g_hostDisplay.savedWindowedH = curH;
+            }
+            const Vector2 curPos = GetWindowPosition();
+            g_hostDisplay.savedWindowedX = static_cast<int>(curPos.x);
+            g_hostDisplay.savedWindowedY = static_cast<int>(curPos.y);
+            g_hostDisplay.hasSavedWindowedPos = true;
+        }
+
+        if (g_hostDisplay.currentMode == HostWindowMode::Fullscreen && IsWindowFullscreen())
+        {
+            ToggleFullscreen();
+        }
+
+        const int mon = GetCurrentMonitor();
+        const int monW = std::max(640, GetMonitorWidth(mon));
+        const int monH = std::max(480, GetMonitorHeight(mon));
+        const Vector2 monPos = GetMonitorPosition(mon);
+        const int monX = static_cast<int>(monPos.x);
+        const int monY = static_cast<int>(monPos.y);
+
+        int appliedW = g_hostDisplay.savedWindowedW;
+        int appliedH = g_hostDisplay.savedWindowedH;
+
+        switch (target)
+        {
+        case HostWindowMode::Windowed:
+        {
+            ClearWindowState(FLAG_WINDOW_TOPMOST | FLAG_WINDOW_UNDECORATED);
+            SetWindowState(FLAG_WINDOW_RESIZABLE);
+            appliedW = std::max(320, g_hostDisplay.savedWindowedW);
+            appliedH = std::max(240, g_hostDisplay.savedWindowedH);
+            SetWindowSize(appliedW, appliedH);
+            if (g_hostDisplay.hasSavedWindowedPos)
+            {
+                SetWindowPosition(g_hostDisplay.savedWindowedX, g_hostDisplay.savedWindowedY);
+            }
+            else
+            {
+                SetWindowPosition(monX + std::max(0, (monW - appliedW) / 2),
+                                  monY + std::max(0, (monH - appliedH) / 2));
+            }
+            break;
+        }
+        case HostWindowMode::BorderlessFullscreen:
+        {
+            ClearWindowState(FLAG_WINDOW_TOPMOST);
+            SetWindowState(FLAG_WINDOW_UNDECORATED);
+            appliedW = monW;
+            appliedH = monH;
+            SetWindowPosition(monX, monY);
+            SetWindowSize(monW, monH);
+            break;
+        }
+        case HostWindowMode::Fullscreen:
+        {
+            ClearWindowState(FLAG_WINDOW_TOPMOST | FLAG_WINDOW_UNDECORATED);
+            appliedW = monW;
+            appliedH = monH;
+            SetWindowSize(monW, monH);
+            if (!IsWindowFullscreen())
+            {
+                ToggleFullscreen();
+            }
+            break;
+        }
+        }
+
+        g_hostDisplay.currentMode = target;
+        std::fprintf(stderr, "[msae][display] mode=%s (%dx%d monitor=%d %dx%d)\n",
+                     hostWindowModeName(target), appliedW, appliedH, mon, monW, monH);
+        std::fflush(stderr);
+    }
+
+    void handleHostDisplayModeHotkeys()
+    {
+        if ((IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT)) && IsKeyPressed(KEY_ENTER))
+        {
+            const HostWindowMode next = (g_hostDisplay.currentMode == HostWindowMode::Windowed)
+                                            ? HostWindowMode::BorderlessFullscreen
+                                            : HostWindowMode::Windowed;
+            applyHostWindowMode(next);
+        }
+        else if (IsKeyPressed(KEY_F11))
+        {
+            HostWindowMode next = HostWindowMode::BorderlessFullscreen;
+            if (g_hostDisplay.currentMode == HostWindowMode::BorderlessFullscreen)
+                next = HostWindowMode::Fullscreen;
+            else if (g_hostDisplay.currentMode == HostWindowMode::Fullscreen)
+                next = HostWindowMode::Windowed;
+            applyHostWindowMode(next);
+        }
+    }
+#endif
+
 #ifndef PS2X_RUNTIME_HEADLESS
     AudioStream g_spu2AudioStream{};
     bool g_spu2AudioStreamActive = false;
@@ -1639,6 +1806,12 @@ bool PS2Runtime::initialize(const char *title)
         const int initWidth = is4By3Aspect ? HOST_WINDOW_WIDTH : 1280;
         const int initHeight = is4By3Aspect ? HOST_WINDOW_HEIGHT : 720;
         InitWindow(initWidth, initHeight, title);
+#if !defined(PS2X_RUNTIME_HEADLESS)
+        g_hostDisplay.savedWindowedW = initWidth;
+        g_hostDisplay.savedWindowedH = initHeight;
+        g_hostDisplay.currentMode = HostWindowMode::Windowed;
+        applyHostWindowMode(parseHostWindowMode(std::getenv("MSAE_WINDOW_MODE")), true);
+#endif
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
         if (IsAudioDeviceReady() && !g_spu2AudioStreamActive)
@@ -3897,6 +4070,10 @@ void PS2Runtime::run()
 
         msae_perf::g_iterTotalNs.fetch_add(msae_perf::nsSince(tIter0), std::memory_order_relaxed);
         msae_perf::g_iterCount.fetch_add(1u, std::memory_order_relaxed);
+
+#if !defined(PS2X_RUNTIME_HEADLESS) && !defined(PLATFORM_VITA)
+        handleHostDisplayModeHotkeys();
+#endif
 
         if (WindowShouldClose())
         {

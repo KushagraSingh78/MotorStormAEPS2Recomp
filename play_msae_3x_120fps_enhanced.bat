@@ -38,6 +38,8 @@ set "MSAE_MAX_FPS=120"
 set "MSAE_TARGET_FPS="
 set "MSAE_ASPECT=16:9"
 set "MSAE_ASYNC_VIF1=1"
+REM Display mode: borderless (default), fullscreen, or windowed (F11 cycles, Alt+Enter toggles)
+set "MSAE_WINDOW_MODE=borderless"
 
 REM Clean-room decomp enhancements (default exposure/bloom/draw distance, 16x AF, 1.1x FOV)
 set "MSAE_DECOMP_DIFF="
@@ -66,6 +68,7 @@ echo  MotorStorm: Arctic Edge - PS2 Recomp (3x 120 FPS Enhanced)
 echo ============================================================================
 echo  Mode        : Manual Controller + Keyboard (Xbox / PS4 / PS5 / Switch / HID)
 echo  Resolution  : 3x Internal OpenGL (MSAE_RES_SCALE=3)
+echo  Display     : %MSAE_WINDOW_MODE% (F11 cycles, Alt+Enter toggles)
 echo  Aspect      : 16:9 Hor+ Widescreen
 echo  Target FPS  : 120 FPS (MSAE_MAX_FPS=120, host pacer + 120 Hz VBlank)
 echo  Enhancements: FOV=1.1x, DrawDist=1.5x, Exposure=0.95, Bloom=0.95, Aniso=16x, MotionBlur=%MSAE_MOTION_BLUR%
