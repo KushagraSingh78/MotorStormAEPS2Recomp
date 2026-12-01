@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -16,6 +17,11 @@ namespace ps2x::iop
     void mixActiveSpu2Audio(int16_t *outStereoInterleaved, uint32_t frameCount);
     void getActiveSpu2Stats(uint64_t &dmaBytes, uint64_t &keyOnCount, uint64_t &nonZeroSamples);
     bool consumeActiveSpu2Irq();
+    void configureSpu2AudioForTest(int interpMode, bool enhance, bool muteHeli, float musicGain, float sfxGain);
+    void resetSpu2AudioConfigFromEnv();
+    uint64_t getSpu2HeliMuteCount();
+    uint64_t getSpu2HeliSignatureHash();
+    void setSpu2HeliSignatureOverrideForTest(uint64_t hash);
 }
 
 namespace ps2x::iop::detail
@@ -27,6 +33,97 @@ namespace ps2x::iop::detail
         constexpr uint32_t kDmaStart = 1u << 24u;
         constexpr int kDmaSpu0Irq = 0x24;
         constexpr int kDmaSpu1Irq = 0x28;
+
+        // 256-byte FNV-1a signature of MotorStorm: Arctic Edge's Core 0
+        // looping helicopter rotor bank (ssa=0xb78a0, 1306 ADPCM blocks,
+        // 13.1 Hz blade-pass modulation, rms=0.448).
+        constexpr uint64_t kHeliAdpcmHash = 0x3e87bafa3dcde4e7ULL;
+        constexpr uint32_t kHeliSigBytes = 256u;
+
+        enum class Spu2InterpMode : uint8_t
+        {
+            Hermite = 0,
+            Gaussian = 1,
+            Linear = 2
+        };
+
+        struct Spu2AudioConfig
+        {
+            Spu2InterpMode interpMode = Spu2InterpMode::Hermite;
+            bool enhance = true;
+            bool muteHeli = true;
+            float musicGain = 1.08f;
+            float sfxGain = 1.00f;
+
+            static bool parseBoolEnv(const char *name, bool fallback)
+            {
+                const char *v = std::getenv(name);
+                if (!v || v[0] == '\0')
+                    return fallback;
+                return v[0] != '0';
+            }
+
+            static float parseFloatEnv(const char *name, float fallback)
+            {
+                const char *v = std::getenv(name);
+                if (!v || v[0] == '\0')
+                    return fallback;
+                char *end = nullptr;
+                const float parsed = std::strtof(v, &end);
+                if (end == v || !std::isfinite(parsed))
+                    return fallback;
+                return std::clamp(parsed, 0.0f, 4.0f);
+            }
+
+            static Spu2InterpMode parseInterpEnv()
+            {
+                const char *v = std::getenv("MSAE_AUDIO_INTERP");
+                if (!v || v[0] == '\0')
+                    return Spu2InterpMode::Hermite;
+                if (std::strcmp(v, "gaussian") == 0)
+                    return Spu2InterpMode::Gaussian;
+                if (std::strcmp(v, "linear") == 0)
+                    return Spu2InterpMode::Linear;
+                return Spu2InterpMode::Hermite;
+            }
+
+            static Spu2AudioConfig loadFromEnv()
+            {
+                Spu2AudioConfig cfg{};
+                cfg.interpMode = parseInterpEnv();
+                cfg.enhance = parseBoolEnv("MSAE_AUDIO_ENHANCE", true);
+                cfg.muteHeli = parseBoolEnv("MSAE_MUTE_HELI", true);
+                cfg.musicGain = parseFloatEnv("MSAE_MUSIC_GAIN", 1.08f);
+                cfg.sfxGain = parseFloatEnv("MSAE_SFX_GAIN", 1.00f);
+                return cfg;
+            }
+        };
+
+        inline Spu2AudioConfig &spu2AudioConfig()
+        {
+            static Spu2AudioConfig s_cfg = Spu2AudioConfig::loadFromEnv();
+            return s_cfg;
+        }
+
+        inline uint64_t &spu2HeliSignatureOverride()
+        {
+            static uint64_t s_override = 0ull;
+            return s_override;
+        }
+
+        inline uint64_t fnv1a64SpuRam(const std::vector<uint8_t> &ram, uint32_t byteAddr, uint32_t len)
+        {
+            if (ram.empty())
+                return 0ull;
+            const uint32_t mask = static_cast<uint32_t>(ram.size() - 1u);
+            uint64_t h = 0xcbf29ce484222325ULL;
+            for (uint32_t i = 0u; i < len; ++i)
+            {
+                h ^= ram[(byteAddr + i) & mask];
+                h *= 0x100000001b3ULL;
+            }
+            return h;
+        }
 
         inline bool spu2AudioDiagEnabled()
         {
@@ -148,6 +245,7 @@ namespace ps2x::iop::detail
             float declickR = 0.0f;
             bool active = false;
             bool releasing = false;
+            bool muted = false;
             bool lsaxWritten = false;
             bool endPending = false;
             bool firstBlock = false;
@@ -323,10 +421,18 @@ namespace ps2x::iop::detail
             std::array<uint16_t, 0x400> rawRegs{};
             uint16_t irqInfo = 0u;
             float limiterGain = 1.0f;
+            float dcPrevInL = 0.0f;
+            float dcPrevInR = 0.0f;
+            float dcPrevOutL = 0.0f;
+            float dcPrevOutR = 0.0f;
+            float shelfLpL = 0.0f;
+            float shelfLpR = 0.0f;
+            uint32_t ditherState = 0x12345678u;
             std::atomic<bool> irqPending{false};
             std::atomic<uint64_t> dmaBytes{0};
             std::atomic<uint64_t> keyOnCount{0};
             std::atomic<uint64_t> nonZeroSamples{0};
+            std::atomic<uint64_t> heliMuteCount{0};
 
             struct AudioDiagState
             {
@@ -621,10 +727,18 @@ namespace ps2x::iop::detail
                 rawRegs.fill(0u);
                 irqInfo = 0u;
                 limiterGain = 1.0f;
+                dcPrevInL = 0.0f;
+                dcPrevInR = 0.0f;
+                dcPrevOutL = 0.0f;
+                dcPrevOutR = 0.0f;
+                shelfLpL = 0.0f;
+                shelfLpR = 0.0f;
+                ditherState = 0x12345678u;
                 irqPending.store(false, std::memory_order_relaxed);
                 dmaBytes.store(0, std::memory_order_relaxed);
                 keyOnCount.store(0, std::memory_order_relaxed);
                 nonZeroSamples.store(0, std::memory_order_relaxed);
+                heliMuteCount.store(0, std::memory_order_relaxed);
             }
 
             void triggerIrqa(uint32_t coreIdx, uint32_t addr, const char *src)
@@ -1055,10 +1169,30 @@ namespace ps2x::iop::detail
                         }
                         core.endx &= ~(1u << v);
                         keyOnCount.fetch_add(1u, std::memory_order_relaxed);
+                        const Spu2AudioConfig &cfg = spu2AudioConfig();
+                        const uint32_t bAddr = (voice.ssa * 2u) & (kRamMask & ~0xFu);
+                        voice.muted = false;
+                        const uint64_t targetHeliHash =
+                            (spu2HeliSignatureOverride() != 0ull) ? spu2HeliSignatureOverride() : kHeliAdpcmHash;
+                        if ((coreIdx & 1u) == 0u && cfg.muteHeli &&
+                            fnv1a64SpuRam(ram, bAddr, kHeliSigBytes) == targetHeliHash)
+                        {
+                            voice.muted = true;
+                            heliMuteCount.fetch_add(1u, std::memory_order_relaxed);
+                            if (spu2AudioDiagEnabled() || std::getenv("MSAE_AUDIO_LOG") != nullptr)
+                            {
+                                static uint32_t heliLogCount = 0u;
+                                if (++heliLogCount <= 32u)
+                                {
+                                    std::fprintf(stderr,
+                                                 "[spu2:heli-mute] core=0 v=%u ssa=0x%05x pitch=0x%04x vol=(0x%04x,0x%04x)\n",
+                                                 v, voice.ssa, voice.pitch, voice.volL, voice.volR);
+                                }
+                            }
+                        }
                         static const bool logAudio = (std::getenv("MSAE_AUDIO_LOG") != nullptr);
                         if (logAudio)
                         {
-                            const uint32_t bAddr = (voice.ssa * 2u) & (kRamMask & ~0xFu);
                             static uint32_t konLogIdx = 0u;
                             ++konLogIdx;
                             if (konLogIdx <= 64u)
@@ -1303,6 +1437,7 @@ namespace ps2x::iop::detail
                     tEnter = std::chrono::steady_clock::now();
 
                 std::unique_lock<std::mutex> lock(mutex);
+                const Spu2AudioConfig cfg = spu2AudioConfig();
 
                 double cbDtMs = 0.0;
                 double lockUs = 0.0;
@@ -1489,27 +1624,58 @@ namespace ps2x::iop::detail
                                 continue;
                             }
 
-                            int32_t rawSample = 0;
-                            if ((core.non & (1u << v)) != 0u)
+                            float outL = 0.0f;
+                            float outR = 0.0f;
+                            if (voice.muted)
                             {
-                                rawSample = static_cast<int32_t>(static_cast<int16_t>(core.noiseOut));
+                                voice.outX = 0;
                             }
                             else
                             {
-                                const uint32_t phase = (voice.frac >> 4u) & 0xFFu;
-                                rawSample = ((kGaussTable[phase][0] * voice.hist[0]) >> 15) +
-                                            ((kGaussTable[phase][1] * voice.hist[1]) >> 15) +
-                                            ((kGaussTable[phase][2] * voice.hist[2]) >> 15) +
-                                            ((kGaussTable[phase][3] * voice.hist[3]) >> 15);
-                                rawSample = std::clamp<int32_t>(rawSample, -32768, 32767);
+                                int32_t rawSample = 0;
+                                if ((core.non & (1u << v)) != 0u)
+                                {
+                                    rawSample = static_cast<int32_t>(static_cast<int16_t>(core.noiseOut));
+                                }
+                                else if (cfg.interpMode == Spu2InterpMode::Hermite)
+                                {
+                                    const float t = static_cast<float>(voice.frac) * (1.0f / 4096.0f);
+                                    const float y0 = static_cast<float>(voice.hist[0]);
+                                    const float y1 = static_cast<float>(voice.hist[1]);
+                                    const float y2 = static_cast<float>(voice.hist[2]);
+                                    const float y3 = static_cast<float>(voice.hist[3]);
+                                    const float c0 = y1;
+                                    const float c1 = 0.5f * (y2 - y0);
+                                    const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+                                    const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+                                    const float val = ((c3 * t + c2) * t + c1) * t + c0;
+                                    rawSample = std::clamp<int32_t>(static_cast<int32_t>(std::lrintf(val)), -32768, 32767);
+                                }
+                                else if (cfg.interpMode == Spu2InterpMode::Gaussian)
+                                {
+                                    const uint32_t phase = (voice.frac >> 4u) & 0xFFu;
+                                    rawSample = ((kGaussTable[phase][0] * voice.hist[0]) >> 15) +
+                                                ((kGaussTable[phase][1] * voice.hist[1]) >> 15) +
+                                                ((kGaussTable[phase][2] * voice.hist[2]) >> 15) +
+                                                ((kGaussTable[phase][3] * voice.hist[3]) >> 15);
+                                    rawSample = std::clamp<int32_t>(rawSample, -32768, 32767);
+                                }
+                                else
+                                {
+                                    const float t = static_cast<float>(voice.frac) * (1.0f / 4096.0f);
+                                    const float s0 = static_cast<float>(voice.hist[2]);
+                                    const float s1 = static_cast<float>(voice.hist[3]);
+                                    const float val = s0 + (s1 - s0) * t;
+                                    rawSample = std::clamp<int32_t>(static_cast<int32_t>(std::lrintf(val)), -32768, 32767);
+                                }
+                                voice.outX = (rawSample * voice.envLevel) >> 15;
+                                const float sample = static_cast<float>(rawSample) * (1.0f / 32768.0f) * voice.env;
+                                const uint32_t vMask = 1u << v;
+                                const bool dryL = ((core.vmixL & vMask) != 0u) && ((core.mmix & 0x0800u) != 0u);
+                                const bool dryR = ((core.vmixR & vMask) != 0u) && ((core.mmix & 0x0400u) != 0u);
+                                outL = dryL ? (sample * voice.gainL * mL) : 0.0f;
+                                outR = dryR ? (sample * voice.gainR * mR) : 0.0f;
                             }
-                            voice.outX = (rawSample * voice.envLevel) >> 15;
-                            const float sample = static_cast<float>(rawSample) * (1.0f / 32768.0f) * voice.env;
-                            const uint32_t vMask = 1u << v;
-                            const bool dryL = ((core.vmixL & vMask) != 0u) && ((core.mmix & 0x0800u) != 0u);
-                            const bool dryR = ((core.vmixR & vMask) != 0u) && ((core.mmix & 0x0400u) != 0u);
-                            const float outL = dryL ? (sample * voice.gainL * mL) : 0.0f;
-                            const float outR = dryR ? (sample * voice.gainR * mR) : 0.0f;
                             voice.lastOutL = outL;
                             voice.lastOutR = outR;
                             coreSumL[c] += outL;
@@ -1534,22 +1700,54 @@ namespace ps2x::iop::detail
                     const float c1ExtGainR = ((cores[1].mmix & 0x0004u) != 0u)
                                                  ? (static_cast<float>(static_cast<int16_t>(cores[1].avolR)) * (1.0f / 32768.0f))
                                                  : 0.0f;
-                    const float c0BusL = coreSumL[0] * c1ExtGainL * cores[1].masterL * kSpu2HeadroomScale;
-                    const float c0BusR = coreSumR[0] * c1ExtGainR * cores[1].masterR * kSpu2HeadroomScale;
-                    const float c1BusL = coreSumL[1] * kSpu2HeadroomScale;
-                    const float c1BusR = coreSumR[1] * kSpu2HeadroomScale;
+                    const float c0BusL = coreSumL[0] * c1ExtGainL * cores[1].masterL * kSpu2HeadroomScale * cfg.sfxGain;
+                    const float c0BusR = coreSumR[0] * c1ExtGainR * cores[1].masterR * kSpu2HeadroomScale * cfg.sfxGain;
+                    const float c1BusL = coreSumL[1] * kSpu2HeadroomScale * cfg.musicGain;
+                    const float c1BusR = coreSumR[1] * kSpu2HeadroomScale * cfg.musicGain;
 
-                    const float preL = c0BusL + c1BusL;
-                    const float preR = c0BusR + c1BusR;
+                    float preL = c0BusL + c1BusL;
+                    float preR = c0BusR + c1BusR;
+
+                    if (cfg.enhance)
+                    {
+                        const float dcL = preL - dcPrevInL + 0.9974f * dcPrevOutL;
+                        dcPrevInL = preL;
+                        dcPrevOutL = dcL;
+                        const float dcR = preR - dcPrevInR + 0.9974f * dcPrevOutR;
+                        dcPrevInR = preR;
+                        dcPrevOutR = dcR;
+
+                        shelfLpL += 0.37f * (dcL - shelfLpL);
+                        shelfLpR += 0.37f * (dcR - shelfLpR);
+                        preL = dcL + 0.22f * (dcL - shelfLpL);
+                        preR = dcR + 0.22f * (dcR - shelfLpR);
+                    }
+
                     const float stereoPeak = std::max(std::fabs(preL), std::fabs(preR));
                     const float targetGain = (stereoPeak > kLimitThresh) ? (kLimitThresh / stereoPeak) : 1.0f;
                     const float coeff = (targetGain < limiterGain) ? kLimitAttack : kLimitRelease;
                     limiterGain += (targetGain - limiterGain) * coeff;
 
-                    const float sumL = std::clamp(preL * limiterGain, -1.0f, 1.0f);
-                    const float sumR = std::clamp(preR * limiterGain, -1.0f, 1.0f);
-                    const int16_t l = static_cast<int16_t>(sumL * 32767.0f);
-                    const int16_t r = static_cast<int16_t>(sumR * 32767.0f);
+                    float outFloatL = std::clamp(preL * limiterGain, -1.0f, 1.0f) * 32767.0f;
+                    float outFloatR = std::clamp(preR * limiterGain, -1.0f, 1.0f) * 32767.0f;
+                    if (cfg.enhance && (std::fabs(preL) > 1.0e-7f || std::fabs(preR) > 1.0e-7f))
+                    {
+                        auto nextRandUnit = [&]() -> float
+                        {
+                            uint32_t x = ditherState;
+                            x ^= x << 13u;
+                            x ^= x >> 17u;
+                            x ^= x << 5u;
+                            ditherState = x;
+                            return static_cast<float>(x) * (1.0f / 4294967296.0f);
+                        };
+                        const float tpdfL = nextRandUnit() - nextRandUnit();
+                        const float tpdfR = nextRandUnit() - nextRandUnit();
+                        outFloatL = std::clamp(outFloatL + tpdfL, -32768.0f, 32767.0f);
+                        outFloatR = std::clamp(outFloatR + tpdfR, -32768.0f, 32767.0f);
+                    }
+                    const int16_t l = static_cast<int16_t>(std::lrintf(outFloatL));
+                    const int16_t r = static_cast<int16_t>(std::lrintf(outFloatR));
                     out[i * 2u + 0u] = l;
                     out[i * 2u + 1u] = r;
                     if (l != 0 || r != 0)
@@ -2256,5 +2454,44 @@ namespace ps2x::iop
     bool consumeActiveSpu2Irq()
     {
         return detail::consumeActiveSpu2IrqHelper();
+    }
+
+    void configureSpu2AudioForTest(int interpMode, bool enhance, bool muteHeli, float musicGain, float sfxGain)
+    {
+        std::lock_guard<std::mutex> lock(detail::activeSpu2().mutex);
+        auto &cfg = detail::spu2AudioConfig();
+        if (interpMode == 1)
+            cfg.interpMode = detail::Spu2InterpMode::Gaussian;
+        else if (interpMode == 2)
+            cfg.interpMode = detail::Spu2InterpMode::Linear;
+        else
+            cfg.interpMode = detail::Spu2InterpMode::Hermite;
+        cfg.enhance = enhance;
+        cfg.muteHeli = muteHeli;
+        cfg.musicGain = std::clamp(musicGain, 0.0f, 4.0f);
+        cfg.sfxGain = std::clamp(sfxGain, 0.0f, 4.0f);
+    }
+
+    void resetSpu2AudioConfigFromEnv()
+    {
+        std::lock_guard<std::mutex> lock(detail::activeSpu2().mutex);
+        detail::spu2AudioConfig() = detail::Spu2AudioConfig::loadFromEnv();
+        detail::spu2HeliSignatureOverride() = 0ull;
+    }
+
+    uint64_t getSpu2HeliMuteCount()
+    {
+        return detail::activeSpu2().heliMuteCount.load(std::memory_order_relaxed);
+    }
+
+    uint64_t getSpu2HeliSignatureHash()
+    {
+        return detail::kHeliAdpcmHash;
+    }
+
+    void setSpu2HeliSignatureOverrideForTest(uint64_t hash)
+    {
+        std::lock_guard<std::mutex> lock(detail::activeSpu2().mutex);
+        detail::spu2HeliSignatureOverride() = hash;
     }
 }
