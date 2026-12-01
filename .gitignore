@@ -1,0 +1,41 @@
+# Game assets & saves
+*.iso
+game_data/
+mc0/
+mc1/
+
+# Generated recompiled guest C++ (regenerate with ps2_recomp.exe)
+msae_recomp/src/recompiled/
+
+# Build outputs & logs
+msae_recomp/build/
+msae_recomp/output/
+msae_recomp/*.log
+PS2Recomp/out/
+PS2Recomp/build/
+logs/
+.vs/
+.vscode/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.tlog
+*.ipch
+
+# Local reference/profiling tools & captures
+pcsx2/
+tracy-profiler/
+tools/*.png
+tools/*.rdc
+tools/*.xml
+tools/*.txt
+tools/*.bin
+tools/*.log
+tools/*.tracy
+*.png
+*.wav
+*.csv

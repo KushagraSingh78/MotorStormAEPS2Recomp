@@ -1,0 +1,5733 @@
+#include "runtime/gs/gs_gl_backend.h"
+#include "runtime/gs/ps2_gs_common.h"
+#include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/gs/ps2_gs_psmct16.h"
+#include "runtime/gs/ps2_gs_psmct32.h"
+#include "runtime/gs/ps2_gs_psmt4.h"
+#include "runtime/gs/ps2_gs_psmt8.h"
+#include "external/glad.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
+
+namespace msae_perf
+{
+    bool enabled();
+    void recordGsDraw(double ms, uint32_t primType, uint32_t pixels);
+    void recordGsDrawBatch(double ms, uint32_t prims, uint32_t tris, uint32_t sprites, uint32_t pixels, bool parallel, uint8_t reason);
+    void recordGsUpload(double ms);
+    void recordGsPresent(double ms);
+}
+
+using namespace GSInternal;
+
+namespace
+{
+    constexpr uint32_t kVramMask32 = static_cast<uint32_t>(GSMem::MEMORY_SIZE - 4u);
+    constexpr uint32_t kVramMask16 = static_cast<uint32_t>(GSMem::MEMORY_SIZE - 2u);
+    constexpr uint32_t kVramMask8 = static_cast<uint32_t>(GSMem::MEMORY_SIZE - 1u);
+    constexpr uint32_t kPageCount = 512u; // 4 MiB / 8 KiB
+    constexpr uint32_t kDefaultDisplayWidth = 640u;
+    constexpr uint32_t kDefaultDisplayHeight = 448u;
+    constexpr uint32_t kMaxDisplayWidth = 1024u;
+    constexpr uint32_t kMaxDisplayHeight = 1024u;
+
+    // Power-of-2 ring capacities (zero per-draw allocations).
+    constexpr size_t kCmdRingCapacity = 1u << 18u;     // 262,144 commands
+    constexpr size_t kCmdRingMask = kCmdRingCapacity - 1u;
+    constexpr size_t kVtxRingCapacity = 1u << 20u;     // 1,048,576 vertices (32 MiB)
+    constexpr size_t kVtxRingMask = kVtxRingCapacity - 1u;
+    constexpr size_t kStateRingCapacity = 1u << 16u;   // 65,536 states
+    constexpr size_t kStateRingMask = kStateRingCapacity - 1u;
+    constexpr size_t kUploadRingCapacity = 32u << 20u; // 32 MiB
+    constexpr size_t kUploadRingMask = kUploadRingCapacity - 1u;
+    constexpr size_t kRawGifByteRingCapacity = 32u << 20u; // 32 MiB async raw GIF packet ring
+    constexpr size_t kRawGifByteRingMask = kRawGifByteRingCapacity - 1u;
+    constexpr size_t kRawGifDescRingCapacity = 131072u; // 131,072 async raw GIF descriptors
+    constexpr size_t kRawGifDescRingMask = kRawGifDescRingCapacity - 1u;
+    constexpr size_t kGpuVboBytes = 32u << 20u;        // 32 MiB persistent streaming VBO
+    constexpr uint32_t kMaxCoalescedVerts = 65532u;
+
+    struct RawGifDesc
+    {
+        uint64_t byteOffset = 0ull;
+        uint32_t sizeBytes = 0u;
+        uint32_t paddedBytes = 0u;
+        uint32_t u0 = 0u;
+        uint32_t u1 = 0u;
+        uint8_t kind = 0u;
+    };
+
+    struct GlVertex
+    {
+        float x;
+        float y;
+        float z;
+        float s;
+        float t;
+        float q;
+        uint8_t r;
+        uint8_t g;
+        uint8_t b;
+        uint8_t a;
+        uint8_t fog;
+        uint8_t pad0;
+        uint8_t pad1;
+        uint8_t pad2;
+    };
+    static_assert(sizeof(GlVertex) == 32, "GlVertex must stay tightly packed at 32 bytes");
+
+    struct GlDrawKey
+    {
+        uint32_t fbp = 0u;
+        uint32_t fbw = 1u;
+        uint8_t fpsm = 0u;
+        uint8_t zpsm = 0u;
+        uint16_t pad0 = 0u;
+        uint32_t fbmsk = 0u;
+        uint32_t zbp = 0u;
+        uint16_t scX0 = 0u;
+        uint16_t scX1 = 0u;
+        uint16_t scY0 = 0u;
+        uint16_t scY1 = 0u;
+
+        uint32_t tbp0 = 0u;
+        uint32_t cbp = 0u;
+        uint16_t texW = 1u;
+        uint16_t texH = 1u;
+        uint8_t tbw = 1u;
+        uint8_t tpsm = 0u;
+        uint8_t tcc = 0u;
+        uint8_t tfx = 0u;
+        uint8_t cpsm = 0u;
+        uint8_t csm = 0u;
+        uint8_t csa = 0u;
+        uint8_t fst = 0u;
+        uint8_t tme = 0u;
+        uint8_t fge = 0u;
+        uint8_t abe = 0u;
+        uint8_t pabe = 0u;
+        uint8_t zmask = 0u;
+        uint8_t linearFilter = 0u;
+        uint8_t fba = 0u;
+        uint8_t ta0 = 0u;
+        uint8_t ta1 = 0u;
+        uint8_t aem = 0u;
+        uint8_t fogR = 0u;
+        uint8_t fogG = 0u;
+        uint8_t fogB = 0u;
+        uint8_t pad1 = 0u;
+        uint64_t clamp = 0ull;
+        uint64_t alpha = 0ull;
+        uint64_t test = 0ull;
+
+        bool operator==(const GlDrawKey &o) const noexcept
+        {
+            return std::memcmp(this, &o, sizeof(*this)) == 0;
+        }
+    };
+
+    inline GlDrawKey makeDrawKey(const GSDrawState &s) noexcept
+    {
+        const GSContext &c = s.context;
+        GlDrawKey k{};
+        k.fbp = c.frame.fbp;
+        k.fbw = std::max<uint32_t>(c.frame.fbw, 1u);
+        k.fpsm = c.frame.psm;
+        k.zpsm = c.zbuf.psm;
+        k.fbmsk = c.frame.fbmsk;
+        k.zbp = c.zbuf.zbp;
+        k.scX0 = c.scissor.x0;
+        k.scX1 = c.scissor.x1;
+        k.scY0 = c.scissor.y0;
+        k.scY1 = c.scissor.y1;
+
+        k.tbp0 = c.tex0.tbp0;
+        k.cbp = c.tex0.cbp;
+        k.texW = s.textureWidth;
+        k.texH = s.textureHeight;
+        k.tbw = std::max<uint8_t>(c.tex0.tbw, 1u);
+        k.tpsm = c.tex0.psm;
+        k.tcc = c.tex0.tcc;
+        k.tfx = c.tex0.tfx;
+        k.cpsm = c.tex0.cpsm;
+        k.csm = c.tex0.csm;
+        k.csa = c.tex0.csa;
+        k.fst = s.prim.fst ? 1u : 0u;
+        k.tme = s.prim.tme ? 1u : 0u;
+        k.fge = s.prim.fge ? 1u : 0u;
+        k.abe = s.prim.abe ? 1u : 0u;
+        k.pabe = s.pabe ? 1u : 0u;
+        k.zmask = c.zbuf.zmask ? 1u : 0u;
+        k.linearFilter = s.linearFilter ? 1u : 0u;
+        k.fba = static_cast<uint8_t>(c.fba & 1ull);
+        k.ta0 = s.texa.ta0;
+        k.ta1 = s.texa.ta1;
+        k.aem = s.texa.aem ? 1u : 0u;
+        k.fogR = s.fogR;
+        k.fogG = s.fogG;
+        k.fogB = s.fogB;
+        k.clamp = c.clamp;
+        k.alpha = c.alpha;
+        k.test = c.test;
+        return k;
+    }
+
+    enum class GlCmdType : uint8_t
+    {
+        Draw = 0,
+        LoadClut = 1,
+        BeginTransfer = 2,
+        UploadImage = 3,
+        ClearFramebuffer = 4,
+        TextureFlush = 5,
+        Reset = 6,
+    };
+
+    struct GlCmd
+    {
+        GlCmdType type = GlCmdType::Draw;
+        uint32_t u0 = 0u;
+        uint32_t u1 = 0u;
+        uint64_t uploadOffset = 0ull;
+        union
+        {
+            struct
+            {
+                GSTex0Reg tex0;
+                GSTexClutReg texclut;
+            } clut;
+            GSTransferCommand transfer;
+            struct
+            {
+                GSContext context;
+                uint32_t rgba;
+            } clear;
+        } payload{};
+
+        GlCmd() noexcept {}
+    };
+
+    struct GSPmodeState
+    {
+        bool enableCrt1 = false;
+        bool enableCrt2 = false;
+        bool mmod = false;
+        bool amod = false;
+        bool slbg = false;
+        uint8_t alp = 0u;
+    };
+
+    inline GSPmodeState decodePmode(uint64_t pmode64)
+    {
+        return {
+            (pmode64 & 0x1ull) != 0ull,
+            (pmode64 & 0x2ull) != 0ull,
+            ((pmode64 >> 5) & 0x1ull) != 0ull,
+            ((pmode64 >> 6) & 0x1ull) != 0ull,
+            ((pmode64 >> 7) & 0x1ull) != 0ull,
+            static_cast<uint8_t>((pmode64 >> 8) & 0xFFu)};
+    }
+
+    inline GSFrameReg decodeDisplayFrame(uint64_t dispfb64)
+    {
+        GSFrameReg frame{};
+        frame.fbp = static_cast<uint32_t>(dispfb64 & 0x1FFu);
+        frame.fbw = static_cast<uint32_t>((dispfb64 >> 9) & 0x3Fu);
+        frame.psm = static_cast<uint8_t>((dispfb64 >> 15) & 0x1Fu);
+        return frame;
+    }
+
+    struct GSDisplayReadOrigin
+    {
+        uint32_t x = 0u;
+        uint32_t y = 0u;
+    };
+
+    inline GSDisplayReadOrigin decodeDisplayReadOrigin(uint64_t dispfb64)
+    {
+        return {
+            static_cast<uint32_t>((dispfb64 >> 32) & 0x7FFu),
+            static_cast<uint32_t>((dispfb64 >> 43) & 0x7FFu)};
+    }
+
+    inline void decodeDisplaySize(uint64_t display64, uint32_t &outWidth, uint32_t &outHeight)
+    {
+        const uint32_t dw = static_cast<uint32_t>((display64 >> 32) & 0x0FFFu);
+        const uint32_t dh = static_cast<uint32_t>((display64 >> 44) & 0x07FFu);
+        const uint32_t magh = static_cast<uint32_t>((display64 >> 23) & 0x0Fu);
+
+        outWidth = (dw + 1u) / (magh + 1u);
+        outHeight = dh + 1u;
+        if (outWidth < 64u || outHeight < 64u)
+        {
+            outWidth = kDefaultDisplayWidth;
+            outHeight = kDefaultDisplayHeight;
+        }
+        outWidth = std::min<uint32_t>(outWidth, kMaxDisplayWidth);
+        outHeight = std::min<uint32_t>(outHeight, kMaxDisplayHeight);
+    }
+
+    inline bool hasDisplaySetup(uint64_t display64, const GSFrameReg &frame)
+    {
+        const uint32_t dw = static_cast<uint32_t>((display64 >> 32) & 0x0FFFu);
+        const uint32_t dh = static_cast<uint32_t>((display64 >> 44) & 0x07FFu);
+        const uint32_t magh = static_cast<uint32_t>((display64 >> 23) & 0x0Fu);
+        return frame.fbw != 0u || dw != 0u || dh != 0u || magh != 0u;
+    }
+
+    inline bool isFourBitIndexedPsm(uint8_t psm)
+    {
+        return psm == GS_PSM_T4 || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH;
+    }
+
+    inline bool isEightBitIndexedPsm(uint8_t psm)
+    {
+        return psm == GS_PSM_T8 || psm == GS_PSM_T8H;
+    }
+
+    inline bool isIndexedPsm(uint8_t psm)
+    {
+        return isFourBitIndexedPsm(psm) || isEightBitIndexedPsm(psm);
+    }
+
+    inline uint32_t swizzleClutIndexCSM1(uint32_t index)
+    {
+        return (index & ~0x18u) | ((index & 0x08u) << 1u) | ((index & 0x10u) >> 1u);
+    }
+
+    inline uint32_t Rgba5551ToRgba8888(uint16_t c)
+    {
+        const uint32_t r = ((c >> 0) & 0x1Fu) << 3u;
+        const uint32_t g = ((c >> 5) & 0x1Fu) << 3u;
+        const uint32_t b = ((c >> 10) & 0x1Fu) << 3u;
+        const uint32_t a = ((c >> 15) & 0x01u) << 7u;
+        return r | (g << 8u) | (b << 16u) | (a << 24u);
+    }
+
+    inline uint32_t Rgba5551ToRgba8888Expanded(uint16_t c)
+    {
+        const uint32_t r = c & 0x1Fu;
+        const uint32_t g = (c >> 5u) & 0x1Fu;
+        const uint32_t b = (c >> 10u) & 0x1Fu;
+        return ((r << 3u) | (r >> 2u)) |
+               (((g << 3u) | (g >> 2u)) << 8u) |
+               (((b << 3u) | (b >> 2u)) << 16u) |
+               ((c & 0x8000u) ? 0xFF000000u : 0x00000000u);
+    }
+
+    inline uint16_t Rgba8888ToRgba5551(uint32_t c)
+    {
+        const uint32_t r = ((c >> 0) & 0xFFu) >> 3u;
+        const uint32_t g = ((c >> 8) & 0xFFu) >> 3u;
+        const uint32_t b = ((c >> 16) & 0xFFu) >> 3u;
+        const uint32_t a = ((c >> 24) & 0xFFu) >> 7u;
+        return static_cast<uint16_t>(r | (g << 5u) | (b << 10u) | (a << 15u));
+    }
+
+    inline uint32_t applyTexa(const GSTexaReg &texa, uint8_t psm, uint32_t texel)
+    {
+        if (psm == GS_PSM_CT32)
+            return texel;
+        const uint8_t r = static_cast<uint8_t>(texel & 0xFFu);
+        const uint8_t g = static_cast<uint8_t>((texel >> 8) & 0xFFu);
+        const uint8_t b = static_cast<uint8_t>((texel >> 16) & 0xFFu);
+        const bool rgbZero = r == 0u && g == 0u && b == 0u;
+        uint8_t a = static_cast<uint8_t>((texel >> 24) & 0xFFu);
+        if (psm == GS_PSM_CT24)
+        {
+            a = (texa.aem && rgbZero) ? 0u : texa.ta0;
+        }
+        else if (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S)
+        {
+            if ((a & 0x80u) != 0u)
+                a = texa.ta1;
+            else
+                a = (texa.aem && rgbZero) ? 0u : texa.ta0;
+        }
+        return (texel & 0x00FFFFFFu) | (static_cast<uint32_t>(a) << 24u);
+    }
+
+    inline float normalizeZ(double z, uint8_t zpsm)
+    {
+        double maxZ = 16777215.0; // Z24 default
+        switch (zpsm)
+        {
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S:
+            maxZ = 65535.0;
+            break;
+        case GS_PSM_Z32:
+            maxZ = 4294967295.0;
+            break;
+        case GS_PSM_Z24:
+        default:
+            maxZ = 16777215.0;
+            break;
+        }
+        const double norm = z / maxZ;
+        if (norm <= 0.0)
+            return 0.0f;
+        if (norm >= 1.0)
+            return 1.0f;
+        return static_cast<float>(norm);
+    }
+
+    inline void calcPageSpan(uint32_t basePtrBlock, uint32_t bw, uint8_t psm, uint32_t w, uint32_t h, uint32_t &outStartPage, uint32_t &outPageCount)
+    {
+        outStartPage = (basePtrBlock >> 5u) & (kPageCount - 1u);
+        const uint32_t effectiveBw = std::max<uint32_t>(bw, 1u);
+        uint32_t pagesX = 1u;
+        uint32_t pagesY = 1u;
+        switch (psm)
+        {
+        case GS_PSM_T4:
+            pagesX = std::max<uint32_t>(1u, (w + 127u) >> 7u);
+            pagesY = std::max<uint32_t>(1u, (h + 127u) >> 7u);
+            outPageCount = std::max<uint32_t>(1u, (pagesY - 1u) * std::max<uint32_t>(1u, effectiveBw >> 1u) + pagesX + (((basePtrBlock & 31u) != 0u) ? 1u : 0u));
+            break;
+        case GS_PSM_T8:
+            pagesX = std::max<uint32_t>(1u, (w + 127u) >> 7u);
+            pagesY = std::max<uint32_t>(1u, (h + 63u) >> 6u);
+            outPageCount = std::max<uint32_t>(1u, (pagesY - 1u) * std::max<uint32_t>(1u, effectiveBw >> 1u) + pagesX + (((basePtrBlock & 31u) != 0u) ? 1u : 0u));
+            break;
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S:
+            pagesX = std::max<uint32_t>(1u, (w + 63u) >> 6u);
+            pagesY = std::max<uint32_t>(1u, (h + 63u) >> 6u);
+            outPageCount = std::max<uint32_t>(1u, (pagesY - 1u) * effectiveBw + pagesX + (((basePtrBlock & 31u) != 0u) ? 1u : 0u));
+            break;
+        default:
+            pagesX = std::max<uint32_t>(1u, (w + 63u) >> 6u);
+            pagesY = std::max<uint32_t>(1u, (h + 31u) >> 5u);
+            outPageCount = std::max<uint32_t>(1u, (pagesY - 1u) * effectiveBw + pagesX + (((basePtrBlock & 31u) != 0u) ? 1u : 0u));
+            break;
+        }
+        outPageCount = std::min<uint32_t>(outPageCount, kPageCount);
+    }
+
+    GLuint compileShader(GLenum type, const char *src, const char *label)
+    {
+        const GLuint sh = glCreateShader(type);
+        glShaderSource(sh, 1, &src, nullptr);
+        glCompileShader(sh);
+        GLint ok = 0;
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (!ok)
+        {
+            char log[1024]{};
+            glGetShaderInfoLog(sh, sizeof(log) - 1, nullptr, log);
+            std::fprintf(stderr, "[gs_gl] shader compile error (%s): %s\n", label, log);
+            glDeleteShader(sh);
+            return 0u;
+        }
+        return sh;
+    }
+
+    constexpr const char *kGsVertexShader = R"GLSL(
+#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aSTQ;
+layout(location = 2) in vec4 aColor;
+layout(location = 3) in float aFog;
+
+uniform vec2 uInvFbSize;
+
+out vec3 vSTQ;
+out vec4 vColor;
+out float vFog;
+
+void main()
+{
+    vec2 ndc = aPos.xy * uInvFbSize * 2.0 - 1.0;
+    gl_Position = vec4(ndc, aPos.z * 2.0 - 1.0, 1.0);
+    vSTQ = aSTQ;
+    vColor = aColor;
+    vFog = aFog;
+}
+)GLSL";
+
+    constexpr const char *kGsFragmentShader = R"GLSL(
+#version 330 core
+in vec3 vSTQ;
+in vec4 vColor;
+in float vFog;
+
+uniform usampler2D uTexIdx;
+uniform sampler2D uClut;
+uniform sampler2D uTexColor;
+uniform sampler2D uDateCopy;
+
+uniform ivec2 uTexSize;
+uniform ivec2 uActualTexSize;
+uniform int uTme;
+uniform int uFst;
+uniform int uIsPaletted;
+uniform int uLinearFilter;
+uniform int uTfx;
+uniform int uTcc;
+uniform ivec2 uWrapMode;
+uniform ivec4 uClampBounds; // minU, maxU, minV, maxV
+uniform int uFge;
+uniform vec3 uFogColor;
+uniform int uAte;
+uniform int uAtst;
+uniform int uAref;
+uniform int uAteDiscardMode; // 0 = off, 1 = discard on fail (normal / pass 1), 2 = discard on pass (pass 2)
+uniform int uFba;
+uniform int uPabe;
+uniform int uTexaMode; // 0 = none, 1 = CT24, 2 = CT16
+uniform vec3 uTexaParams; // ta0/255, ta1/255, aem
+uniform int uDate;
+uniform int uDatm;
+uniform int uRttScale;
+uniform int uShaderBlend;
+uniform ivec4 uAlphaParams;
+uniform int uAlphaFix;
+uniform int uFpsmisCt24;
+uniform int uPreScaleSrcMode;
+
+layout(location = 0, index = 0) out vec4 fragColor;
+layout(location = 0, index = 1) out vec4 fragAlpha;
+
+int wrapCoord(int c, int size, int mode, int cmin, int cmax)
+{
+    if (mode == 0)
+    {
+        return c & (size - 1);
+    }
+    if (mode == 1)
+    {
+        return clamp(c, 0, size - 1);
+    }
+    if (mode == 2)
+    {
+        return clamp(clamp(c, cmin, cmax), 0, size - 1);
+    }
+    return ((c & cmin) | cmax) & (size - 1);
+}
+
+int wrapCoordScaled(int c, int size, int mode, int cmin, int cmax, int rs)
+{
+    if (rs <= 1)
+        return wrapCoord(c, size, mode, cmin, cmax);
+    int scaledSize = max(size * rs, 1);
+    if (mode == 0)
+    {
+        int m = c % scaledSize;
+        return (m < 0) ? (m + scaledSize) : m;
+    }
+    if (mode == 1)
+    {
+        return clamp(c, 0, scaledSize - 1);
+    }
+    if (mode == 2)
+    {
+        return clamp(clamp(c, cmin * rs, (cmax + 1) * rs - 1), 0, scaledSize - 1);
+    }
+    int baseC = (c >= 0) ? (c / rs) : ((c - rs + 1) / rs);
+    int sub = c - baseC * rs;
+    int wrappedBase = wrapCoord(baseC, size, 3, cmin, cmax);
+    return clamp(wrappedBase * rs + sub, 0, scaledSize - 1);
+}
+
+vec4 fetchTexel(ivec2 coord)
+{
+    if (uIsPaletted != 0)
+    {
+        ivec2 pCoord = ivec2(clamp(coord.x, 0, uActualTexSize.x - 1), clamp(coord.y, 0, uActualTexSize.y - 1));
+        uint idx = texelFetch(uTexIdx, pCoord, 0).r;
+        return texelFetch(uClut, ivec2(int(idx), 0), 0);
+    }
+    ivec2 cCoord = ivec2(clamp(coord.x, 0, max(uActualTexSize.x - 1, 0)), clamp(coord.y, 0, max(uActualTexSize.y - 1, 0)));
+    vec4 t = texelFetch(uTexColor, cCoord, 0);
+    if (uTexaMode == 1)
+    {
+        bool rgbZero = (t.r < 0.002 && t.g < 0.002 && t.b < 0.002);
+        t.a = (uTexaParams.z > 0.5 && rgbZero) ? 0.0 : uTexaParams.x;
+    }
+    else if (uTexaMode == 2)
+    {
+        bool rgbZero = (t.r < 0.002 && t.g < 0.002 && t.b < 0.002);
+        if (t.a >= 0.49)
+            t.a = uTexaParams.y;
+        else
+            t.a = (uTexaParams.z > 0.5 && rgbZero) ? 0.0 : uTexaParams.x;
+    }
+    return t;
+}
+
+vec4 sampleGsTexture()
+{
+    vec2 tc;
+    if (uFst != 0)
+    {
+        tc = vSTQ.xy;
+    }
+    else
+    {
+        float q = (abs(vSTQ.z) > 1.0e-8) ? vSTQ.z : 1.0;
+        tc = (vSTQ.xy / q) * vec2(uTexSize);
+    }
+
+    int rs = (uIsPaletted == 0) ? max(uRttScale, 1) : 1;
+    if (rs > 1)
+        tc *= float(rs);
+
+    if (uLinearFilter == 0)
+    {
+        int iu = wrapCoordScaled(int(floor(tc.x)), uTexSize.x, uWrapMode.x, uClampBounds.x, uClampBounds.y, rs);
+        int iv = wrapCoordScaled(int(floor(tc.y)), uTexSize.y, uWrapMode.y, uClampBounds.z, uClampBounds.w, rs);
+        return fetchTexel(ivec2(iu, iv));
+    }
+
+    vec2 s = tc - 0.5;
+    ivec2 p0 = ivec2(floor(s));
+    vec2 f = s - vec2(p0);
+    int u0 = wrapCoordScaled(p0.x,     uTexSize.x, uWrapMode.x, uClampBounds.x, uClampBounds.y, rs);
+    int u1 = wrapCoordScaled(p0.x + 1, uTexSize.x, uWrapMode.x, uClampBounds.x, uClampBounds.y, rs);
+    int v0 = wrapCoordScaled(p0.y,     uTexSize.y, uWrapMode.y, uClampBounds.z, uClampBounds.w, rs);
+    int v1 = wrapCoordScaled(p0.y + 1, uTexSize.y, uWrapMode.y, uClampBounds.z, uClampBounds.w, rs);
+
+    vec4 c00 = fetchTexel(ivec2(u0, v0));
+    vec4 c10 = fetchTexel(ivec2(u1, v0));
+    vec4 c01 = fetchTexel(ivec2(u0, v1));
+    vec4 c11 = fetchTexel(ivec2(u1, v1));
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+bool evalAlphaTest(int aInt)
+{
+    if (uAtst == 0) return false;
+    if (uAtst == 1) return true;
+    if (uAtst == 2) return aInt < uAref;
+    if (uAtst == 3) return aInt <= uAref;
+    if (uAtst == 4) return aInt == uAref;
+    if (uAtst == 5) return aInt >= uAref;
+    if (uAtst == 6) return aInt > uAref;
+    if (uAtst == 7) return aInt != uAref;
+    return true;
+}
+
+void main()
+{
+    if (uDate != 0)
+    {
+        float da = texelFetch(uDateCopy, ivec2(gl_FragCoord.xy), 0).a;
+        int dBit = (da >= 0.499) ? 1 : 0;
+        if (dBit != uDatm)
+            discard;
+    }
+
+    vec4 col = vColor;
+    if (uTme != 0)
+    {
+        vec4 tex = sampleGsTexture();
+        if (uTfx == 0)
+        {
+            col.rgb = clamp(tex.rgb * vColor.rgb * (255.0 / 128.0), 0.0, 1.0);
+            col.a = (uTcc != 0) ? clamp(tex.a * vColor.a * (255.0 / 128.0), 0.0, 1.0) : vColor.a;
+        }
+        else if (uTfx == 1)
+        {
+            col.rgb = tex.rgb;
+            col.a = (uTcc != 0) ? tex.a : vColor.a;
+        }
+        else if (uTfx == 2)
+        {
+            col.rgb = clamp(tex.rgb * vColor.rgb * (255.0 / 128.0) + vColor.a, 0.0, 1.0);
+            col.a = (uTcc != 0) ? clamp(tex.a + vColor.a, 0.0, 1.0) : vColor.a;
+        }
+        else
+        {
+            col.rgb = clamp(tex.rgb * vColor.rgb * (255.0 / 128.0) + vColor.a, 0.0, 1.0);
+            col.a = (uTcc != 0) ? tex.a : vColor.a;
+        }
+    }
+
+    if (uFge != 0)
+    {
+        col.rgb = mix(uFogColor, col.rgb, vFog);
+    }
+
+    int aInt = int(floor(col.a * 255.0 + 0.5));
+    if (uAteDiscardMode != 0)
+    {
+        bool pass = evalAlphaTest(aInt);
+        if (uAteDiscardMode == 1 && !pass) discard;
+        if (uAteDiscardMode == 2 && pass) discard;
+    }
+
+    float rawA = col.a;
+    if (uShaderBlend != 0)
+    {
+        if (uPabe == 0 || aInt >= 128)
+        {
+            vec4 dst = texelFetch(uDateCopy, ivec2(gl_FragCoord.xy), 0);
+            vec3 Cs = floor(col.rgb * 255.0 + 0.5);
+            vec3 Cd = floor(dst.rgb * 255.0 + 0.5);
+            int daInt = (uFpsmisCt24 != 0) ? 128 : int(floor(dst.a * 255.0 + 0.5));
+            int cAlpha = (uAlphaParams.z == 0) ? aInt : ((uAlphaParams.z == 1) ? daInt : uAlphaFix);
+            vec3 Av = (uAlphaParams.x == 0) ? Cs : ((uAlphaParams.x == 1) ? Cd : vec3(0.0));
+            vec3 Bv = (uAlphaParams.y == 0) ? Cs : ((uAlphaParams.y == 1) ? Cd : vec3(0.0));
+            vec3 Dv = (uAlphaParams.w == 0) ? Cs : ((uAlphaParams.w == 1) ? Cd : vec3(0.0));
+            vec3 res = clamp(floor(((Av - Bv) * float(cAlpha)) / 128.0) + Dv, 0.0, 255.0);
+            col.rgb = res / 255.0;
+        }
+    }
+    else if (uPreScaleSrcMode == 1)
+    {
+        col.rgb = clamp(col.rgb * (float(aInt) / 128.0), 0.0, 1.0);
+    }
+    else if (uPreScaleSrcMode == 2)
+    {
+        col.rgb = clamp(col.rgb * (float(uAlphaFix) / 128.0), 0.0, 1.0);
+    }
+    if (uFba != 0)
+    {
+        int fbaInt = aInt | 128;
+        col.a = float(fbaInt) / 255.0;
+    }
+
+    fragColor = col;
+    float blendA = (uPabe != 0 && aInt < 128) ? 1.0 : clamp(rawA * (255.0 / 128.0), 0.0, 1.0);
+    fragAlpha = vec4(0.0, 0.0, 0.0, blendA);
+}
+)GLSL";
+
+    constexpr const char *kPresentVertexShader = R"GLSL(
+#version 330 core
+out vec2 vUv;
+void main()
+{
+    vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+    vUv = pos * 0.5 + 0.5;
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+)GLSL";
+
+    constexpr const char *kPresentFragmentShader = R"GLSL(
+#version 330 core
+in vec2 vUv;
+uniform sampler2D uCrt1;
+uniform sampler2D uCrt2;
+uniform vec2 uScale1;
+uniform vec2 uOffset1;
+uniform vec2 uScale2;
+uniform vec2 uOffset2;
+uniform int uDualCrt;
+uniform int uSlbg;
+uniform int uMmod;
+uniform float uAlp;
+uniform vec3 uBgColor;
+uniform int uFieldMode;
+uniform int uOddField;
+uniform float uDispHeight;
+out vec4 outColor;
+
+vec4 sampleCrt(sampler2D tex, vec2 scale, vec2 offset, vec2 uv)
+{
+    vec2 p = vec2(uv.x, 1.0 - uv.y);
+    if (uFieldMode != 0)
+    {
+        float line = floor(p.y * uDispHeight);
+        float fieldLine = floor(line * 0.5) * 2.0 + float(uOddField);
+        p.y = (min(fieldLine, uDispHeight - 1.0) + 0.5) / uDispHeight;
+    }
+    return texture(tex, p * scale + offset);
+}
+
+void main()
+{
+    if (uDualCrt == 0)
+    {
+        vec4 c = sampleCrt(uCrt1, uScale1, uOffset1, vUv);
+        outColor = vec4(c.rgb, 1.0);
+        return;
+    }
+    vec3 bg = (uSlbg != 0) ? uBgColor : sampleCrt(uCrt2, uScale2, uOffset2, vUv).rgb;
+    vec4 fg = sampleCrt(uCrt1, uScale1, uOffset1, vUv);
+    float factor = (uMmod != 0) ? uAlp : clamp(fg.a * (255.0 / 128.0), 0.0, 1.0);
+    outColor = vec4(mix(bg, fg.rgb, factor), 1.0);
+}
+)GLSL";
+
+    struct FboKey
+    {
+        uint32_t fbp = 0u;
+        uint32_t fbw = 1u;
+        uint8_t psm = 0u;
+        bool operator==(const FboKey &o) const noexcept
+        {
+            return fbp == o.fbp && fbw == o.fbw && psm == o.psm;
+        }
+    };
+    struct FboKeyHash
+    {
+        size_t operator()(const FboKey &k) const noexcept
+        {
+            return (static_cast<size_t>(k.fbp) * 1315423911u) ^
+                   (static_cast<size_t>(k.fbw) << 16u) ^
+                   static_cast<size_t>(k.psm);
+        }
+    };
+
+    struct DepthKey
+    {
+        uint32_t zbp = 0u;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        bool operator==(const DepthKey &o) const noexcept
+        {
+            return zbp == o.zbp && width == o.width && height == o.height;
+        }
+    };
+    struct DepthKeyHash
+    {
+        size_t operator()(const DepthKey &k) const noexcept
+        {
+            return (static_cast<size_t>(k.zbp) * 2654435761u) ^
+                   (static_cast<size_t>(k.width) << 12u) ^
+                   static_cast<size_t>(k.height);
+        }
+    };
+
+    struct FboEntry
+    {
+        GLuint colorTex = 0u;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t scaledWidth = 0u;
+        uint32_t scaledHeight = 0u;
+        uint64_t lastGpuWriteGen = 0ull;
+        uint64_t lastVramWriteGen = 0ull;
+        bool needsVramResync = false;
+        // Deferred VRAM->GL mirror (menu/intro FMV fix): video frames arrive as
+        // ~2000 tiny image transfers per frame; mirroring each one into the GL
+        // target immediately costs >1.8s of render-thread time per window (per
+        // transfer GL upload + driver queue stalls at every FBO bind). Instead,
+        // accumulate the touched rect per target and upload it once at the next
+        // bind / texture-sample / present, so every pixel crosses the GL bus
+        // exactly once.
+        bool pendingMirror = false;
+        uint32_t pmX0 = 0u, pmY0 = 0u, pmX1 = 0u, pmY1 = 0u;
+    };
+
+    struct GlFboPairKey
+    {
+        uint32_t fbp = 0u;
+        uint32_t fbw = 1u;
+        uint8_t fpsm = 0u;
+        uint32_t zbp = 0u;
+        uint32_t height = 0u;
+        bool operator==(const GlFboPairKey &o) const noexcept
+        {
+            return fbp == o.fbp && fbw == o.fbw && fpsm == o.fpsm && zbp == o.zbp && height == o.height;
+        }
+    };
+    struct GlFboPairHash
+    {
+        size_t operator()(const GlFboPairKey &k) const noexcept
+        {
+            size_t h = k.fbp;
+            h = h * 1315423911u + k.fbw;
+            h = h * 1315423911u + k.fpsm;
+            h = h * 1315423911u + k.zbp;
+            h = h * 1315423911u + k.height;
+            return h;
+        }
+    };
+
+    struct TexCacheKey
+    {
+        uint32_t tbp0 = 0u;
+        uint8_t tbw = 1u;
+        uint8_t psm = 0u;
+        uint16_t texW = 1u;
+        uint16_t texH = 1u;
+        bool operator==(const TexCacheKey &o) const noexcept
+        {
+            return tbp0 == o.tbp0 && tbw == o.tbw && psm == o.psm && texW == o.texW && texH == o.texH;
+        }
+    };
+    struct TexCacheHash
+    {
+        size_t operator()(const TexCacheKey &k) const noexcept
+        {
+            size_t h = k.tbp0;
+            h = h * 1315423911u + k.tbw;
+            h = h * 1315423911u + k.psm;
+            h = h * 1315423911u + (static_cast<size_t>(k.texW) << 12u) + k.texH;
+            return h;
+        }
+    };
+
+    struct TexCacheEntry
+    {
+        GLuint glTex = 0u;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint64_t uploadedGen = 0ull;
+        bool isPaletted = false;
+        uint32_t pageStart = 0u;
+        std::vector<uint64_t> pageHashes;
+    };
+
+    struct ClutKey
+    {
+        uint64_t contentHash = 0ull;
+        uint8_t cpsm = 0u;
+        uint8_t csm = 0u;
+        uint8_t csa = 0u;
+        uint8_t fourBit = 0u;
+        uint8_t ta0 = 0u;
+        uint8_t ta1 = 0u;
+        uint8_t aem = 0u;
+        bool operator==(const ClutKey &o) const noexcept
+        {
+            return contentHash == o.contentHash && cpsm == o.cpsm && csm == o.csm &&
+                   csa == o.csa && fourBit == o.fourBit && ta0 == o.ta0 &&
+                   ta1 == o.ta1 && aem == o.aem;
+        }
+    };
+    struct ClutKeyHash
+    {
+        size_t operator()(const ClutKey &k) const noexcept
+        {
+            size_t h = static_cast<size_t>(k.contentHash);
+            h = h * 1315423911u + (static_cast<size_t>(k.cpsm) | (static_cast<size_t>(k.csa) << 8u) | (static_cast<size_t>(k.fourBit) << 16u));
+            h = h * 1315423911u + (static_cast<size_t>(k.ta0) | (static_cast<size_t>(k.ta1) << 8u) | (static_cast<size_t>(k.aem) << 16u));
+            return h;
+        }
+    };
+
+    struct ClutCacheEntry
+    {
+        ClutKey key{};
+        GLuint glTex = 0u;
+        uint64_t lastUsedSeq = 0ull;
+    };
+
+    struct RtStateCache
+    {
+        bool initialized = false;
+        GLuint boundFbo = 0u;
+        uint32_t fbW = 0u;
+        uint32_t fbH = 0u;
+        uint32_t fbp = UINT32_MAX;
+        uint32_t fbw = 0u;
+        uint8_t fpsm = 0xFFu;
+        uint32_t zbp = UINT32_MAX;
+        FboEntry *colorTarget = nullptr;
+
+        GLuint tex0 = UINT32_MAX;
+        GLuint tex1 = UINT32_MAX;
+        GLuint tex2 = UINT32_MAX;
+        int sx0 = -1, sy0 = -1, sx1 = -1, sy1 = -1;
+        uint8_t ztst = 0xFFu;
+        uint8_t colorMaskBits = 0xFFu;
+        uint8_t depthMaskVal = 0xFFu;
+        uint8_t abe = 0xFFu;
+        uint8_t pabe = 0xFFu;
+        uint64_t alpha = UINT64_MAX;
+
+        bool uniformsValid = false;
+        GlDrawKey lastKey{};
+        int lastTexSizeW = -1, lastTexSizeH = -1;
+        int lastActW = -1, lastActH = -1;
+        int lastIsPal = -1;
+        int lastTexaMode = -1;
+        int lastDate = -1, lastDatm = -1;
+        int lastRttScale = -1;
+        int lastAteMode = -1;
+        int lastShaderBlend = -1;
+        int lastAlphaA = -1, lastAlphaB = -1, lastAlphaC = -1, lastAlphaD = -1;
+        int lastAlphaFix = -1, lastFpsmisCt24 = -1;
+        int lastPreScaleSrcMode = -1;
+
+        void invalidateTarget()
+        {
+            initialized = false;
+            boundFbo = 0u;
+            fbp = UINT32_MAX;
+            colorTarget = nullptr;
+            tex0 = tex1 = tex2 = UINT32_MAX;
+            sx0 = sy0 = sx1 = sy1 = -1;
+            ztst = colorMaskBits = depthMaskVal = abe = pabe = 0xFFu;
+            alpha = UINT64_MAX;
+            uniformsValid = false;
+            lastAteMode = -1;
+            lastShaderBlend = -1;
+            lastPreScaleSrcMode = -1;
+            lastAlphaA = lastAlphaB = lastAlphaC = lastAlphaD = -1;
+            lastAlphaFix = lastFpsmisCt24 = -1;
+        }
+    };
+} // namespace
+
+struct GSGlBackend::Impl
+{
+    uint8_t *vram = nullptr;
+    uint32_t vramSize = 0u;
+
+    // Pre-allocated fixed rings (producer writes, render thread consumes)
+    std::vector<GlCmd> cmdRing;
+    std::vector<GlVertex> vtxRing;
+    std::vector<GlDrawKey> stateRing;
+    std::vector<uint8_t> uploadRing;
+    std::vector<uint8_t> rawGifByteRing;
+    std::vector<RawGifDesc> rawGifDescRing;
+
+    alignas(64) std::atomic<uint64_t> cmdWrite{0ull};
+    alignas(64) std::atomic<uint64_t> cmdRead{0ull};
+    alignas(64) std::atomic<uint64_t> vtxWrite{0ull};
+    alignas(64) std::atomic<uint64_t> vtxRead{0ull};
+    alignas(64) std::atomic<uint64_t> stateWrite{0ull};
+    alignas(64) std::atomic<uint64_t> stateRead{0ull};
+    alignas(64) std::atomic<uint64_t> uploadWrite{0ull};
+    alignas(64) std::atomic<uint64_t> uploadRead{0ull};
+    alignas(64) std::atomic<uint64_t> rawGifDescWrite{0ull};
+    alignas(64) std::atomic<uint64_t> rawGifDescRead{0ull};
+    alignas(64) std::atomic<uint64_t> rawGifByteWrite{0ull};
+    alignas(64) std::atomic<uint64_t> rawGifByteRead{0ull};
+    alignas(64) uint64_t cachedRawGifDescRead{0ull};
+    uint64_t cachedRawGifByteRead{0ull};
+
+    using RawGifCallback = void (*)(void *ctx, uint8_t kind, const uint8_t *data, uint32_t sizeBytes, uint32_t u0, uint32_t u1);
+    RawGifCallback rawGifCallback = nullptr;
+    void *rawGifCallbackCtx = nullptr;
+    bool inRenderThreadRawGifDrain = false;
+    std::atomic<uint64_t> asyncRingWaitNs{0ull};
+    std::atomic<uint64_t> asyncDrainWaitNs{0ull};
+    std::atomic<uint64_t> asyncDrainCalls{0ull};
+    std::atomic<uint64_t> asyncScanNs{0ull};
+    std::atomic<uint64_t> asyncEnqNs{0ull};
+    std::atomic<uint64_t> asyncSyncFallbackNs{0ull};
+    std::array<std::atomic<uint64_t>, 12> asyncDrainBySite{};
+
+    std::atomic<bool> shuttingDown{false};
+    std::atomic<bool> glInitialized{false};
+    std::mutex consumerFallbackMutex;
+
+    // Producer-only coalescing state (GameThread)
+    bool openDrawValid = false;
+    GlDrawKey openDrawState{};
+    uint64_t openDrawVtxStart = 0ull;
+    uint32_t openDrawVtxCount = 0u;
+    uint32_t packetDepth = 0u;
+    std::array<uint32_t, 2> producerClutCbp{UINT32_MAX, UINT32_MAX};
+    bool producerClutDirty = false;
+    GSTex0Reg producerPendingClutTex0{};
+    GSTexClutReg producerPendingTexclut{};
+    uint64_t producerClutVramEpoch = 1ull;
+    uint64_t producerLastEmittedClutEpoch = 0ull;
+    uint32_t producerLastEmittedCbp = UINT32_MAX;
+    uint8_t producerLastEmittedCpsm = 0xFFu;
+    uint8_t producerLastEmittedCsm = 0xFFu;
+    uint8_t producerLastEmittedCsa = 0xFFu;
+    uint8_t producerLastEmittedFourBit = 0xFFu;
+    uint32_t producerLastEmittedTexclut = UINT32_MAX;
+    bool producerActiveUploadNearClut = false;
+    GSTransferSnapshot producerTransferSnapshot{};
+
+    struct LocalToHostKey
+    {
+        uint32_t sbp = 0u;
+        uint32_t sbw = 1u;
+        uint8_t spsm = 0u;
+        uint16_t ssax = 0u;
+        uint16_t ssay = 0u;
+        uint16_t rrw = 0u;
+        uint16_t rrh = 0u;
+        bool operator==(const LocalToHostKey &o) const noexcept
+        {
+            return sbp == o.sbp && sbw == o.sbw && spsm == o.spsm &&
+                   ssax == o.ssax && ssay == o.ssay && rrw == o.rrw && rrh == o.rrh;
+        }
+    };
+    LocalToHostKey producerLastLocalToHostKey{};
+
+    // Diagnostic counters (MSAE_PERF_DETAIL=1): primitive drop reasons, present source
+    // selection, and per-window GL upload call counts.
+    std::atomic<uint64_t> dgSubmitBatches{0ull};
+    std::atomic<uint64_t> dgCullZtst{0ull};
+    std::atomic<uint64_t> dgCullFbmsk{0ull};
+    std::atomic<uint64_t> dgCullScissor{0ull};
+    std::atomic<uint64_t> dgCullDegen{0ull};
+    std::atomic<uint64_t> dgKeptPrims{0ull};
+    uint64_t dgSkipAte = 0ull;
+    uint64_t dgSkipScissor = 0ull;
+    uint64_t dgDrawCalls = 0ull;
+    uint64_t dgTwoPass = 0ull;
+    uint64_t dgTexUploadCalls = 0ull;
+    uint64_t dgClutUploadCalls = 0ull;
+    uint64_t dgPresFbo = 0ull;
+    uint64_t dgPresMain = 0ull;
+    uint64_t dgPresPref = 0ull;
+    uint64_t dgPresVram = 0ull;
+    uint64_t dgPresNone = 0ull;
+    uint64_t dgMirrorCalls = 0ull;
+    uint64_t dgMirrorPixels = 0ull;
+
+    // RenderThread perf breakdown (when MSAE_PERF_DETAIL=1)
+    uint64_t rtDraws = 0ull;
+    uint64_t rtVerts = 0ull;
+    uint64_t rtCluts = 0ull;
+    uint64_t rtClutLookups = 0ull;
+    uint64_t rtUploads = 0ull;
+    uint64_t rtTexMisses = 0ull;
+    uint64_t rtDrawNs = 0ull;
+    uint64_t rtTexUpNs = 0ull;
+    uint64_t rtClutNs = 0ull;
+    uint64_t rtUpImgNs = 0ull;
+    uint64_t rtTransferNs = 0ull;
+    uint64_t rtBlitNs = 0ull;
+    uint64_t rtRawGifNs = 0ull;
+    uint64_t rtRawGifPkts = 0ull;
+    // MSAE_BLEND_AUDIT=1 -- why draws take the DATE / shader-blend slow path,
+    // and what it costs (the menu/intro video was spending ~850ms/2s here).
+    uint64_t rtDateCopyDraws = 0ull;
+    uint64_t rtShaderBlendDraws = 0ull;
+    uint64_t rtDateCopyNs = 0ull;
+    uint64_t rtTexBindNs = 0ull;
+    uint64_t rtTexBinds = 0ull;
+    uint64_t rtFboBindNs = 0ull;
+    uint64_t rtFboBinds = 0ull;
+    uint64_t rtBlendHistogram[32] = {}; // index: date | ate-afail<<1 | a<<3 | b<<5 | c<<7 | d<<9
+    std::chrono::steady_clock::time_point rtPerfWinStart = std::chrono::steady_clock::now();
+
+    // Render-thread shadow state.
+    //
+    // A single monotonic write epoch is bumped by every VRAM page write *and* every
+    // GPU render-target write, so per-page generations and per-framebuffer generations
+    // live in the same counter space and can be compared directly ("which copy of this
+    // region is newer?"). Using two independent counters made display-source selection
+    // depend on the relative event rates (draws vs uploads) and froze presentation on
+    // stale VRAM content.
+    std::array<uint64_t, kPageCount> pageGen{};
+    uint64_t writeEpoch = 1ull;
+
+    // Lazily maintained per-page content hashes. A page hash is valid only for the page
+    // generation it was computed at, which lets texture upload deduplication verify
+    // "did this region actually change?" without re-decoding the texture.
+    std::array<uint64_t, kPageCount> pageHash{};
+    std::array<uint64_t, kPageCount> pageHashGen{};
+
+    std::array<uint16_t, 512> clut{};
+
+    struct LocalToHostCacheEntry
+    {
+        LocalToHostKey key{};
+        std::vector<uint8_t> data;
+        uint64_t seq = 0ull;
+    };
+
+    GSTransferCommand activeTransfer{};
+    GSTransferSnapshot activeTransferState{};
+    std::vector<uint8_t> localToHostBuffer;
+    std::vector<LocalToHostCacheEntry> l2hCache;
+    uint64_t l2hCacheSeq = 0ull;
+    size_t localToHostReadPos = 0u;
+    std::mutex localToHostMutex;
+
+    // OpenGL resources (Render Thread ONLY)
+    GLuint gsProgram = 0u;
+    GLuint presentProgram = 0u;
+    GLuint vao = 0u;
+    GLuint vbo = 0u;
+    GLuint emptyVao = 0u;
+    size_t vboCursor = 0u;
+    uint8_t *vboPersistentPtr = nullptr;
+    GLsync vboHalfFence[2]{nullptr, nullptr};
+
+    GLuint fallbackWhiteTex = 0u;
+    GLuint fallbackIdxTex = 0u;
+    GLuint fallbackClutTex = 0u;
+    GLuint dateCopyTex = 0u;
+    uint32_t dateCopyW = 0u;
+    uint32_t dateCopyH = 0u;
+    GLuint displayFallbackTex[2]{0u, 0u};
+    uint32_t displayFallbackW[2]{0u, 0u};
+    uint32_t displayFallbackH[2]{0u, 0u};
+    GLuint mirrorUploadTex = 0u;
+    uint32_t mirrorUploadW = 0u;
+    uint32_t mirrorUploadH = 0u;
+    GLuint mirrorReadFbo = 0u;
+    GLuint mirrorDrawFbo = 0u;
+    GLuint l2hReadbackTex = 0u;
+    GLuint l2hDepthReadFbo = 0u;
+    uint32_t l2hReadbackW = 0u;
+    uint32_t l2hReadbackH = 0u;
+    std::vector<uint32_t> l2hPixelScratch;
+    std::vector<float> l2hDepthScratch;
+    uint32_t resScale = 1u;
+
+    // Cached shader uniform locations
+    GLint locInvFbSize = -1;
+    GLint locTexIdx = -1;
+    GLint locClut = -1;
+    GLint locTexColor = -1;
+    GLint locDateCopy = -1;
+    GLint locTexSize = -1;
+    GLint locActualTexSize = -1;
+    GLint locTme = -1;
+    GLint locFst = -1;
+    GLint locIsPaletted = -1;
+    GLint locLinearFilter = -1;
+    GLint locTfx = -1;
+    GLint locTcc = -1;
+    GLint locWrapMode = -1;
+    GLint locClampBounds = -1;
+    GLint locFge = -1;
+    GLint locFogColor = -1;
+    GLint locAte = -1;
+    GLint locAtst = -1;
+    GLint locAref = -1;
+    GLint locAteDiscardMode = -1;
+    GLint locFba = -1;
+    GLint locPabe = -1;
+    GLint locTexaMode = -1;
+    GLint locTexaParams = -1;
+    GLint locDate = -1;
+    GLint locDatm = -1;
+    GLint locRttScale = -1;
+    GLint locShaderBlend = -1;
+    GLint locAlphaParams = -1;
+    GLint locAlphaFix = -1;
+    GLint locFpsmisCt24 = -1;
+    GLint locPreScaleSrcMode = -1;
+
+    GLint pLocCrt1 = -1;
+    GLint pLocCrt2 = -1;
+    GLint pLocScale1 = -1;
+    GLint pLocOffset1 = -1;
+    GLint pLocScale2 = -1;
+    GLint pLocOffset2 = -1;
+    GLint pLocDualCrt = -1;
+    GLint pLocSlbg = -1;
+    GLint pLocMmod = -1;
+    GLint pLocAlp = -1;
+    GLint pLocBgColor = -1;
+    GLint pLocFieldMode = -1;
+    GLint pLocOddField = -1;
+    GLint pLocDispHeight = -1;
+
+    std::unordered_map<FboKey, FboEntry, FboKeyHash> fboTargets;
+    std::unordered_map<DepthKey, GLuint, DepthKeyHash> depthTargets;
+    std::unordered_map<GlFboPairKey, GLuint, GlFboPairHash> fbos;
+    std::unordered_map<TexCacheKey, TexCacheEntry, TexCacheHash> texCache;
+    std::vector<ClutCacheEntry> clutCache;
+    std::unordered_map<ClutKey, size_t, ClutKeyHash> clutCacheIndex;
+    uint64_t clutLruSeq = 1ull;
+    RtStateCache rtStateCache{};
+    std::vector<uint8_t> texScratch;
+    std::vector<uint8_t> presentScratch;
+    std::vector<uint8_t> mirrorScratch;
+    uint32_t lastWrittenMainFbp = UINT32_MAX;
+
+    Impl()
+        : cmdRing(kCmdRingCapacity),
+          vtxRing(kVtxRingCapacity),
+          stateRing(kStateRingCapacity),
+          uploadRing(kUploadRingCapacity),
+          rawGifByteRing(kRawGifByteRingCapacity),
+          rawGifDescRing(kRawGifDescRingCapacity)
+    {
+        GSMem::InitLookupTables();
+        if (const char *env = std::getenv("MSAE_RES_SCALE"))
+        {
+            const int v = std::atoi(env);
+            resScale = static_cast<uint32_t>(std::clamp(v, 1, 4));
+        }
+    }
+
+    ~Impl()
+    {
+        shuttingDown.store(true, std::memory_order_release);
+        if (glInitialized.load(std::memory_order_acquire))
+        {
+            DestroyGlResources();
+        }
+    }
+
+    void DestroyGlResources()
+    {
+        for (auto &kv : fbos)
+            glDeleteFramebuffers(1, &kv.second);
+        fbos.clear();
+        for (auto &kv : fboTargets)
+            glDeleteTextures(1, &kv.second.colorTex);
+        fboTargets.clear();
+        for (auto &kv : depthTargets)
+            glDeleteRenderbuffers(1, &kv.second);
+        depthTargets.clear();
+        for (auto &kv : texCache)
+            glDeleteTextures(1, &kv.second.glTex);
+        texCache.clear();
+        for (auto &c : clutCache)
+            glDeleteTextures(1, &c.glTex);
+        clutCache.clear();
+        clutCacheIndex.clear();
+        rtStateCache.invalidateTarget();
+        if (fallbackWhiteTex) glDeleteTextures(1, &fallbackWhiteTex);
+        if (fallbackIdxTex) glDeleteTextures(1, &fallbackIdxTex);
+        if (fallbackClutTex) glDeleteTextures(1, &fallbackClutTex);
+        if (dateCopyTex) glDeleteTextures(1, &dateCopyTex);
+        if (mirrorUploadTex) glDeleteTextures(1, &mirrorUploadTex);
+        if (l2hReadbackTex) glDeleteTextures(1, &l2hReadbackTex);
+        if (l2hDepthReadFbo) glDeleteFramebuffers(1, &l2hDepthReadFbo);
+        if (mirrorReadFbo) glDeleteFramebuffers(1, &mirrorReadFbo);
+        if (mirrorDrawFbo) glDeleteFramebuffers(1, &mirrorDrawFbo);
+        for (GLuint &t : displayFallbackTex)
+        {
+            if (t) glDeleteTextures(1, &t);
+            t = 0u;
+        }
+        for (GLsync &f : vboHalfFence)
+        {
+            if (f) glDeleteSync(f);
+            f = nullptr;
+        }
+        if (vbo && vboPersistentPtr)
+        {
+            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            glUnmapBuffer(GL_ARRAY_BUFFER);
+            vboPersistentPtr = nullptr;
+        }
+        if (vbo) glDeleteBuffers(1, &vbo);
+        if (vao) glDeleteVertexArrays(1, &vao);
+        if (emptyVao) glDeleteVertexArrays(1, &emptyVao);
+        if (gsProgram) glDeleteProgram(gsProgram);
+        if (presentProgram) glDeleteProgram(presentProgram);
+        gsProgram = presentProgram = vao = vbo = emptyVao = 0u;
+        fallbackWhiteTex = fallbackIdxTex = fallbackClutTex = dateCopyTex = 0u;
+        mirrorUploadTex = l2hReadbackTex = l2hDepthReadFbo = mirrorReadFbo = mirrorDrawFbo = 0u;
+        mirrorUploadW = mirrorUploadH = 0u;
+        l2hReadbackW = l2hReadbackH = 0u;
+        if (s_activeGlImpl == this)
+            s_activeGlImpl = nullptr;
+        glInitialized.store(false, std::memory_order_release);
+    }
+
+    static inline Impl *s_activeGlImpl = nullptr;
+
+    // -------------------------------------------------------------------------
+    // Producer-side helpers (GameThread — ZERO OpenGL calls)
+    // -------------------------------------------------------------------------
+
+    void WaitForCmdSlot(uint64_t need = 1ull)
+    {
+        uint64_t w = cmdWrite.load(std::memory_order_relaxed);
+        while (!shuttingDown.load(std::memory_order_relaxed) &&
+               (w + need - cmdRead.load(std::memory_order_acquire)) > kCmdRingCapacity)
+        {
+            if (inRenderThreadRawGifDrain)
+                DrainCommands(true);
+            else
+                std::this_thread::yield();
+        }
+    }
+
+    uint64_t AllocStateSlot(const GlDrawKey &k)
+    {
+        uint64_t w = stateWrite.load(std::memory_order_relaxed);
+        while (!shuttingDown.load(std::memory_order_relaxed) &&
+               (w + 1ull - stateRead.load(std::memory_order_acquire)) > kStateRingCapacity)
+        {
+            if (inRenderThreadRawGifDrain)
+                DrainCommands(true);
+            else
+                std::this_thread::yield();
+        }
+        stateRing[w & kStateRingMask] = k;
+        stateWrite.store(w + 1ull, std::memory_order_release);
+        return w;
+    }
+
+    uint64_t AllocContiguousVertices(uint32_t count)
+    {
+        for (;;)
+        {
+            uint64_t w = vtxWrite.load(std::memory_order_relaxed);
+            const size_t offsetInRing = w & kVtxRingMask;
+            size_t pad = 0u;
+            if (offsetInRing + count > kVtxRingCapacity)
+                pad = kVtxRingCapacity - offsetInRing;
+            const uint64_t totalNeed = pad + count;
+            if (shuttingDown.load(std::memory_order_relaxed) ||
+                (w + totalNeed - vtxRead.load(std::memory_order_acquire)) <= kVtxRingCapacity)
+            {
+                const uint64_t start = w + pad;
+                vtxWrite.store(start + count, std::memory_order_release);
+                return start;
+            }
+            if (inRenderThreadRawGifDrain)
+            {
+                FlushOpenDraw();
+                DrainCommands(true);
+            }
+            else
+            {
+                std::this_thread::yield();
+            }
+        }
+    }
+
+    uint64_t AllocUploadBytes(const uint8_t *data, uint32_t sizeBytes)
+    {
+        uint64_t w = uploadWrite.load(std::memory_order_relaxed);
+        while (!shuttingDown.load(std::memory_order_relaxed) &&
+               (w + sizeBytes - uploadRead.load(std::memory_order_acquire)) > kUploadRingCapacity)
+        {
+            if (inRenderThreadRawGifDrain)
+            {
+                FlushOpenDraw();
+                DrainCommands(true);
+            }
+            else
+            {
+                std::this_thread::yield();
+            }
+        }
+        const size_t idx = static_cast<size_t>(w & kUploadRingMask);
+        const size_t firstChunk = std::min<size_t>(sizeBytes, kUploadRingCapacity - idx);
+        std::memcpy(uploadRing.data() + idx, data, firstChunk);
+        if (firstChunk < sizeBytes)
+            std::memcpy(uploadRing.data(), data + firstChunk, sizeBytes - firstChunk);
+        uploadWrite.store(w + sizeBytes, std::memory_order_release);
+        return w;
+    }
+
+    bool waitRawGifDescSpace(uint64_t dw)
+    {
+        if (shuttingDown.load(std::memory_order_relaxed))
+            return false;
+        if ((dw + 1ull - cachedRawGifDescRead) > kRawGifDescRingCapacity)
+        {
+            cachedRawGifDescRead = rawGifDescRead.load(std::memory_order_acquire);
+            if ((dw + 1ull - cachedRawGifDescRead) > kRawGifDescRingCapacity)
+            {
+                const bool perfOn = msae_perf::enabled();
+                const auto wt0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                while (!shuttingDown.load(std::memory_order_relaxed) &&
+                       (dw + 1ull - cachedRawGifDescRead) > kRawGifDescRingCapacity)
+                {
+                    std::this_thread::yield();
+                    cachedRawGifDescRead = rawGifDescRead.load(std::memory_order_acquire);
+                }
+                if (perfOn)
+                    asyncRingWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wt0).count()), std::memory_order_relaxed);
+            }
+        }
+        return !shuttingDown.load(std::memory_order_relaxed);
+    }
+
+    bool waitRawGifByteSpace(uint64_t bw, uint64_t totalNeed)
+    {
+        if (shuttingDown.load(std::memory_order_relaxed))
+            return false;
+        if ((bw + totalNeed - cachedRawGifByteRead) > kRawGifByteRingCapacity)
+        {
+            cachedRawGifByteRead = rawGifByteRead.load(std::memory_order_acquire);
+            if ((bw + totalNeed - cachedRawGifByteRead) > kRawGifByteRingCapacity)
+            {
+                const bool perfOn = msae_perf::enabled();
+                const auto wt0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                while (!shuttingDown.load(std::memory_order_relaxed) &&
+                       (bw + totalNeed - cachedRawGifByteRead) > kRawGifByteRingCapacity)
+                {
+                    std::this_thread::yield();
+                    cachedRawGifByteRead = rawGifByteRead.load(std::memory_order_acquire);
+                }
+                if (perfOn)
+                    asyncRingWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wt0).count()), std::memory_order_relaxed);
+            }
+        }
+        return !shuttingDown.load(std::memory_order_relaxed);
+    }
+
+    bool TryEnqueueRawGif(const uint8_t *data, uint32_t sizeBytes)
+    {
+        if (!data || sizeBytes == 0u || sizeBytes > (kRawGifByteRingCapacity / 4u) ||
+            !rawGifCallback || !glInitialized.load(std::memory_order_acquire) ||
+            shuttingDown.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+
+        const uint64_t dw = rawGifDescWrite.load(std::memory_order_relaxed);
+        if (!waitRawGifDescSpace(dw))
+            return false;
+
+        const uint64_t bw = rawGifByteWrite.load(std::memory_order_relaxed);
+        const size_t off = static_cast<size_t>(bw & kRawGifByteRingMask);
+        const size_t pad = (off + sizeBytes > kRawGifByteRingCapacity) ? (kRawGifByteRingCapacity - off) : 0u;
+        const uint64_t totalNeed = pad + sizeBytes;
+        if (!waitRawGifByteSpace(bw, totalNeed))
+            return false;
+
+        const uint64_t byteOffset = bw + pad;
+        std::memcpy(rawGifByteRing.data() + (byteOffset & kRawGifByteRingMask), data, sizeBytes);
+        rawGifByteWrite.store(byteOffset + sizeBytes, std::memory_order_release);
+
+        rawGifDescRing[dw & kRawGifDescRingMask] = RawGifDesc{byteOffset, sizeBytes, static_cast<uint32_t>(totalNeed), 0u, 0u, 0u};
+        rawGifDescWrite.store(dw + 1ull, std::memory_order_release);
+        return true;
+    }
+
+    bool TryEnqueueRawGifNativeUpload(uint64_t bitbltbuf,
+                                      uint64_t trxpos,
+                                      uint64_t trxreg,
+                                      uint64_t trxdir,
+                                      const uint8_t *data,
+                                      uint32_t sizeBytes)
+    {
+        if (!data || sizeBytes == 0u || !rawGifCallback ||
+            !glInitialized.load(std::memory_order_acquire) ||
+            shuttingDown.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        const uint32_t totalBytes = 32u + sizeBytes;
+        const uint32_t paddedBytes = (totalBytes + 15u) & ~15u;
+        if (paddedBytes >= (kRawGifByteRingCapacity / 2u))
+            return false;
+
+        const uint64_t dw = rawGifDescWrite.load(std::memory_order_relaxed);
+        if (!waitRawGifDescSpace(dw))
+            return false;
+
+        const uint64_t bw = rawGifByteWrite.load(std::memory_order_relaxed);
+        const size_t off = static_cast<size_t>(bw & kRawGifByteRingMask);
+        const size_t wrapPad = (off + paddedBytes > kRawGifByteRingCapacity) ? (kRawGifByteRingCapacity - off) : 0u;
+        const uint64_t totalNeed = wrapPad + paddedBytes;
+        if (!waitRawGifByteSpace(bw, totalNeed))
+            return false;
+
+        const uint64_t byteOffset = bw + wrapPad;
+        uint8_t *dst = rawGifByteRing.data() + (byteOffset & kRawGifByteRingMask);
+        const uint64_t regs[4]{bitbltbuf, trxpos, trxreg, trxdir};
+        std::memcpy(dst, regs, sizeof(regs));
+        std::memcpy(dst + 32u, data, sizeBytes);
+        rawGifByteWrite.store(byteOffset + paddedBytes, std::memory_order_release);
+
+        rawGifDescRing[dw & kRawGifDescRingMask] = RawGifDesc{byteOffset, totalBytes, static_cast<uint32_t>(totalNeed), 0u, 0u, 3u};
+        rawGifDescWrite.store(dw + 1ull, std::memory_order_release);
+        return true;
+    }
+
+    bool TryEnqueueRawGifClear(uint8_t kind, uint32_t u0, uint32_t u1)
+    {
+        if (kind == 0u || !rawGifCallback || !glInitialized.load(std::memory_order_acquire) ||
+            shuttingDown.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+
+        const uint64_t dw = rawGifDescWrite.load(std::memory_order_relaxed);
+        if (!waitRawGifDescSpace(dw))
+            return false;
+
+        rawGifDescRing[dw & kRawGifDescRingMask] = RawGifDesc{0ull, 0u, 0u, u0, u1, kind};
+        rawGifDescWrite.store(dw + 1ull, std::memory_order_release);
+        return true;
+    }
+
+    void DrainRawGifOnRenderThread(uint64_t maxDescWrite = UINT64_MAX, bool flushAtTarget = true)
+    {
+        if (inRenderThreadRawGifDrain || !rawGifCallback)
+            return;
+
+        uint64_t r = rawGifDescRead.load(std::memory_order_relaxed);
+        const uint64_t targetW = std::min(rawGifDescWrite.load(std::memory_order_acquire), maxDescWrite);
+        if (r >= targetW)
+        {
+            if (flushAtTarget)
+                FlushOpenDraw();
+            return;
+        }
+
+        const bool perfOn = msae_perf::enabled();
+        const auto t0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        struct DrainGuard
+        {
+            bool &flag;
+            ~DrainGuard() { flag = false; }
+        } guard{inRenderThreadRawGifDrain};
+        inRenderThreadRawGifDrain = true;
+
+        uint64_t br = rawGifByteRead.load(std::memory_order_relaxed);
+        uint64_t drained = 0ull;
+        while (r < targetW && !shuttingDown.load(std::memory_order_relaxed))
+        {
+            const RawGifDesc desc = rawGifDescRing[r & kRawGifDescRingMask];
+            const bool hasPayload = (desc.kind == 0u || desc.kind == 3u);
+            if (hasPayload)
+            {
+                const uint8_t *ptr = rawGifByteRing.data() + (desc.byteOffset & kRawGifByteRingMask);
+                rawGifCallback(rawGifCallbackCtx, desc.kind, ptr, desc.sizeBytes, desc.u0, desc.u1);
+                br += desc.paddedBytes;
+            }
+            else
+            {
+                rawGifCallback(rawGifCallbackCtx, desc.kind, nullptr, 0u, desc.u0, desc.u1);
+            }
+            ++r;
+            ++drained;
+
+            if ((cmdWrite.load(std::memory_order_relaxed) - cmdRead.load(std::memory_order_relaxed)) >= (kCmdRingCapacity / 2u) ||
+                (uploadWrite.load(std::memory_order_relaxed) - uploadRead.load(std::memory_order_relaxed)) >= (kUploadRingCapacity / 2u) ||
+                (vtxWrite.load(std::memory_order_relaxed) - vtxRead.load(std::memory_order_relaxed)) >= (kVtxRingCapacity / 2u) ||
+                (stateWrite.load(std::memory_order_relaxed) - stateRead.load(std::memory_order_relaxed)) >= (kStateRingCapacity / 2u))
+            {
+                FlushOpenDraw();
+                DrainCommands(true);
+            }
+
+            if ((drained & 63ull) == 0ull && r < targetW)
+            {
+                rawGifByteRead.store(br, std::memory_order_release);
+                rawGifDescRead.store(r, std::memory_order_release);
+            }
+        }
+
+        // If this reached targetW (and either caller asked to flush or queue is empty),
+        // flush openDraw BEFORE advancing rawGifDescRead so WaitForRawGifDrain() never races.
+        if (r == targetW && (flushAtTarget || r == rawGifDescWrite.load(std::memory_order_acquire)))
+            FlushOpenDraw();
+
+        rawGifByteRead.store(br, std::memory_order_release);
+        rawGifDescRead.store(r, std::memory_order_release);
+
+        if (perfOn && drained > 0ull)
+        {
+            rtRawGifNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            rtRawGifPkts += drained;
+        }
+    }
+
+    void WaitForRawGifDrain(uint32_t siteId = 0u)
+    {
+        if (!glInitialized.load(std::memory_order_acquire))
+            return;
+        const uint64_t target = rawGifDescWrite.load(std::memory_order_acquire);
+        if (rawGifDescRead.load(std::memory_order_acquire) >= target)
+            return;
+        const bool perfOn = msae_perf::enabled();
+        const auto wt0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (!shuttingDown.load(std::memory_order_acquire) &&
+               rawGifDescRead.load(std::memory_order_acquire) < target &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::yield();
+        }
+        if (perfOn)
+        {
+            asyncDrainCalls.fetch_add(1ull, std::memory_order_relaxed);
+            asyncDrainWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wt0).count()), std::memory_order_relaxed);
+            const uint32_t idx = (siteId < asyncDrainBySite.size()) ? siteId : 0u;
+            asyncDrainBySite[idx].fetch_add(1ull, std::memory_order_relaxed);
+        }
+    }
+
+    void PublishCmd(const GlCmd &cmd)
+    {
+        WaitForCmdSlot(1ull);
+        const uint64_t w = cmdWrite.load(std::memory_order_relaxed);
+        cmdRing[w & kCmdRingMask] = cmd;
+        cmdWrite.store(w + 1ull, std::memory_order_release);
+    }
+
+    void FlushOpenDraw()
+    {
+        if (!openDrawValid || openDrawVtxCount == 0u)
+        {
+            openDrawValid = false;
+            openDrawVtxCount = 0u;
+            return;
+        }
+        const uint64_t stIdx = AllocStateSlot(openDrawState);
+        GlCmd cmd{};
+        cmd.type = GlCmdType::Draw;
+        cmd.u0 = openDrawVtxCount;
+        cmd.u1 = static_cast<uint32_t>(stIdx & kStateRingMask);
+        cmd.uploadOffset = openDrawVtxStart;
+        PublishCmd(cmd);
+        openDrawValid = false;
+        openDrawVtxCount = 0u;
+    }
+
+    void DrainOnProducerIfNoGl()
+    {
+        if (glInitialized.load(std::memory_order_acquire))
+            return;
+        std::lock_guard<std::mutex> lock(consumerFallbackMutex);
+        DrainCommands(false);
+    }
+
+    void WaitForRenderDrain()
+    {
+        FlushOpenDraw();
+        if (!glInitialized.load(std::memory_order_acquire))
+        {
+            DrainOnProducerIfNoGl();
+            return;
+        }
+        const uint64_t target = cmdWrite.load(std::memory_order_acquire);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (!shuttingDown.load(std::memory_order_acquire) &&
+               cmdRead.load(std::memory_order_acquire) < target &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::yield();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Shadow VRAM Read/Write Helpers
+    // -------------------------------------------------------------------------
+
+    uint32_t ReadVramPixel(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
+    {
+        if (!vram)
+            return 0u;
+        const uint32_t effBw = std::max<uint32_t>(bw, 1u);
+        switch (psm & 0x3Fu)
+        {
+        case GS_PSM_CT32: return GSMem::ReadCT32(vram, base, effBw, x, y);
+        case GS_PSM_CT24: return GSMem::ReadCT24(vram, base, effBw, x, y);
+        case GS_PSM_CT16: return GSMem::ReadCT16(vram, base, effBw, x, y);
+        case GS_PSM_CT16S: return GSMem::ReadCT16S(vram, base, effBw, x, y);
+        case GS_PSM_T8: return GSMem::ReadP8(vram, base, effBw, x, y);
+        case GS_PSM_T8H: return GSMem::ReadP8H(vram, base, effBw, x, y);
+        case GS_PSM_T4: return GSMem::ReadP4(vram, base, effBw, x, y);
+        case GS_PSM_T4HL: return GSMem::ReadP4HL(vram, base, effBw, x, y);
+        case GS_PSM_T4HH: return GSMem::ReadP4HH(vram, base, effBw, x, y);
+        case GS_PSM_Z32: return GSMem::ReadZ32(vram, base, effBw, x, y);
+        case GS_PSM_Z24: return GSMem::ReadZ24(vram, base, effBw, x, y);
+        case GS_PSM_Z16: return GSMem::ReadZ16(vram, base, effBw, x, y);
+        case GS_PSM_Z16S: return GSMem::ReadZ16S(vram, base, effBw, x, y);
+        default: return 0u;
+        }
+    }
+
+    void WriteVramPixel(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+    {
+        if (!vram)
+            return;
+        const uint32_t effBw = std::max<uint32_t>(bw, 1u);
+        switch (psm & 0x3Fu)
+        {
+        case GS_PSM_CT32: GSMem::WriteCT32(vram, base, effBw, x, y, value); break;
+        case GS_PSM_CT24: GSMem::WriteCT24(vram, base, effBw, x, y, value); break;
+        case GS_PSM_CT16: GSMem::WriteCT16(vram, base, effBw, x, y, value); break;
+        case GS_PSM_CT16S: GSMem::WriteCT16S(vram, base, effBw, x, y, value); break;
+        case GS_PSM_T8: GSMem::WriteP8(vram, base, effBw, x, y, value); break;
+        case GS_PSM_T8H: GSMem::WriteP8H(vram, base, effBw, x, y, value); break;
+        case GS_PSM_T4: GSMem::WriteP4(vram, base, effBw, x, y, value); break;
+        case GS_PSM_T4HL: GSMem::WriteP4HL(vram, base, effBw, x, y, value); break;
+        case GS_PSM_T4HH: GSMem::WriteP4HH(vram, base, effBw, x, y, value); break;
+        case GS_PSM_Z32: GSMem::WriteZ32(vram, base, effBw, x, y, value); break;
+        case GS_PSM_Z24: GSMem::WriteZ24(vram, base, effBw, x, y, value); break;
+        case GS_PSM_Z16: GSMem::WriteZ16(vram, base, effBw, x, y, value); break;
+        case GS_PSM_Z16S: GSMem::WriteZ16S(vram, base, effBw, x, y, value); break;
+        default: break;
+        }
+    }
+
+    void MarkPagesDirty(uint32_t startPage, uint32_t count)
+    {
+        const uint64_t g = ++writeEpoch;
+        const uint32_t n = std::min<uint32_t>(count, kPageCount);
+        for (uint32_t i = 0u; i < n; ++i)
+            pageGen[(startPage + i) & (kPageCount - 1u)] = g;
+    }
+
+    static uint64_t HashBytes(const uint8_t *data, size_t size)
+    {
+        uint64_t h = 0xcbf29ce484222325ull;
+        size_t i = 0u;
+        for (; i + 8u <= size; i += 8u)
+        {
+            uint64_t w;
+            std::memcpy(&w, data + i, 8u);
+            h = (h ^ w) * 0x100000001b3ull;
+        }
+        for (; i < size; ++i)
+            h = (h ^ data[i]) * 0x100000001b3ull;
+        return h;
+    }
+
+    uint64_t PageContentHash(uint32_t page)
+    {
+        const uint32_t masked = page & (kPageCount - 1u);
+        if (pageHashGen[masked] != pageGen[masked])
+        {
+            const size_t offset = static_cast<size_t>(masked) * 8192u;
+            pageHash[masked] = (vram && offset + 8192u <= vramSize) ? HashBytes(vram + offset, 8192u) : 0ull;
+            pageHashGen[masked] = pageGen[masked];
+        }
+        return pageHash[masked];
+    }
+
+    uint64_t MaxPageGen(uint32_t startPage, uint32_t count) const
+    {
+        uint64_t mx = 0ull;
+        const uint32_t n = std::min<uint32_t>(count, kPageCount);
+        for (uint32_t i = 0u; i < n; ++i)
+            mx = std::max(mx, pageGen[(startPage + i) & (kPageCount - 1u)]);
+        return mx;
+    }
+
+    // -------------------------------------------------------------------------
+    // Consumer Command Execution (Render Thread, or fallback if GL not yet up)
+    // -------------------------------------------------------------------------
+
+    void ExecuteReset()
+    {
+        pageGen.fill(0ull);
+        pageHashGen.fill(0ull);
+        writeEpoch = 1ull;
+        clut.fill(0u);
+        activeTransfer = {};
+        activeTransfer.direction = 3u;
+        activeTransferState = {};
+        activeTransferState.direction = 3u;
+        {
+            std::lock_guard<std::mutex> lock(localToHostMutex);
+            localToHostBuffer.clear();
+            l2hCache.clear();
+            l2hCacheSeq = 0ull;
+            localToHostReadPos = 0u;
+        }
+        producerLastLocalToHostKey = {};
+        lastWrittenMainFbp = UINT32_MAX;
+        rtStateCache.invalidateTarget();
+        if (glInitialized.load(std::memory_order_relaxed))
+        {
+            for (auto &kv : fboTargets)
+                kv.second.lastGpuWriteGen = 0ull;
+            for (auto &kv : texCache)
+                kv.second.uploadedGen = 0ull;
+        }
+    }
+
+    void ExecuteLoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+    {
+        if (!vram)
+            return;
+        const bool fourBit = isFourBitIndexedPsm(tex0.psm);
+        const bool sixteenBit = tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S;
+        const bool thirtyTwoBit = tex0.cpsm == GS_PSM_CT32 || tex0.cpsm == GS_PSM_CT24;
+        if (!sixteenBit && !thirtyTwoBit)
+            return;
+
+        const uint32_t entryCount = fourBit ? 16u : 256u;
+        const uint32_t csaMask = sixteenBit ? 0x1Fu : 0x0Fu;
+        const uint32_t destinationBase = (static_cast<uint32_t>(tex0.csa) & csaMask) << 4u;
+        const bool loadCsm1Suffix = tex0.csm == 0u && thirtyTwoBit && !fourBit;
+        const uint32_t firstEntry = loadCsm1Suffix ? destinationBase : 0u;
+
+        for (uint32_t entry = firstEntry; entry < entryCount; ++entry)
+        {
+            uint32_t sourceX = 0u;
+            uint32_t sourceY = 0u;
+            uint32_t sourceWidth = 1u;
+            if (tex0.csm == 0u)
+            {
+                const uint32_t sourceIndex = swizzleClutIndexCSM1(entry);
+                sourceX = sourceIndex & 0x0Fu;
+                sourceY = sourceIndex >> 4u;
+            }
+            else
+            {
+                sourceWidth = texclut.cbw != 0u ? static_cast<uint32_t>(texclut.cbw) : 1u;
+                sourceX = (static_cast<uint32_t>(texclut.cou) << 4u) + entry;
+                sourceY = static_cast<uint32_t>(texclut.cov);
+            }
+
+            const uint32_t raw = ReadVramPixel(tex0.cpsm, tex0.cbp, sourceWidth, sourceX, sourceY);
+            const uint32_t destination = (loadCsm1Suffix ? entry : destinationBase + entry) & (sixteenBit ? 0x1FFu : 0x0FFu);
+            if (sixteenBit)
+            {
+                clut[destination] = static_cast<uint16_t>(raw);
+            }
+            else
+            {
+                clut[destination] = static_cast<uint16_t>(raw & 0xFFFFu);
+                clut[destination + 256u] = static_cast<uint16_t>(raw >> 16u);
+            }
+        }
+    }
+
+    bool ExecuteLocalToLocal(bool useGl)
+    {
+        if (!vram)
+            return false;
+        const uint32_t rrw = activeTransfer.trxreg.rrw;
+        const uint32_t rrh = activeTransfer.trxreg.rrh;
+        const uint32_t total = rrw * rrh;
+        if (total == 0u)
+        {
+            activeTransferState.direction = 3u;
+            return false;
+        }
+        const uint32_t sbw = std::max<uint32_t>(activeTransfer.bitbltbuf.sbw, 1u);
+        const uint32_t dbw = std::max<uint32_t>(activeTransfer.bitbltbuf.dbw, 1u);
+
+        for (uint32_t pixel = 0u; pixel < total; ++pixel)
+        {
+            uint32_t x = pixel % rrw;
+            uint32_t y = pixel / rrw;
+            if ((activeTransfer.trxpos.dir & 0x2u) != 0u) x = rrw - x - 1u;
+            if ((activeTransfer.trxpos.dir & 0x1u) != 0u) y = rrh - y - 1u;
+            const uint32_t val = ReadVramPixel(activeTransfer.bitbltbuf.spsm, activeTransfer.bitbltbuf.sbp, sbw,
+                                               x + activeTransfer.trxpos.ssax, y + activeTransfer.trxpos.ssay);
+            WriteVramPixel(activeTransfer.bitbltbuf.dpsm, activeTransfer.bitbltbuf.dbp, dbw,
+                           x + activeTransfer.trxpos.dsax, y + activeTransfer.trxpos.dsay, val);
+        }
+
+        uint32_t dstStartPage = 0u, dstPages = 1u;
+        calcPageSpan(activeTransfer.bitbltbuf.dbp, dbw, activeTransfer.bitbltbuf.dpsm,
+                     activeTransfer.trxpos.dsax + rrw, activeTransfer.trxpos.dsay + rrh, dstStartPage, dstPages);
+        MarkPagesDirty(dstStartPage, dstPages);
+        MirrorVramWriteToFramebuffers(activeTransfer.bitbltbuf.dbp, dbw, activeTransfer.bitbltbuf.dpsm,
+                                      activeTransfer.trxpos.dsax, activeTransfer.trxpos.dsay, rrw, rrh);
+
+        // If both source and destination map to live GPU FBOs, mirror the blit on GPU!
+        bool didGlBlit = false;
+        const bool dstIsColor = (activeTransfer.bitbltbuf.dpsm == GS_PSM_CT32 ||
+                                 activeTransfer.bitbltbuf.dpsm == GS_PSM_CT24 ||
+                                 activeTransfer.bitbltbuf.dpsm == GS_PSM_CT16 ||
+                                 activeTransfer.bitbltbuf.dpsm == GS_PSM_CT16S);
+        if (useGl && dstIsColor && (activeTransfer.bitbltbuf.sbp & 31u) == 0u && (activeTransfer.bitbltbuf.dbp & 31u) == 0u)
+        {
+            const uint8_t canonSrcPsm = canonicalColorPsm(activeTransfer.bitbltbuf.spsm);
+            const uint8_t canonDstPsm = canonicalColorPsm(activeTransfer.bitbltbuf.dpsm);
+            const uint32_t srcFbp = activeTransfer.bitbltbuf.sbp >> 5u;
+            const uint32_t dstFbp = activeTransfer.bitbltbuf.dbp >> 5u;
+            auto srcIt = fboTargets.find({srcFbp, sbw, canonSrcPsm});
+            if (srcIt != fboTargets.end() &&
+                (srcIt->second.lastGpuWriteGen > 0ull || srcIt->second.lastVramWriteGen > 0ull || srcIt->second.needsVramResync))
+            {
+                resyncFboFromVram(srcIt->first, srcIt->second);
+                auto dstIt = fboTargets.find({dstFbp, dbw, canonDstPsm});
+                FboEntry *dstEntry = nullptr;
+                if (dstIt != fboTargets.end())
+                {
+                    resyncFboFromVram(dstIt->first, dstIt->second);
+                    dstEntry = &dstIt->second;
+                }
+                else
+                {
+                    const uint32_t neededH = std::max<uint32_t>(512u, activeTransfer.trxpos.dsay + rrh);
+                    dstEntry = &GetOrCreateColorTarget(dstFbp, dbw, canonDstPsm, neededH);
+                }
+
+                const GLint scale = std::max<GLint>(resScale, 1);
+                if (mirrorReadFbo == 0u)
+                    glGenFramebuffers(1, &mirrorReadFbo);
+                if (mirrorDrawFbo == 0u)
+                    glGenFramebuffers(1, &mirrorDrawFbo);
+
+                glDisable(GL_SCISSOR_TEST);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, mirrorReadFbo);
+                glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, srcIt->second.colorTex, 0);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mirrorDrawFbo);
+                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dstEntry->colorTex, 0);
+                glBlitFramebuffer(static_cast<GLint>(activeTransfer.trxpos.ssax) * scale,
+                                  static_cast<GLint>(activeTransfer.trxpos.ssay) * scale,
+                                  static_cast<GLint>(activeTransfer.trxpos.ssax + rrw) * scale,
+                                  static_cast<GLint>(activeTransfer.trxpos.ssay + rrh) * scale,
+                                  static_cast<GLint>(activeTransfer.trxpos.dsax) * scale,
+                                  static_cast<GLint>(activeTransfer.trxpos.dsay) * scale,
+                                  static_cast<GLint>(activeTransfer.trxpos.dsax + rrw) * scale,
+                                  static_cast<GLint>(activeTransfer.trxpos.dsay + rrh) * scale,
+                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+                dstEntry->lastGpuWriteGen = ++writeEpoch;
+                didGlBlit = true;
+            }
+        }
+
+        activeTransferState.copiedPixels = total;
+        activeTransferState.direction = 3u;
+        return didGlBlit;
+    }
+
+    bool ExecuteLocalToHost(bool useGl)
+    {
+        bool didGlRead = false;
+        std::vector<uint8_t> buf;
+        const uint32_t rrw = activeTransfer.trxreg.rrw;
+        const uint32_t rrh = activeTransfer.trxreg.rrh;
+        const uint32_t sbp = activeTransfer.bitbltbuf.sbp;
+        const uint32_t sbw = std::max<uint32_t>(activeTransfer.bitbltbuf.sbw, 1u);
+        const uint8_t spsm = activeTransfer.bitbltbuf.spsm;
+        const uint16_t ssax = activeTransfer.trxpos.ssax;
+        const uint16_t ssay = activeTransfer.trxpos.ssay;
+        const uint32_t bpp = bitsPerPixel(spsm);
+        const uint32_t total = rrw * rrh;
+
+        const bool isColorSrc = (spsm == GS_PSM_CT32 || spsm == GS_PSM_CT24 ||
+                                 spsm == GS_PSM_CT16 || spsm == GS_PSM_CT16S);
+        const bool isDepthSrc = (spsm == GS_PSM_Z32 || spsm == GS_PSM_Z24 ||
+                                 spsm == GS_PSM_Z16 || spsm == GS_PSM_Z16S);
+        if (useGl && glInitialized.load(std::memory_order_acquire) &&
+            rrw > 0u && rrh > 0u && (sbp & 31u) == 0u && isDepthSrc)
+        {
+            const uint32_t zbp = sbp >> 5u;
+            const uint32_t scale = std::max<uint32_t>(resScale, 1u);
+            const uint32_t wantW = std::max<uint32_t>(64u, sbw * 64u) * scale;
+            const DepthKey *bestDepthKey = nullptr;
+            GLuint bestDepthRbo = 0u;
+            for (const auto &kv : depthTargets)
+            {
+                if (kv.first.zbp == zbp && kv.first.width == wantW && kv.second != 0u)
+                {
+                    if (!bestDepthKey || kv.first.height > bestDepthKey->height)
+                    {
+                        bestDepthKey = &kv.first;
+                        bestDepthRbo = kv.second;
+                    }
+                }
+            }
+            if (bestDepthKey && bestDepthRbo != 0u)
+            {
+                if (l2hDepthReadFbo == 0u)
+                    glGenFramebuffers(1, &l2hDepthReadFbo);
+                glDisable(GL_SCISSOR_TEST);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, l2hDepthReadFbo);
+                glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, bestDepthRbo);
+
+                const uint32_t rx0 = std::min<uint32_t>(static_cast<uint32_t>(ssax) * scale, bestDepthKey->width);
+                const uint32_t ry0 = std::min<uint32_t>(static_cast<uint32_t>(ssay) * scale, bestDepthKey->height);
+                const uint32_t rx1 = std::min<uint32_t>(static_cast<uint32_t>(ssax + rrw) * scale, bestDepthKey->width);
+                const uint32_t ry1 = std::min<uint32_t>(static_cast<uint32_t>(ssay + rrh) * scale, bestDepthKey->height);
+                const uint32_t copyW = (rx1 > rx0) ? (rx1 - rx0) : 0u;
+                const uint32_t copyH = (ry1 > ry0) ? (ry1 - ry0) : 0u;
+                l2hDepthScratch.assign(static_cast<size_t>(copyW) * copyH, 0.0f);
+                if (copyW > 0u && copyH > 0u)
+                {
+                    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                    glReadPixels(static_cast<GLint>(rx0), static_cast<GLint>(ry0),
+                                 static_cast<GLsizei>(copyW), static_cast<GLsizei>(copyH),
+                                 GL_DEPTH_COMPONENT, GL_FLOAT, l2hDepthScratch.data());
+                }
+                glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+                didGlRead = true;
+
+                const double maxZ = (spsm == GS_PSM_Z16 || spsm == GS_PSM_Z16S)
+                                        ? 65535.0
+                                        : ((spsm == GS_PSM_Z32) ? 4294967295.0 : 16777215.0);
+                buf.reserve((static_cast<size_t>(total) * bpp + 7u) / 8u);
+                for (uint32_t y = 0u; y < rrh; ++y)
+                {
+                    const uint32_t sy = std::min<uint32_t>(y * scale + scale / 2u, copyH > 0u ? (copyH - 1u) : 0u);
+                    for (uint32_t x = 0u; x < rrw; ++x)
+                    {
+                        const uint32_t sx = std::min<uint32_t>(x * scale + scale / 2u, copyW > 0u ? (copyW - 1u) : 0u);
+                        const float d = (copyW > 0u && copyH > 0u)
+                                            ? l2hDepthScratch[static_cast<size_t>(sy) * copyW + sx]
+                                            : 0.0f;
+                        const uint32_t zVal = static_cast<uint32_t>(std::llround(std::clamp(static_cast<double>(d), 0.0, 1.0) * maxZ));
+                        if (bpp == 32u)
+                        {
+                            buf.push_back(static_cast<uint8_t>(zVal));
+                            buf.push_back(static_cast<uint8_t>(zVal >> 8u));
+                            buf.push_back(static_cast<uint8_t>(zVal >> 16u));
+                            buf.push_back(static_cast<uint8_t>(zVal >> 24u));
+                        }
+                        else if (bpp == 24u)
+                        {
+                            buf.push_back(static_cast<uint8_t>(zVal));
+                            buf.push_back(static_cast<uint8_t>(zVal >> 8u));
+                            buf.push_back(static_cast<uint8_t>(zVal >> 16u));
+                        }
+                        else
+                        {
+                            buf.push_back(static_cast<uint8_t>(zVal));
+                            buf.push_back(static_cast<uint8_t>(zVal >> 8u));
+                        }
+                    }
+                }
+                activeTransferState.copiedPixels = total;
+            }
+        }
+        if (!didGlRead && useGl && glInitialized.load(std::memory_order_acquire) &&
+            rrw > 0u && rrh > 0u && (sbp & 31u) == 0u && isColorSrc)
+        {
+            uint32_t startPage = 0u, pages = 1u;
+            calcPageSpan(sbp, sbw, spsm, static_cast<uint32_t>(ssax) + rrw, static_cast<uint32_t>(ssay) + rrh, startPage, pages);
+            const uint64_t dirtyGen = MaxPageGen(startPage, pages);
+            const uint32_t fbp = sbp >> 5u;
+            const uint8_t canonPsm = canonicalColorPsm(spsm);
+            auto fboIt = fboTargets.find(FboKey{fbp, sbw, canonPsm});
+            if (fboIt != fboTargets.end() && fboIt->second.colorTex != 0u)
+            {
+                if (fboIt->second.needsVramResync)
+                    resyncFboFromVram(fboIt->first, fboIt->second);
+                const uint64_t freshGen = std::max(fboIt->second.lastGpuWriteGen, fboIt->second.lastVramWriteGen);
+                if (fboIt->second.lastGpuWriteGen > 0ull && freshGen >= dirtyGen)
+                {
+                    const FboEntry &srcFbo = fboIt->second;
+                    if (l2hReadbackTex == 0u || l2hReadbackW < rrw || l2hReadbackH < rrh)
+                    {
+                        if (l2hReadbackTex == 0u)
+                            glGenTextures(1, &l2hReadbackTex);
+                        l2hReadbackW = std::max(l2hReadbackW, rrw);
+                        l2hReadbackH = std::max(l2hReadbackH, rrh);
+                        glActiveTexture(GL_TEXTURE4);
+                        glBindTexture(GL_TEXTURE_2D, l2hReadbackTex);
+                        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(l2hReadbackW),
+                                     static_cast<GLsizei>(l2hReadbackH), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    }
+                    if (mirrorReadFbo == 0u)
+                        glGenFramebuffers(1, &mirrorReadFbo);
+                    if (mirrorDrawFbo == 0u)
+                        glGenFramebuffers(1, &mirrorDrawFbo);
+
+                    glDisable(GL_SCISSOR_TEST);
+                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, mirrorReadFbo);
+                    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, srcFbo.colorTex, 0);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mirrorDrawFbo);
+                    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, l2hReadbackTex, 0);
+
+                    const uint32_t srcX0 = std::min<uint32_t>(ssax, srcFbo.width);
+                    const uint32_t srcY0 = std::min<uint32_t>(ssay, srcFbo.height);
+                    const uint32_t srcX1 = std::min<uint32_t>(static_cast<uint32_t>(ssax) + rrw, srcFbo.width);
+                    const uint32_t srcY1 = std::min<uint32_t>(static_cast<uint32_t>(ssay) + rrh, srcFbo.height);
+                    const uint32_t copyW = (srcX1 > srcX0) ? (srcX1 - srcX0) : 0u;
+                    const uint32_t copyH = (srcY1 > srcY0) ? (srcY1 - srcY0) : 0u;
+                    if (copyW < rrw || copyH < rrh)
+                    {
+                        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                        glClear(GL_COLOR_BUFFER_BIT);
+                    }
+                    if (copyW > 0u && copyH > 0u)
+                    {
+                        const GLint scale = std::max<GLint>(static_cast<GLint>(resScale), 1);
+                        glBlitFramebuffer(static_cast<GLint>(srcX0) * scale, static_cast<GLint>(srcY0) * scale,
+                                          static_cast<GLint>(srcX1) * scale, static_cast<GLint>(srcY1) * scale,
+                                          0, 0, static_cast<GLint>(copyW), static_cast<GLint>(copyH),
+                                          GL_COLOR_BUFFER_BIT, (scale > 1) ? GL_LINEAR : GL_NEAREST);
+                    }
+
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, mirrorDrawFbo);
+                    l2hPixelScratch.resize(total);
+                    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                    glReadPixels(0, 0, static_cast<GLsizei>(rrw), static_cast<GLsizei>(rrh),
+                                 GL_RGBA, GL_UNSIGNED_BYTE, l2hPixelScratch.data());
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+                    didGlRead = true;
+
+                    buf.reserve((static_cast<size_t>(total) * bpp + 7u) / 8u);
+                    for (uint32_t pixel = 0u; pixel < total; ++pixel)
+                    {
+                        const uint32_t value = l2hPixelScratch[pixel];
+                        switch (bpp)
+                        {
+                        case 32:
+                            buf.push_back(static_cast<uint8_t>(value));
+                            buf.push_back(static_cast<uint8_t>(value >> 8u));
+                            buf.push_back(static_cast<uint8_t>(value >> 16u));
+                            buf.push_back(static_cast<uint8_t>(value >> 24u));
+                            break;
+                        case 24:
+                            buf.push_back(static_cast<uint8_t>(value));
+                            buf.push_back(static_cast<uint8_t>(value >> 8u));
+                            buf.push_back(static_cast<uint8_t>(value >> 16u));
+                            break;
+                        case 16:
+                        {
+                            const uint16_t p16 = Rgba8888ToRgba5551(value);
+                            buf.push_back(static_cast<uint8_t>(p16));
+                            buf.push_back(static_cast<uint8_t>(p16 >> 8u));
+                            break;
+                        }
+                        default:
+                            break;
+                        }
+                    }
+                    activeTransferState.copiedPixels = total;
+                }
+            }
+        }
+
+        if (!didGlRead && vram)
+        {
+            buf.reserve((static_cast<size_t>(total) * bpp + 7u) / 8u);
+            for (uint32_t pixel = 0u; pixel < total; ++pixel)
+            {
+                const uint32_t x = pixel % rrw;
+                const uint32_t y = pixel / rrw;
+                const uint32_t value = ReadVramPixel(spsm, sbp, sbw, x + ssax, y + ssay);
+                switch (bpp)
+                {
+                case 32:
+                    buf.push_back(static_cast<uint8_t>(value));
+                    buf.push_back(static_cast<uint8_t>(value >> 8u));
+                    buf.push_back(static_cast<uint8_t>(value >> 16u));
+                    buf.push_back(static_cast<uint8_t>(value >> 24u));
+                    break;
+                case 24:
+                    buf.push_back(static_cast<uint8_t>(value));
+                    buf.push_back(static_cast<uint8_t>(value >> 8u));
+                    buf.push_back(static_cast<uint8_t>(value >> 16u));
+                    break;
+                case 16:
+                    buf.push_back(static_cast<uint8_t>(value));
+                    buf.push_back(static_cast<uint8_t>(value >> 8u));
+                    break;
+                case 8:
+                    buf.push_back(static_cast<uint8_t>(value));
+                    break;
+                case 4:
+                    if ((pixel & 1u) == 0u)
+                    {
+                        uint32_t next = 0u;
+                        if (pixel + 1u < total)
+                        {
+                            next = ReadVramPixel(spsm, sbp, sbw,
+                                                 ((pixel + 1u) % rrw) + ssax,
+                                                 ((pixel + 1u) / rrw) + ssay);
+                        }
+                        buf.push_back(static_cast<uint8_t>((value & 0x0Fu) | ((next & 0x0Fu) << 4u)));
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
+            activeTransferState.copiedPixels = total;
+        }
+        const LocalToHostKey l2hKey{sbp, sbw, spsm, ssax, ssay,
+                                    static_cast<uint16_t>(rrw), static_cast<uint16_t>(rrh)};
+        std::lock_guard<std::mutex> lock(localToHostMutex);
+        localToHostBuffer = std::move(buf);
+        localToHostReadPos = 0u;
+        {
+            LocalToHostCacheEntry *slot = nullptr;
+            for (auto &e : l2hCache)
+            {
+                if (e.key == l2hKey)
+                {
+                    slot = &e;
+                    break;
+                }
+            }
+            if (!slot)
+            {
+                if (l2hCache.size() < 8u)
+                {
+                    l2hCache.emplace_back();
+                    slot = &l2hCache.back();
+                }
+                else
+                {
+                    slot = &*std::min_element(l2hCache.begin(), l2hCache.end(),
+                                              [](const LocalToHostCacheEntry &a, const LocalToHostCacheEntry &b)
+                                              { return a.seq < b.seq; });
+                }
+            }
+            slot->key = l2hKey;
+            slot->data = localToHostBuffer;
+            slot->seq = ++l2hCacheSeq;
+        }
+        activeTransferState.localToHostPendingBytes = localToHostBuffer.size();
+        return didGlRead;
+    }
+
+    bool ExecuteBeginTransfer(const GSTransferCommand &cmd, bool useGl)
+    {
+        activeTransfer = cmd;
+        activeTransferState.x = cmd.trxpos.dsax;
+        activeTransferState.y = cmd.trxpos.dsay;
+        activeTransferState.totalPixels = static_cast<uint32_t>(cmd.trxreg.rrw) * static_cast<uint32_t>(cmd.trxreg.rrh);
+        activeTransferState.copiedPixels = 0u;
+        activeTransferState.direction = cmd.direction;
+        activeTransferState.localToHostPendingBytes = 0u;
+
+        if (cmd.direction == 2u)
+            return ExecuteLocalToLocal(useGl);
+        if (cmd.direction == 1u)
+            return ExecuteLocalToHost(useGl);
+        return false;
+    }
+
+    void ExecuteUploadImage(const uint8_t *data, uint32_t sizeBytes)
+    {
+        if (!data || sizeBytes == 0u || !vram || activeTransferState.direction != 0u)
+            return;
+        const uint32_t rrw = activeTransfer.trxreg.rrw;
+        const uint32_t rrh = activeTransfer.trxreg.rrh;
+        if (rrw == 0u || rrh == 0u || activeTransferState.totalPixels == 0u)
+            return;
+
+        const uint32_t dbp = activeTransfer.bitbltbuf.dbp;
+        const uint32_t dbw = std::max<uint32_t>(activeTransfer.bitbltbuf.dbw, 1u);
+        const uint8_t dpsm = activeTransfer.bitbltbuf.dpsm;
+        const uint32_t dsax = activeTransfer.trxpos.dsax;
+        uint32_t curX = activeTransferState.x;
+        uint32_t curY = activeTransferState.y;
+        const uint32_t maxX = dsax + rrw;
+        const uint32_t remaining = activeTransferState.totalPixels - activeTransferState.copiedPixels;
+        uint32_t offset = 0u;
+
+        auto stepXY = [&]()
+        {
+            if (++curX >= maxX)
+            {
+                curX = dsax;
+                ++curY;
+            }
+        };
+
+        switch (dpsm)
+        {
+        case GS_PSM_CT32:
+        case GS_PSM_Z32:
+        {
+            const uint32_t pixels = std::min(remaining, sizeBytes / 4u);
+            uint32_t left = pixels;
+            const uint8_t (*bTable)[8] = (dpsm == GS_PSM_CT32) ? GSPSMCT32::blockTable32 : nullptr;
+            if (bTable)
+            {
+                while (left > 0u)
+                {
+                    const uint32_t pageRow = (dbp >> 5u) + (curY >> 5u) * dbw;
+                    const uint32_t blockOff = dbp & 0x1Fu;
+                    const uint8_t *blockRow = bTable[(curY >> 3u) & 3u];
+                    const uint8_t *colRow = GSPSMCT32::columnTable32[curY & 7u];
+                    const uint32_t run = std::min(left, maxX - curX);
+                    for (uint32_t i = 0u; i < run; ++i)
+                    {
+                        const uint32_t x = curX + i;
+                        const uint32_t page = pageRow + (x >> 6u);
+                        const uint32_t blockId = blockOff + blockRow[(x >> 3u) & 7u];
+                        const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) + (blockId & 0x1Fu) * 256u +
+                                               static_cast<uint32_t>(colRow[x & 7u]) * 4u) &
+                                              kVramMask32;
+                        std::memcpy(vram + addr, data + offset, 4u);
+                        offset += 4u;
+                    }
+                    curX += run;
+                    if (curX >= maxX) { curX = dsax; ++curY; }
+                    left -= run;
+                }
+            }
+            else
+            {
+                for (uint32_t p = 0u; p < pixels; ++p)
+                {
+                    uint32_t v;
+                    std::memcpy(&v, data + offset, 4u);
+                    offset += 4u;
+                    WriteVramPixel(dpsm, dbp, dbw, curX, curY, v);
+                    stepXY();
+                }
+            }
+            activeTransferState.copiedPixels += pixels;
+            break;
+        }
+        case GS_PSM_T8:
+        {
+            const uint32_t pixels = std::min(remaining, sizeBytes);
+            const uint32_t pagesPerRow = std::max<uint32_t>(1u, dbw >> 1u);
+            uint32_t left = pixels;
+            while (left > 0u)
+            {
+                const uint32_t pageRow = (dbp >> 5u) + (curY >> 6u) * pagesPerRow;
+                const uint32_t blockOff = dbp & 0x1Fu;
+                const uint8_t *blockRow = GSPSMT8::blockTable8[(curY >> 4u) & 3u];
+                const uint8_t *colRow = GSPSMT8::columnTable8[curY & 0x0Fu];
+                const uint32_t run = std::min(left, maxX - curX);
+                for (uint32_t i = 0u; i < run; ++i)
+                {
+                    const uint32_t x = curX + i;
+                    const uint32_t page = pageRow + (x >> 7u);
+                    const uint32_t blockId = blockOff + blockRow[(x >> 4u) & 7u];
+                    const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) + (blockId & 0x1Fu) * 256u +
+                                           static_cast<uint32_t>(colRow[x & 0x0Fu])) &
+                                          kVramMask8;
+                    vram[addr] = data[offset++];
+                }
+                curX += run;
+                if (curX >= maxX) { curX = dsax; ++curY; }
+                left -= run;
+            }
+            activeTransferState.copiedPixels += pixels;
+            break;
+        }
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S:
+        {
+            const uint32_t pixels = std::min(remaining, sizeBytes / 2u);
+            if (dpsm == GS_PSM_CT16)
+            {
+                uint32_t left = pixels;
+                while (left > 0u)
+                {
+                    const uint32_t pageRow = (dbp >> 5u) + (curY >> 6u) * dbw;
+                    const uint32_t blockOff = dbp & 0x1Fu;
+                    const uint32_t colOff = ((curY >> 1u) & 3u) * 64u;
+                    const uint8_t *blockRow = GSPSMCT16::blockTable16[(curY >> 3u) & 7u];
+                    const uint8_t *colRow = GSPSMCT16::columnTable16[curY & 1u];
+                    const uint32_t run = std::min(left, maxX - curX);
+                    for (uint32_t i = 0u; i < run; ++i)
+                    {
+                        const uint32_t x = curX + i;
+                        const uint32_t page = pageRow + (x >> 6u);
+                        const uint32_t blockId = blockOff + blockRow[(x >> 4u) & 3u];
+                        const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) + (blockId & 0x1Fu) * 256u +
+                                               colOff + static_cast<uint32_t>(colRow[x & 0x0Fu]) * 2u) &
+                                              kVramMask16;
+                        std::memcpy(vram + addr, data + offset, 2u);
+                        offset += 2u;
+                    }
+                    curX += run;
+                    if (curX >= maxX) { curX = dsax; ++curY; }
+                    left -= run;
+                }
+            }
+            else
+            {
+                for (uint32_t p = 0u; p < pixels; ++p)
+                {
+                    uint16_t v;
+                    std::memcpy(&v, data + offset, 2u);
+                    offset += 2u;
+                    WriteVramPixel(dpsm, dbp, dbw, curX, curY, v);
+                    stepXY();
+                }
+            }
+            activeTransferState.copiedPixels += pixels;
+            break;
+        }
+        case GS_PSM_T4:
+        {
+            const uint32_t pagesPerRow = std::max<uint32_t>(1u, dbw >> 1u);
+            uint32_t done = 0u;
+            auto makeT4Row = [&](uint32_t y)
+            {
+                return std::tuple<uint32_t, const uint8_t *, const uint16_t *>(
+                    (dbp >> 5u) + (y >> 7u) * pagesPerRow,
+                    GSPSMT4::blockTable4[(y >> 4u) & 7u],
+                    GSPSMT4::columnTable4[y & 0x0Fu]);
+            };
+            auto [pRow, bRow, cRow] = makeT4Row(curY);
+            const uint32_t blockOff = dbp & 0x1Fu;
+            auto writeNibble = [&](uint8_t val)
+            {
+                const uint32_t page = pRow + (curX >> 7u);
+                const uint32_t blockId = blockOff + bRow[(curX >> 5u) & 3u];
+                const uint32_t na = (page << 14u) + ((blockId >> 5u) << 14u) + (blockId & 0x1Fu) * 512u +
+                                    static_cast<uint32_t>(cRow[curX & 0x1Fu]);
+                const uint32_t ba = (na >> 1u) & kVramMask8;
+                const uint32_t sh = (na & 1u) * 4u;
+                vram[ba] = static_cast<uint8_t>((vram[ba] & ~(0x0Fu << sh)) | (val << sh));
+                if (++curX >= maxX)
+                {
+                    curX = dsax;
+                    ++curY;
+                    std::tie(pRow, bRow, cRow) = makeT4Row(curY);
+                }
+                ++done;
+            };
+            for (uint32_t p = 0u; p < sizeBytes && done < remaining; ++p)
+            {
+                const uint8_t packed = data[offset++];
+                writeNibble(packed & 0x0Fu);
+                if (done < remaining)
+                    writeNibble((packed >> 4u) & 0x0Fu);
+            }
+            activeTransferState.copiedPixels += done;
+            break;
+        }
+        case GS_PSM_T4HL:
+        case GS_PSM_T4HH:
+        {
+            uint32_t done = 0u;
+            for (uint32_t p = 0u; p < sizeBytes && done < remaining; ++p)
+            {
+                const uint8_t packed = data[offset++];
+                WriteVramPixel(dpsm, dbp, dbw, curX, curY, packed & 0x0Fu);
+                stepXY();
+                ++done;
+                if (done < remaining)
+                {
+                    WriteVramPixel(dpsm, dbp, dbw, curX, curY, (packed >> 4u) & 0x0Fu);
+                    stepXY();
+                    ++done;
+                }
+            }
+            activeTransferState.copiedPixels += done;
+            break;
+        }
+        case GS_PSM_CT24:
+        case GS_PSM_Z24:
+        {
+            const uint32_t pixels = std::min(remaining, sizeBytes / 3u);
+            for (uint32_t p = 0u; p < pixels; ++p)
+            {
+                const uint32_t v = static_cast<uint32_t>(data[offset]) |
+                                   (static_cast<uint32_t>(data[offset + 1u]) << 8u) |
+                                   (static_cast<uint32_t>(data[offset + 2u]) << 16u);
+                offset += 3u;
+                WriteVramPixel(dpsm, dbp, dbw, curX, curY, v);
+                stepXY();
+            }
+            activeTransferState.copiedPixels += pixels;
+            break;
+        }
+        case GS_PSM_T8H:
+        {
+            const uint32_t pixels = std::min(remaining, sizeBytes);
+            for (uint32_t p = 0u; p < pixels; ++p)
+            {
+                GSMem::WriteP8H(vram, dbp, dbw, curX, curY, data[offset++]);
+                stepXY();
+            }
+            activeTransferState.copiedPixels += pixels;
+            break;
+        }
+        default:
+            break;
+        }
+
+        uint32_t startPage = 0u, pages = 1u;
+        calcPageSpan(dbp, dbw, dpsm, dsax + rrw, activeTransfer.trxpos.dsay + rrh, startPage, pages);
+        MarkPagesDirty(startPage, pages);
+        MirrorVramWriteToFramebuffers(dbp, dbw, dpsm, dsax, activeTransfer.trxpos.dsay, rrw, rrh);
+
+        if (activeTransferState.copiedPixels >= activeTransferState.totalPixels)
+        {
+            activeTransferState.direction = 3u;
+            activeTransferState.totalPixels = 0u;
+        }
+        else
+        {
+            activeTransferState.x = curX;
+            activeTransferState.y = curY;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // OpenGL Initialization & Resource Managers (Render Thread)
+    // -------------------------------------------------------------------------
+
+    bool EnsureGlInitialized()
+    {
+        if (glInitialized.load(std::memory_order_acquire))
+            return true;
+        if (!glCreateProgram || !glGenFramebuffers || !glGenVertexArrays)
+            return false;
+
+        const GLuint gsVs = compileShader(GL_VERTEX_SHADER, kGsVertexShader, "gs_vs");
+        const GLuint gsFs = compileShader(GL_FRAGMENT_SHADER, kGsFragmentShader, "gs_fs");
+        if (!gsVs || !gsFs)
+            return false;
+
+        gsProgram = glCreateProgram();
+        glAttachShader(gsProgram, gsVs);
+        glAttachShader(gsProgram, gsFs);
+        if (glBindFragDataLocationIndexed)
+        {
+            glBindFragDataLocationIndexed(gsProgram, 0, 0, "fragColor");
+            glBindFragDataLocationIndexed(gsProgram, 0, 1, "fragAlpha");
+        }
+        glLinkProgram(gsProgram);
+        glDeleteShader(gsVs);
+        glDeleteShader(gsFs);
+
+        GLint linked = 0;
+        glGetProgramiv(gsProgram, GL_LINK_STATUS, &linked);
+        if (!linked)
+        {
+            char log[1024]{};
+            glGetProgramInfoLog(gsProgram, sizeof(log) - 1, nullptr, log);
+            std::fprintf(stderr, "[gs_gl] GS program link error: %s\n", log);
+            return false;
+        }
+
+        locInvFbSize = glGetUniformLocation(gsProgram, "uInvFbSize");
+        locTexIdx = glGetUniformLocation(gsProgram, "uTexIdx");
+        locClut = glGetUniformLocation(gsProgram, "uClut");
+        locTexColor = glGetUniformLocation(gsProgram, "uTexColor");
+        locDateCopy = glGetUniformLocation(gsProgram, "uDateCopy");
+        locTexSize = glGetUniformLocation(gsProgram, "uTexSize");
+        locActualTexSize = glGetUniformLocation(gsProgram, "uActualTexSize");
+        locTme = glGetUniformLocation(gsProgram, "uTme");
+        locFst = glGetUniformLocation(gsProgram, "uFst");
+        locIsPaletted = glGetUniformLocation(gsProgram, "uIsPaletted");
+        locLinearFilter = glGetUniformLocation(gsProgram, "uLinearFilter");
+        locTfx = glGetUniformLocation(gsProgram, "uTfx");
+        locTcc = glGetUniformLocation(gsProgram, "uTcc");
+        locWrapMode = glGetUniformLocation(gsProgram, "uWrapMode");
+        locClampBounds = glGetUniformLocation(gsProgram, "uClampBounds");
+        locFge = glGetUniformLocation(gsProgram, "uFge");
+        locFogColor = glGetUniformLocation(gsProgram, "uFogColor");
+        locAte = glGetUniformLocation(gsProgram, "uAte");
+        locAtst = glGetUniformLocation(gsProgram, "uAtst");
+        locAref = glGetUniformLocation(gsProgram, "uAref");
+        locAteDiscardMode = glGetUniformLocation(gsProgram, "uAteDiscardMode");
+        locFba = glGetUniformLocation(gsProgram, "uFba");
+        locPabe = glGetUniformLocation(gsProgram, "uPabe");
+        locTexaMode = glGetUniformLocation(gsProgram, "uTexaMode");
+        locTexaParams = glGetUniformLocation(gsProgram, "uTexaParams");
+        locDate = glGetUniformLocation(gsProgram, "uDate");
+        locDatm = glGetUniformLocation(gsProgram, "uDatm");
+        locRttScale = glGetUniformLocation(gsProgram, "uRttScale");
+        locShaderBlend = glGetUniformLocation(gsProgram, "uShaderBlend");
+        locAlphaParams = glGetUniformLocation(gsProgram, "uAlphaParams");
+        locAlphaFix = glGetUniformLocation(gsProgram, "uAlphaFix");
+        locFpsmisCt24 = glGetUniformLocation(gsProgram, "uFpsmisCt24");
+        locPreScaleSrcMode = glGetUniformLocation(gsProgram, "uPreScaleSrcMode");
+
+        glUseProgram(gsProgram);
+        glUniform1i(locTexIdx, 0);
+        glUniform1i(locClut, 1);
+        glUniform1i(locTexColor, 2);
+        glUniform1i(locDateCopy, 3);
+        glUniform1i(locRttScale, 1);
+        glUniform1i(locShaderBlend, 0);
+        glUniform1i(locPreScaleSrcMode, 0);
+        if (resScale > 1u || msae_perf::enabled())
+            std::fprintf(stderr, "[gs_gl] resScale=%ux\n", resScale);
+
+        const GLuint pVs = compileShader(GL_VERTEX_SHADER, kPresentVertexShader, "present_vs");
+        const GLuint pFs = compileShader(GL_FRAGMENT_SHADER, kPresentFragmentShader, "present_fs");
+        if (!pVs || !pFs)
+            return false;
+
+        presentProgram = glCreateProgram();
+        glAttachShader(presentProgram, pVs);
+        glAttachShader(presentProgram, pFs);
+        glLinkProgram(presentProgram);
+        glDeleteShader(pVs);
+        glDeleteShader(pFs);
+        glGetProgramiv(presentProgram, GL_LINK_STATUS, &linked);
+        if (!linked)
+            return false;
+
+        pLocCrt1 = glGetUniformLocation(presentProgram, "uCrt1");
+        pLocCrt2 = glGetUniformLocation(presentProgram, "uCrt2");
+        pLocScale1 = glGetUniformLocation(presentProgram, "uScale1");
+        pLocOffset1 = glGetUniformLocation(presentProgram, "uOffset1");
+        pLocScale2 = glGetUniformLocation(presentProgram, "uScale2");
+        pLocOffset2 = glGetUniformLocation(presentProgram, "uOffset2");
+        pLocDualCrt = glGetUniformLocation(presentProgram, "uDualCrt");
+        pLocSlbg = glGetUniformLocation(presentProgram, "uSlbg");
+        pLocMmod = glGetUniformLocation(presentProgram, "uMmod");
+        pLocAlp = glGetUniformLocation(presentProgram, "uAlp");
+        pLocBgColor = glGetUniformLocation(presentProgram, "uBgColor");
+        pLocFieldMode = glGetUniformLocation(presentProgram, "uFieldMode");
+        pLocOddField = glGetUniformLocation(presentProgram, "uOddField");
+        pLocDispHeight = glGetUniformLocation(presentProgram, "uDispHeight");
+
+        glUseProgram(presentProgram);
+        glUniform1i(pLocCrt1, 0);
+        glUniform1i(pLocCrt2, 1);
+
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glGenBuffers(1, &vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        vboPersistentPtr = nullptr;
+        if (glBufferStorage)
+        {
+            const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+            glBufferStorage(GL_ARRAY_BUFFER, kGpuVboBytes, nullptr, flags);
+            vboPersistentPtr = static_cast<uint8_t *>(glMapBufferRange(GL_ARRAY_BUFFER, 0, kGpuVboBytes, flags));
+        }
+        if (!vboPersistentPtr)
+        {
+            glBufferData(GL_ARRAY_BUFFER, kGpuVboBytes, nullptr, GL_STREAM_DRAW);
+        }
+        vboCursor = 0u;
+
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlVertex), reinterpret_cast<void *>(offsetof(GlVertex, x)));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(GlVertex), reinterpret_cast<void *>(offsetof(GlVertex, s)));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GlVertex), reinterpret_cast<void *>(offsetof(GlVertex, r)));
+        glEnableVertexAttribArray(3);
+        glVertexAttribPointer(3, 1, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GlVertex), reinterpret_cast<void *>(offsetof(GlVertex, fog)));
+
+        glGenVertexArrays(1, &emptyVao);
+
+        const uint32_t whitePixel = 0xFFFFFFFFu;
+        glGenTextures(1, &fallbackWhiteTex);
+        glBindTexture(GL_TEXTURE_2D, fallbackWhiteTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &whitePixel);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+        const uint8_t zeroIdx = 0u;
+        glGenTextures(1, &fallbackIdxTex);
+        glBindTexture(GL_TEXTURE_2D, fallbackIdxTex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8UI, 1, 1, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, &zeroIdx);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+        std::array<uint32_t, 256> whiteClut{};
+        whiteClut.fill(0xFFFFFFFFu);
+        glGenTextures(1, &fallbackClutTex);
+        glBindTexture(GL_TEXTURE_2D, fallbackClutTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, whiteClut.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glBindVertexArray(0);
+        glUseProgram(0);
+
+        s_activeGlImpl = this;
+        glInitialized.store(true, std::memory_order_release);
+        return true;
+    }
+
+    // Copy a pixel rectangle out of the VRAM shadow into a live render-target texture.
+    // Draws only ever land in GPU render targets, while the game can also place content
+    // into framebuffer memory directly (`sceGsExecLoadImage` / FMV frames / CPU-written
+    // buffers). Mirroring those writes into the render target keeps a single authoritative
+    // copy per framebuffer, so presentation never has to fall back to a stale VRAM readback.
+    bool UploadVramRectToColorTarget(FboEntry &entry, uint8_t psm, uint32_t basePtrBlock, uint32_t bw,
+                                     uint32_t x0, uint32_t y0, uint32_t w, uint32_t h)
+    {
+        if (entry.colorTex == 0u || !vram || w == 0u || h == 0u)
+            return false;
+        if (entry.width <= x0 || entry.height <= y0)
+            return false;
+        const uint32_t pw = std::min<uint32_t>(w, entry.width - x0);
+        const uint32_t ph = std::min<uint32_t>(h, entry.height - y0);
+        if (pw == 0u || ph == 0u)
+            return false;
+
+        mirrorScratch.resize(static_cast<size_t>(pw) * ph * 4u);
+        uint32_t *dst = reinterpret_cast<uint32_t *>(mirrorScratch.data());
+        const uint32_t effBw = std::max<uint32_t>(bw, 1u);
+        for (uint32_t y = 0u; y < ph; ++y)
+        {
+            for (uint32_t x = 0u; x < pw; ++x)
+            {
+                const uint32_t raw = ReadVramPixel(psm, basePtrBlock, effBw, x0 + x, y0 + y);
+                if (psm == GS_PSM_CT32)
+                    dst[static_cast<size_t>(y) * pw + x] = raw;
+                else if (psm == GS_PSM_CT24)
+                    dst[static_cast<size_t>(y) * pw + x] = raw | 0xFF000000u;
+                else
+                    dst[static_cast<size_t>(y) * pw + x] = Rgba5551ToRgba8888Expanded(static_cast<uint16_t>(raw));
+            }
+        }
+
+        if (resScale <= 1u)
+        {
+            glActiveTexture(GL_TEXTURE4);
+            glBindTexture(GL_TEXTURE_2D, entry.colorTex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(x0), static_cast<GLint>(y0),
+                            static_cast<GLsizei>(pw), static_cast<GLsizei>(ph), GL_RGBA, GL_UNSIGNED_BYTE, dst);
+        }
+        else
+        {
+            if (mirrorUploadTex == 0u || mirrorUploadW < pw || mirrorUploadH < ph)
+            {
+                if (mirrorUploadTex == 0u)
+                    glGenTextures(1, &mirrorUploadTex);
+                mirrorUploadW = std::max(mirrorUploadW, pw);
+                mirrorUploadH = std::max(mirrorUploadH, ph);
+                glActiveTexture(GL_TEXTURE4);
+                glBindTexture(GL_TEXTURE_2D, mirrorUploadTex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(mirrorUploadW), static_cast<GLsizei>(mirrorUploadH),
+                             0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
+            glActiveTexture(GL_TEXTURE4);
+            glBindTexture(GL_TEXTURE_2D, mirrorUploadTex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(pw), static_cast<GLsizei>(ph),
+                            GL_RGBA, GL_UNSIGNED_BYTE, dst);
+
+            if (mirrorReadFbo == 0u)
+                glGenFramebuffers(1, &mirrorReadFbo);
+            if (mirrorDrawFbo == 0u)
+                glGenFramebuffers(1, &mirrorDrawFbo);
+
+            glDisable(GL_SCISSOR_TEST);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, mirrorReadFbo);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mirrorUploadTex, 0);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mirrorDrawFbo);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, entry.colorTex, 0);
+            glBlitFramebuffer(0, 0, static_cast<GLint>(pw), static_cast<GLint>(ph),
+                              static_cast<GLint>(x0 * resScale), static_cast<GLint>(y0 * resScale),
+                              static_cast<GLint>((x0 + pw) * resScale), static_cast<GLint>((y0 + ph) * resScale),
+                              GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+            const bool haveTarget = rtStateCache.initialized && rtStateCache.boundFbo != 0u;
+            glBindFramebuffer(GL_FRAMEBUFFER, haveTarget ? rtStateCache.boundFbo : 0u);
+            if (haveTarget)
+            {
+                glEnable(GL_SCISSOR_TEST);
+                rtStateCache.colorMaskBits = 0x0Fu;
+            }
+            else
+            {
+                rtStateCache.colorMaskBits = 0xFFu;
+            }
+        }
+        ++dgMirrorCalls;
+        dgMirrorPixels += static_cast<uint64_t>(pw) * ph;
+        return true;
+    }
+
+    static uint8_t canonicalColorPsm(uint8_t psm) noexcept
+    {
+        if (psm == GS_PSM_CT24)
+            return GS_PSM_CT32;
+        if (psm == GS_PSM_CT16S)
+            return GS_PSM_CT16;
+        return psm;
+    }
+
+    static bool areColorFormatsCompatible(uint8_t a, uint8_t b) noexcept
+    {
+        return canonicalColorPsm(a) == canonicalColorPsm(b);
+    }
+
+    static bool pageSpansOverlap(uint32_t s1, uint32_t c1, uint32_t s2, uint32_t c2) noexcept
+    {
+        if (c1 >= kPageCount || c2 >= kPageCount)
+            return true;
+        auto segOverlap = [](uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) noexcept -> bool
+        {
+            return a0 < b1 && b0 < a1;
+        };
+        const uint32_t a1 = std::min(s1 + c1, kPageCount);
+        const uint32_t aWrap = (s1 + c1 > kPageCount) ? (s1 + c1 - kPageCount) : 0u;
+        const uint32_t b1 = std::min(s2 + c2, kPageCount);
+        const uint32_t bWrap = (s2 + c2 > kPageCount) ? (s2 + c2 - kPageCount) : 0u;
+        if (segOverlap(s1, a1, s2, b1))
+            return true;
+        if (aWrap > 0u && segOverlap(0u, aWrap, s2, b1))
+            return true;
+        if (bWrap > 0u && segOverlap(s1, a1, 0u, bWrap))
+            return true;
+        return (aWrap > 0u && bWrap > 0u);
+    }
+
+    // Upload the accumulated pending-mirror rect of a color target with a
+    // row-hoisted CT32 unswizzle (the per-pixel ReadVramPixel path costs ~10x).
+    void flushPendingMirror(const FboKey &k, FboEntry &entry)
+    {
+        if (!entry.pendingMirror)
+            return;
+        entry.pendingMirror = false;
+        const uint32_t x0 = entry.pmX0;
+        const uint32_t y0 = entry.pmY0;
+        const uint32_t w = entry.pmX1 > entry.pmX0 ? entry.pmX1 - entry.pmX0 : 0u;
+        const uint32_t h = entry.pmY1 > entry.pmY0 ? entry.pmY1 - entry.pmY0 : 0u;
+        entry.pmX0 = entry.pmY0 = entry.pmX1 = entry.pmY1 = 0u;
+        if (!entry.colorTex || !vram || w == 0u || h == 0u)
+            return;
+        if (entry.width <= x0 || entry.height <= y0)
+            return;
+        const uint32_t pw = std::min<uint32_t>(w, entry.width - x0);
+        const uint32_t ph = std::min<uint32_t>(h, entry.height - y0);
+        if (pw == 0u || ph == 0u)
+            return;
+
+        mirrorScratch.resize(static_cast<size_t>(pw) * ph * 4u);
+        uint32_t *dst = reinterpret_cast<uint32_t *>(mirrorScratch.data());
+        const uint32_t block = framePageBaseToBlock(k.fbp);
+        const uint32_t effBw = std::max<uint32_t>(k.fbw, 1u);
+        const uint32_t blockOff = block & 0x1Fu;
+        for (uint32_t y = 0u; y < ph; ++y)
+        {
+            const uint32_t pageRow = (block >> 5u) + ((y0 + y) >> 5u) * effBw;
+            const uint8_t *blockRow = GSPSMCT32::blockTable32[((y0 + y) >> 3u) & 3u];
+            const uint8_t *colRow = GSPSMCT32::columnTable32[(y0 + y) & 7u];
+            uint32_t *dstRow = dst + static_cast<size_t>(y) * pw;
+            for (uint32_t i = 0u; i < pw; ++i)
+            {
+                const uint32_t x = x0 + i;
+                const uint32_t page = pageRow + (x >> 6u);
+                const uint32_t blockId = blockOff + blockRow[(x >> 3u) & 7u];
+                const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) +
+                                       (blockId & 0x1Fu) * 256u +
+                                       static_cast<uint32_t>(colRow[x & 7u]) * 4u) &
+                                      kVramMask32;
+                std::memcpy(&dstRow[i], vram + addr, 4u);
+            }
+        }
+
+        if (resScale <= 1u)
+        {
+            glActiveTexture(GL_TEXTURE4);
+            glBindTexture(GL_TEXTURE_2D, entry.colorTex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(x0), static_cast<GLint>(y0),
+                            static_cast<GLsizei>(pw), static_cast<GLsizei>(ph), GL_RGBA, GL_UNSIGNED_BYTE, dst);
+        }
+        else
+        {
+            if (mirrorUploadTex == 0u || mirrorUploadW < pw || mirrorUploadH < ph)
+            {
+                if (mirrorUploadTex == 0u)
+                    glGenTextures(1, &mirrorUploadTex);
+                mirrorUploadW = std::max(mirrorUploadW, pw);
+                mirrorUploadH = std::max(mirrorUploadH, ph);
+                glActiveTexture(GL_TEXTURE4);
+                glBindTexture(GL_TEXTURE_2D, mirrorUploadTex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(mirrorUploadW),
+                             static_cast<GLsizei>(mirrorUploadH), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
+            glActiveTexture(GL_TEXTURE4);
+            glBindTexture(GL_TEXTURE_2D, mirrorUploadTex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(pw), static_cast<GLsizei>(ph),
+                            GL_RGBA, GL_UNSIGNED_BYTE, dst);
+
+            if (mirrorReadFbo == 0u)
+                glGenFramebuffers(1, &mirrorReadFbo);
+            if (mirrorDrawFbo == 0u)
+                glGenFramebuffers(1, &mirrorDrawFbo);
+
+            glDisable(GL_SCISSOR_TEST);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, mirrorReadFbo);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mirrorUploadTex, 0);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mirrorDrawFbo);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, entry.colorTex, 0);
+            glBlitFramebuffer(0, 0, static_cast<GLint>(pw), static_cast<GLint>(ph),
+                              static_cast<GLint>(x0 * resScale), static_cast<GLint>(y0 * resScale),
+                              static_cast<GLint>((x0 + pw) * resScale), static_cast<GLint>((y0 + ph) * resScale),
+                              GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+            const bool haveTarget = rtStateCache.initialized && rtStateCache.boundFbo != 0u;
+            glBindFramebuffer(GL_FRAMEBUFFER, haveTarget ? rtStateCache.boundFbo : 0u);
+            if (haveTarget)
+            {
+                glEnable(GL_SCISSOR_TEST);
+                rtStateCache.colorMaskBits = 0x0Fu;
+            }
+            else
+            {
+                rtStateCache.colorMaskBits = 0xFFu;
+            }
+        }
+        ++dgMirrorCalls;
+        dgMirrorPixels += static_cast<uint64_t>(pw) * ph;
+    }
+
+    void resyncFboFromVram(const FboKey &k, FboEntry &entry)
+    {
+        if (entry.pendingMirror)
+            flushPendingMirror(k, entry);
+        if (!entry.needsVramResync)
+            return;
+        const uint32_t pageH = (k.psm == GS_PSM_CT16 || k.psm == GS_PSM_CT16S) ? 64u : 32u;
+        const uint32_t pagesPerRow = std::max<uint32_t>(k.fbw, 1u);
+        const uint32_t basePage = k.fbp & (kPageCount - 1u);
+        const uint32_t totalRows = (entry.height + pageH - 1u) / pageH;
+        const uint32_t basePtrBlock = framePageBaseToBlock(k.fbp);
+
+        uint32_t bandStartRow = UINT32_MAX;
+        uint64_t maxCopiedGen = entry.lastVramWriteGen;
+        auto flushBand = [&](uint32_t endRow)
+        {
+            if (bandStartRow == UINT32_MAX)
+                return;
+            const uint32_t y0 = bandStartRow * pageH;
+            const uint32_t y1 = std::min<uint32_t>(endRow * pageH, entry.height);
+            if (y1 > y0)
+                UploadVramRectToColorTarget(entry, k.psm, basePtrBlock, k.fbw, 0u, y0, entry.width, y1 - y0);
+            bandStartRow = UINT32_MAX;
+        };
+
+        for (uint32_t row = 0u; row < totalRows; ++row)
+        {
+            const uint32_t rowStartPage = (basePage + row * pagesPerRow) & (kPageCount - 1u);
+            const uint64_t rowGen = MaxPageGen(rowStartPage, pagesPerRow);
+            if (rowGen > entry.lastGpuWriteGen && rowGen > entry.lastVramWriteGen)
+            {
+                maxCopiedGen = std::max(maxCopiedGen, rowGen);
+                if (bandStartRow == UINT32_MAX)
+                    bandStartRow = row;
+            }
+            else
+            {
+                flushBand(row);
+            }
+        }
+        flushBand(totalRows);
+        entry.lastVramWriteGen = maxCopiedGen;
+        entry.needsVramResync = false;
+    }
+
+    // Mirror a VRAM write into every live render target that owns the destination region.
+    void MirrorVramWriteToFramebuffers(uint32_t dbp, uint32_t dbw, uint8_t dpsm,
+                                       uint32_t x0, uint32_t y0, uint32_t w, uint32_t h)
+    {
+        if (!glInitialized.load(std::memory_order_relaxed) || fboTargets.empty())
+            return;
+        const uint32_t effBw = std::max<uint32_t>(dbw, 1u);
+        const bool isColorFormat = (dpsm == GS_PSM_CT32 || dpsm == GS_PSM_CT24 || dpsm == GS_PSM_CT16 || dpsm == GS_PSM_CT16S);
+        const bool pageAligned = (dbp & 31u) == 0u;
+        const uint32_t fbp = dbp >> 5u;
+        uint32_t wStart = 0u, wPages = 1u;
+        calcPageSpan(dbp, effBw, dpsm, x0 + w, y0 + h, wStart, wPages);
+
+        for (auto &kv : fboTargets)
+        {
+            if (isColorFormat && pageAligned && kv.first.fbp == fbp && kv.first.fbw == effBw &&
+                areColorFormatsCompatible(kv.first.psm, dpsm))
+            {
+                // FMV fix: CT32 streaming (menu/intro video) accumulates into the
+                // target's pending rect and is uploaded once at the next
+                // bind/sample/present instead of once per tiny transfer.
+                if (dpsm == GS_PSM_CT32 && kv.first.psm == GS_PSM_CT32)
+                {
+                    FboEntry &e = kv.second;
+                    if (!e.pendingMirror)
+                    {
+                        e.pendingMirror = true;
+                        e.pmX0 = x0;
+                        e.pmY0 = y0;
+                        e.pmX1 = x0 + w;
+                        e.pmY1 = y0 + h;
+                    }
+                    else
+                    {
+                        e.pmX0 = std::min(e.pmX0, x0);
+                        e.pmY0 = std::min(e.pmY0, y0);
+                        e.pmX1 = std::max(e.pmX1, x0 + w);
+                        e.pmY1 = std::max(e.pmY1, y0 + h);
+                    }
+                    e.lastVramWriteGen = writeEpoch;
+                    e.needsVramResync = false; // the pending flush carries the content
+                    continue;
+                }
+                resyncFboFromVram(kv.first, kv.second);
+                UploadVramRectToColorTarget(kv.second, dpsm, dbp, effBw, x0, y0, w, h);
+                kv.second.lastVramWriteGen = writeEpoch;
+                continue;
+            }
+            uint32_t fStart = 0u, fPages = 1u;
+            calcPageSpan(framePageBaseToBlock(kv.first.fbp), kv.first.fbw, kv.first.psm,
+                         kv.second.width, kv.second.height, fStart, fPages);
+            if (pageSpansOverlap(wStart, wPages, fStart, fPages))
+                kv.second.needsVramResync = true;
+        }
+    }
+
+    FboEntry &GetOrCreateColorTarget(uint32_t fbp, uint32_t fbw, uint8_t psm, uint32_t neededHeight)
+    {
+        const uint32_t effBw = std::max<uint32_t>(fbw, 1u);
+        const uint8_t canonPsm = canonicalColorPsm(psm);
+        const uint32_t width = std::max<uint32_t>(64u, effBw * 64u);
+        const uint32_t targetH = (neededHeight > 512u) ? 1024u : 512u;
+        const uint32_t scaledW = width * resScale;
+        const uint32_t scaledH = targetH * resScale;
+        const FboKey key{fbp, effBw, canonPsm};
+        FboEntry &entry = fboTargets[key];
+        if (entry.colorTex == 0u || entry.height < targetH)
+        {
+            const GLuint oldTex = entry.colorTex;
+            GLuint newTex = 0u;
+            glGenTextures(1, &newTex);
+            glBindTexture(GL_TEXTURE_2D, newTex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(scaledW), static_cast<GLsizei>(scaledH), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+            // Seed the new render target from the VRAM shadow so content the game already
+            // placed in that framebuffer region survives render-target creation.
+            const uint32_t oldScaledW = entry.scaledWidth;
+            const uint32_t oldScaledH = entry.scaledHeight;
+            entry.colorTex = newTex;
+            entry.width = width;
+            entry.height = targetH;
+            entry.scaledWidth = scaledW;
+            entry.scaledHeight = scaledH;
+            FboEntry seedEntry{};
+            seedEntry.colorTex = newTex;
+            seedEntry.width = width;
+            seedEntry.height = targetH;
+            seedEntry.scaledWidth = scaledW;
+            seedEntry.scaledHeight = scaledH;
+            if (!UploadVramRectToColorTarget(seedEntry, canonPsm, framePageBaseToBlock(fbp), effBw, 0u, 0u, width, targetH))
+            {
+                GLuint clearFbo = 0u;
+                glGenFramebuffers(1, &clearFbo);
+                glBindFramebuffer(GL_FRAMEBUFFER, clearFbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, newTex, 0);
+                glDisable(GL_SCISSOR_TEST);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glDeleteFramebuffers(1, &clearFbo);
+            }
+            entry.lastVramWriteGen = writeEpoch;
+            entry.needsVramResync = false;
+            entry.pendingMirror = false; // the seed above already carried current VRAM
+
+            GLuint tmpFbo = 0u;
+            glGenFramebuffers(1, &tmpFbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, tmpFbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, newTex, 0);
+            glDisable(GL_SCISSOR_TEST);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            if (oldTex != 0u)
+            {
+                GLuint oldFbo = 0u;
+                glGenFramebuffers(1, &oldFbo);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, oldFbo);
+                glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, oldTex, 0);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, tmpFbo);
+                glBlitFramebuffer(0, 0, static_cast<GLint>(oldScaledW), static_cast<GLint>(oldScaledH),
+                                  0, 0, static_cast<GLint>(oldScaledW), static_cast<GLint>(oldScaledH),
+                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                glDeleteFramebuffers(1, &oldFbo);
+                glDeleteTextures(1, &oldTex);
+                fbos.clear();
+            }
+            glDeleteFramebuffers(1, &tmpFbo);
+            rtStateCache.colorMaskBits = 0xFFu;
+        }
+        else if (entry.needsVramResync)
+        {
+            resyncFboFromVram(key, entry);
+        }
+        return entry;
+    }
+
+    GLuint GetOrCreateDepthTarget(uint32_t zbp, uint32_t width, uint32_t height)
+    {
+        const DepthKey key{zbp, width, height};
+        auto it = depthTargets.find(key);
+        if (it != depthTargets.end())
+            return it->second;
+
+        GLuint rbo = 0u;
+        glGenRenderbuffers(1, &rbo);
+        glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+
+        GLuint tmpFbo = 0u;
+        glGenFramebuffers(1, &tmpFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, tmpFbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rbo);
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        glClearDepth(0.0);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glDeleteFramebuffers(1, &tmpFbo);
+        rtStateCache.depthMaskVal = 0xFFu;
+
+        depthTargets.emplace(key, rbo);
+        return rbo;
+    }
+
+    GLuint BindFbo(uint32_t fbp, uint32_t fbw, uint8_t fpsm, uint32_t zbp, uint32_t neededHeight, FboEntry *&outColorTarget)
+    {
+        const uint8_t canonPsm = canonicalColorPsm(fpsm);
+        FboEntry &color = GetOrCreateColorTarget(fbp, fbw, canonPsm, neededHeight);
+        flushPendingMirror(FboKey{fbp, std::max<uint32_t>(fbw, 1u), canonPsm}, color);
+        outColorTarget = &color;
+        const GlFboPairKey pairKey{fbp, std::max<uint32_t>(fbw, 1u), canonPsm, zbp, color.height};
+        auto it = fbos.find(pairKey);
+        GLuint fbo = 0u;
+        if (it != fbos.end())
+        {
+            fbo = it->second;
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        }
+        else
+        {
+            const GLuint rbo = GetOrCreateDepthTarget(zbp, color.scaledWidth, color.scaledHeight);
+            glGenFramebuffers(1, &fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color.colorTex, 0);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rbo);
+            fbos.emplace(pairKey, fbo);
+        }
+        glViewport(0, 0, static_cast<GLsizei>(color.scaledWidth), static_cast<GLsizei>(color.scaledHeight));
+        return fbo;
+    }
+
+    GLuint GetOrUploadClut(const GlDrawKey &k)
+    {
+        const bool fourBit = isFourBitIndexedPsm(k.tpsm);
+        const uint32_t count = fourBit ? 16u : 256u;
+        const bool sixteenBit = k.cpsm == GS_PSM_CT16 || k.cpsm == GS_PSM_CT16S;
+        const uint32_t csaMask = sixteenBit ? 0x1Fu : 0x0Fu;
+        const uint32_t clutBase = (static_cast<uint32_t>(k.csa) & csaMask) << 4u;
+        const bool eightBitCsm1 = !sixteenBit && k.csm == 0u && isEightBitIndexedPsm(k.tpsm);
+        const GSTexaReg texa{k.ta0, k.aem != 0u, k.ta1};
+
+        auto clutIndexOf = [&](uint32_t srcIdx) -> uint32_t
+        {
+            if (eightBitCsm1)
+            {
+                const uint32_t block = std::min((srcIdx & 0xF0u) + clutBase, 240u);
+                return block + (srcIdx & 0x0Fu);
+            }
+            return (clutBase + srcIdx) & (sixteenBit ? 0x1FFu : 0x0FFu);
+        };
+
+        // Key the cache on the CLUT content actually consumed by this draw. Keying on a
+        // global "a CLUT load happened" generation invalidated every cached palette on
+        // every load, which forced one 256x1 re-upload per draw.
+        uint64_t contentHash = 0xcbf29ce484222325ull;
+        for (uint32_t i = 0u; i < count; ++i)
+        {
+            const uint32_t srcIdx = fourBit ? (i & 0x0Fu) : i;
+            const uint32_t clutIndex = clutIndexOf(srcIdx);
+            const uint32_t lo = clut[clutIndex];
+            contentHash = (contentHash ^ lo) * 0x100000001b3ull;
+            if (!sixteenBit)
+                contentHash = (contentHash ^ clut[clutIndex + 256u]) * 0x100000001b3ull;
+        }
+
+        const ClutKey ckey{contentHash, k.cpsm, k.csm, k.csa, fourBit ? 1u : 0u, k.ta0, k.ta1, k.aem};
+        auto idxIt = clutCacheIndex.find(ckey);
+        if (idxIt != clutCacheIndex.end())
+        {
+            auto &e = clutCache[idxIt->second];
+            e.lastUsedSeq = ++clutLruSeq;
+            return e.glTex;
+        }
+
+        std::array<uint32_t, 256> decoded{};
+
+        for (uint32_t i = 0u; i < count; ++i)
+        {
+            const uint32_t srcIdx = fourBit ? (i & 0x0Fu) : i;
+            const uint32_t clutIndex = clutIndexOf(srcIdx);
+            uint32_t rgba = 0xFFFF00FFu;
+            switch (k.cpsm)
+            {
+            case GS_PSM_CT32:
+            {
+                const uint32_t raw = static_cast<uint32_t>(clut[clutIndex]) | (static_cast<uint32_t>(clut[clutIndex + 256u]) << 16u);
+                rgba = applyTexa(texa, k.cpsm, raw);
+                break;
+            }
+            case GS_PSM_CT24:
+            {
+                const uint32_t raw = static_cast<uint32_t>(clut[clutIndex]) | (static_cast<uint32_t>(clut[clutIndex + 256u]) << 16u);
+                rgba = applyTexa(texa, k.cpsm, raw & 0x00FFFFFFu);
+                break;
+            }
+            case GS_PSM_CT16:
+            case GS_PSM_CT16S:
+                rgba = applyTexa(texa, k.cpsm, Rgba5551ToRgba8888(clut[clutIndex]));
+                break;
+            default:
+                break;
+            }
+            decoded[i] = rgba;
+        }
+
+        GLuint tex = 0u;
+        glActiveTexture(GL_TEXTURE4);
+        if (clutCache.size() >= 512u)
+        {
+            auto oldest = std::min_element(clutCache.begin(), clutCache.end(),
+                                           [](const ClutCacheEntry &a, const ClutCacheEntry &b)
+                                           { return a.lastUsedSeq < b.lastUsedSeq; });
+            const size_t slotIdx = static_cast<size_t>(oldest - clutCache.begin());
+            clutCacheIndex.erase(oldest->key);
+            tex = oldest->glTex;
+            oldest->key = ckey;
+            oldest->lastUsedSeq = ++clutLruSeq;
+            clutCacheIndex.emplace(ckey, slotIdx);
+        }
+        else
+        {
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            const size_t slotIdx = clutCache.size();
+            clutCache.push_back({ckey, tex, ++clutLruSeq});
+            clutCacheIndex.emplace(ckey, slotIdx);
+        }
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, decoded.data());
+        ++dgClutUploadCalls;
+        return tex;
+    }
+
+    GLuint GetOrUploadTexture(const GlDrawKey &k, bool &outIsPaletted, uint32_t &outActualW, uint32_t &outActualH, bool &outIsRtt)
+    {
+        outIsRtt = false;
+        const bool paletted = isIndexedPsm(k.tpsm);
+        outIsPaletted = paletted;
+
+        uint32_t startPage = 0u, pages = 1u;
+        calcPageSpan(k.tbp0, k.tbw, k.tpsm, k.texW, k.texH, startPage, pages);
+        const uint64_t dirtyGen = MaxPageGen(startPage, pages);
+
+        // If sampling a non-paletted color texture that was rendered to an FBO on the GPU, bind the FBO texture directly!
+        if (!paletted && (k.tbp0 & 31u) == 0u &&
+            (k.tpsm == GS_PSM_CT32 || k.tpsm == GS_PSM_CT24 || k.tpsm == GS_PSM_CT16 || k.tpsm == GS_PSM_CT16S))
+        {
+            const uint32_t fbp = k.tbp0 >> 5u;
+            const uint32_t effTbw = std::max<uint32_t>(k.tbw, 1u);
+            FboEntry *bestFbo = nullptr;
+            uint64_t bestGen = 0ull;
+            for (auto &kv : fboTargets)
+            {
+                if (kv.first.fbp != fbp || kv.first.fbw != effTbw ||
+                    !areColorFormatsCompatible(kv.first.psm, k.tpsm))
+                    continue;
+                if (kv.second.lastGpuWriteGen == 0ull)
+                    continue;
+                if (kv.second.needsVramResync)
+                    resyncFboFromVram(kv.first, kv.second);
+                const uint64_t freshGen = std::max(kv.second.lastGpuWriteGen, kv.second.lastVramWriteGen);
+                if (freshGen >= dirtyGen && kv.second.lastGpuWriteGen > bestGen)
+                {
+                    bestGen = kv.second.lastGpuWriteGen;
+                    bestFbo = &kv.second;
+                }
+            }
+            if (bestFbo && bestGen > 0ull)
+            {
+                outActualW = bestFbo->scaledWidth;
+                outActualH = bestFbo->scaledHeight;
+                outIsRtt = true;
+                return bestFbo->colorTex;
+            }
+        }
+
+        const TexCacheKey tkey{k.tbp0, k.tbw, k.tpsm, k.texW, k.texH};
+        TexCacheEntry &entry = texCache[tkey];
+        const bool needCreate = (entry.glTex == 0u || entry.isPaletted != paletted || entry.width != k.texW || entry.height != k.texH);
+        const bool needUpload = needCreate || entry.uploadedGen < dirtyGen;
+
+        outActualW = k.texW;
+        outActualH = k.texH;
+
+        // A dirty page is only a hint that this region *may* have changed. Verify the page
+        // contents before paying for a re-decode + upload: streaming VRAM traffic dirties the
+        // same pages far more often than it changes the pixels a given texture samples, and
+        // duplicate uploads dominated RenderThread time.
+        if (needUpload && !needCreate && !entry.pageHashes.empty() && entry.pageHashes.size() == pages)
+        {
+            bool changed = false;
+            for (uint32_t i = 0u; i < pages; ++i)
+            {
+                if (PageContentHash(startPage + i) != entry.pageHashes[i])
+                {
+                    changed = true;
+                    break;
+                }
+            }
+            if (!changed)
+            {
+                entry.uploadedGen = writeEpoch;
+                return entry.glTex;
+            }
+        }
+
+        if (!needUpload)
+            return entry.glTex;
+
+        const bool perfOn = msae_perf::enabled();
+        const auto t0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        ++rtTexMisses;
+
+        glActiveTexture(GL_TEXTURE4);
+        if (needCreate)
+        {
+            if (entry.glTex != 0u)
+                glDeleteTextures(1, &entry.glTex);
+            glGenTextures(1, &entry.glTex);
+            glBindTexture(GL_TEXTURE_2D, entry.glTex);
+            if (paletted)
+            {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_R8UI, k.texW, k.texH, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nullptr);
+            }
+            else
+            {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, k.texW, k.texH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            }
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            entry.width = k.texW;
+            entry.height = k.texH;
+            entry.isPaletted = paletted;
+        }
+        else
+        {
+            glBindTexture(GL_TEXTURE_2D, entry.glTex);
+        }
+
+        if (vram)
+        {
+            const uint32_t w = k.texW;
+            const uint32_t h = k.texH;
+            const uint32_t bw = k.tbw;
+            const uint32_t tbp0 = k.tbp0;
+
+            if (paletted)
+            {
+                texScratch.resize(static_cast<size_t>(w) * h);
+                uint8_t *dst = texScratch.data();
+                if (k.tpsm == GS_PSM_T8)
+                {
+                    const uint32_t pagesPerRow = std::max<uint32_t>(1u, bw >> 1u);
+                    for (uint32_t y = 0u; y < h; ++y)
+                    {
+                        const uint32_t pageRow = (tbp0 >> 5u) + (y >> 6u) * pagesPerRow;
+                        const uint32_t blockOff = tbp0 & 0x1Fu;
+                        const uint8_t *blockRow = GSPSMT8::blockTable8[(y >> 4u) & 3u];
+                        const uint8_t *colRow = GSPSMT8::columnTable8[y & 0x0Fu];
+                        for (uint32_t x = 0u; x < w; ++x)
+                        {
+                            const uint32_t page = pageRow + (x >> 7u);
+                            const uint32_t blockId = blockOff + blockRow[(x >> 4u) & 7u];
+                            const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) + (blockId & 0x1Fu) * 256u +
+                                                   static_cast<uint32_t>(colRow[x & 0x0Fu])) &
+                                                  kVramMask8;
+                            dst[y * w + x] = vram[addr];
+                        }
+                    }
+                }
+                else if (k.tpsm == GS_PSM_T4)
+                {
+                    const uint32_t pagesPerRow = std::max<uint32_t>(1u, bw >> 1u);
+                    for (uint32_t y = 0u; y < h; ++y)
+                    {
+                        const uint32_t pageRow = (tbp0 >> 5u) + (y >> 7u) * pagesPerRow;
+                        const uint32_t blockOff = tbp0 & 0x1Fu;
+                        const uint8_t *blockRow = GSPSMT4::blockTable4[(y >> 4u) & 7u];
+                        const uint16_t *colRow = GSPSMT4::columnTable4[y & 0x0Fu];
+                        for (uint32_t x = 0u; x < w; ++x)
+                        {
+                            const uint32_t page = pageRow + (x >> 7u);
+                            const uint32_t blockId = blockOff + blockRow[(x >> 5u) & 3u];
+                            const uint32_t nibbleAddr = (page << 14u) + ((blockId >> 5u) << 14u) + (blockId & 0x1Fu) * 512u +
+                                                        static_cast<uint32_t>(colRow[x & 0x1Fu]);
+                            const uint8_t packed = vram[(nibbleAddr >> 1u) & kVramMask8];
+                            dst[y * w + x] = static_cast<uint8_t>((packed >> ((nibbleAddr & 1u) * 4u)) & 0x0Fu);
+                        }
+                    }
+                }
+                else
+                {
+                    for (uint32_t y = 0u; y < h; ++y)
+                        for (uint32_t x = 0u; x < w; ++x)
+                            dst[y * w + x] = static_cast<uint8_t>(ReadVramPixel(k.tpsm, tbp0, bw, x, y));
+                }
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED_INTEGER, GL_UNSIGNED_BYTE, dst);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                ++dgTexUploadCalls;
+            }
+            else
+            {
+                texScratch.resize(static_cast<size_t>(w) * h * 4u);
+                uint32_t *dst = reinterpret_cast<uint32_t *>(texScratch.data());
+                if (k.tpsm == GS_PSM_CT32 || k.tpsm == GS_PSM_CT24)
+                {
+                    for (uint32_t y = 0u; y < h; ++y)
+                    {
+                        const uint32_t pageRow = (tbp0 >> 5u) + (y >> 5u) * bw;
+                        const uint32_t blockOff = tbp0 & 0x1Fu;
+                        const uint8_t *blockRow = GSPSMCT32::blockTable32[(y >> 3u) & 3u];
+                        const uint8_t *colRow = GSPSMCT32::columnTable32[y & 7u];
+                        for (uint32_t x = 0u; x < w; ++x)
+                        {
+                            const uint32_t page = pageRow + (x >> 6u);
+                            const uint32_t blockId = blockOff + blockRow[(x >> 3u) & 7u];
+                            const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) + (blockId & 0x1Fu) * 256u +
+                                                   static_cast<uint32_t>(colRow[x & 7u]) * 4u) &
+                                                  kVramMask32;
+                            uint32_t px;
+                            std::memcpy(&px, vram + addr, 4u);
+                            if (k.tpsm == GS_PSM_CT24)
+                                px &= 0x00FFFFFFu;
+                            dst[y * w + x] = px;
+                        }
+                    }
+                }
+                else if (k.tpsm == GS_PSM_CT16 || k.tpsm == GS_PSM_CT16S)
+                {
+                    const auto &bTable = (k.tpsm == GS_PSM_CT16S) ? GSPSMCT16::blockTable16S : GSPSMCT16::blockTable16;
+                    for (uint32_t y = 0u; y < h; ++y)
+                    {
+                        const uint32_t pageRow = (tbp0 >> 5u) + (y >> 6u) * bw;
+                        const uint32_t blockOff = tbp0 & 0x1Fu;
+                        const uint32_t colOff = ((y >> 1u) & 3u) * 64u;
+                        const uint8_t *blockRow = bTable[(y >> 3u) & 7u];
+                        const uint8_t *colRow = GSPSMCT16::columnTable16[y & 1u];
+                        for (uint32_t x = 0u; x < w; ++x)
+                        {
+                            const uint32_t page = pageRow + (x >> 6u);
+                            const uint32_t blockId = blockOff + blockRow[(x >> 4u) & 3u];
+                            const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) + (blockId & 0x1Fu) * 256u +
+                                                   colOff + static_cast<uint32_t>(colRow[x & 0x0Fu]) * 2u) &
+                                                  kVramMask16;
+                            uint16_t raw;
+                            std::memcpy(&raw, vram + addr, 2u);
+                            dst[y * w + x] = Rgba5551ToRgba8888(raw);
+                        }
+                    }
+                }
+                else
+                {
+                    for (uint32_t y = 0u; y < h; ++y)
+                        for (uint32_t x = 0u; x < w; ++x)
+                            dst[y * w + x] = ReadVramPixel(k.tpsm, tbp0, bw, x, y);
+                }
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+                ++dgTexUploadCalls;
+            }
+        }
+        entry.uploadedGen = writeEpoch;
+        entry.pageStart = startPage;
+        entry.pageHashes.resize(pages);
+        for (uint32_t i = 0u; i < pages; ++i)
+            entry.pageHashes[i] = PageContentHash(startPage + i);
+        if (perfOn)
+            rtTexUpNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        return entry.glTex;
+    }
+
+    static int getPreScaleSrcMode(uint8_t abe, uint64_t alpha, uint8_t pabe) noexcept
+    {
+        if (abe == 0u || pabe != 0u)
+            return 0;
+        const uint8_t a = static_cast<uint8_t>(alpha & 0x3u);
+        const uint8_t b = static_cast<uint8_t>((alpha >> 2u) & 0x3u);
+        const uint8_t c = static_cast<uint8_t>((alpha >> 4u) & 0x3u);
+        const uint8_t d = static_cast<uint8_t>((alpha >> 6u) & 0x3u);
+        if ((a == 0u && b == 2u && (d == 1u || d == 2u)) ||
+            (a == 2u && b == 0u && d == 1u))
+        {
+            if (c == 0u) return 1;
+            if (c == 2u) return 2;
+        }
+        return 0;
+    }
+
+    static bool isHardwareBlendSupported(uint8_t abe, uint64_t alpha, uint8_t pabe) noexcept
+    {
+        if (abe == 0u)
+            return true;
+        const uint8_t a = static_cast<uint8_t>(alpha & 0x3u);
+        const uint8_t b = static_cast<uint8_t>((alpha >> 2u) & 0x3u);
+        const uint8_t c = static_cast<uint8_t>((alpha >> 4u) & 0x3u);
+        const uint8_t d = static_cast<uint8_t>((alpha >> 6u) & 0x3u);
+        const uint8_t fix = static_cast<uint8_t>((alpha >> 32u) & 0xFFu);
+
+        if (c == 1u) // Destination alpha scales by Ad / 128 (cannot use GL_DST_ALPHA = Ad / 255)
+            return false;
+        if (c == 2u && fix > 128u && getPreScaleSrcMode(abe, alpha, pabe) == 0)
+            return false;
+        if (pabe != 0u && !(a == 0u && b == 1u && c == 0u && d == 1u))
+            return false;
+
+        if (a == b)
+            return true;
+        return (a == 0u && b == 1u && d == 1u) ||
+               (a == 0u && b == 2u && d == 1u) ||
+               (a == 0u && b == 2u && d == 2u) ||
+               (a == 2u && b == 0u && d == 1u) ||
+               (a == 1u && b == 0u && d == 2u) ||
+               (a == 0u && b == 1u && d == 2u) ||
+               (a == 1u && b == 2u && d == 0u) ||
+               (a == 1u && b == 2u && d == 2u) ||
+               (a == 2u && b == 1u && d == 1u) ||
+               (a == 1u && b == 0u && d == 0u) ||
+               (a == 2u && b == 0u && d == 0u) ||
+               (a == 2u && b == 1u && d == 0u) ||
+               (a == 2u && b == 0u && d == 2u) ||
+               (a == 2u && b == 1u && d == 2u);
+    }
+
+    void ApplyBlendState(const GlDrawKey &k)
+    {
+        if (k.abe == 0u)
+        {
+            glDisable(GL_BLEND);
+            return;
+        }
+        glEnable(GL_BLEND);
+        const uint8_t a = static_cast<uint8_t>(k.alpha & 0x3u);
+        const uint8_t b = static_cast<uint8_t>((k.alpha >> 2u) & 0x3u);
+        const uint8_t c = static_cast<uint8_t>((k.alpha >> 4u) & 0x3u);
+        const uint8_t d = static_cast<uint8_t>((k.alpha >> 6u) & 0x3u);
+        const uint8_t fix = static_cast<uint8_t>((k.alpha >> 32u) & 0xFFu);
+
+        GLenum cSrc = GL_ONE;
+        GLenum cOneMinus = GL_ZERO;
+        if (getPreScaleSrcMode(k.abe, k.alpha, k.pabe) != 0)
+        {
+            cSrc = GL_ONE;
+            cOneMinus = GL_ZERO;
+        }
+        else if (c == 0u)
+        {
+            cSrc = GL_SRC1_ALPHA;
+            cOneMinus = GL_ONE_MINUS_SRC1_ALPHA;
+        }
+        else if (c == 1u)
+        {
+            cSrc = GL_DST_ALPHA;
+            cOneMinus = GL_ONE_MINUS_DST_ALPHA;
+        }
+        else
+        {
+            const float fixF = std::clamp(static_cast<float>(fix) / 128.0f, 0.0f, 1.0f);
+            glBlendColor(fixF, fixF, fixF, fixF);
+            cSrc = GL_CONSTANT_ALPHA;
+            cOneMinus = GL_ONE_MINUS_CONSTANT_ALPHA;
+        }
+
+        GLenum eq = GL_FUNC_ADD;
+        GLenum srcFactor = GL_ONE;
+        GLenum dstFactor = GL_ZERO;
+
+        if (a == b)
+        {
+            eq = GL_FUNC_ADD;
+            srcFactor = (d == 0u) ? GL_ONE : GL_ZERO;
+            dstFactor = (d == 1u) ? GL_ONE : GL_ZERO;
+        }
+        else if (a == 0u && b == 1u && d == 1u) // (Cs - Cd) * C + Cd
+        {
+            eq = GL_FUNC_ADD;
+            srcFactor = cSrc;
+            dstFactor = cOneMinus;
+        }
+        else if (a == 0u && b == 2u && d == 1u) // Cs * C + Cd
+        {
+            eq = GL_FUNC_ADD;
+            srcFactor = cSrc;
+            dstFactor = GL_ONE;
+        }
+        else if (a == 0u && b == 2u && d == 2u) // Cs * C
+        {
+            eq = GL_FUNC_ADD;
+            srcFactor = cSrc;
+            dstFactor = GL_ZERO;
+        }
+        else if (a == 2u && b == 0u && d == 1u) // Cd - Cs * C
+        {
+            eq = GL_FUNC_REVERSE_SUBTRACT;
+            srcFactor = cSrc;
+            dstFactor = GL_ONE;
+        }
+        else if (a == 1u && b == 0u && d == 2u) // (Cd - Cs) * C
+        {
+            eq = GL_FUNC_REVERSE_SUBTRACT;
+            srcFactor = cSrc;
+            dstFactor = cSrc;
+        }
+        else if (a == 0u && b == 1u && d == 2u) // (Cs - Cd) * C
+        {
+            eq = GL_FUNC_SUBTRACT;
+            srcFactor = cSrc;
+            dstFactor = cSrc;
+        }
+        else if (a == 1u && b == 2u && d == 0u) // Cd * C + Cs
+        {
+            eq = GL_FUNC_ADD;
+            srcFactor = GL_ONE;
+            dstFactor = cSrc;
+        }
+        else if (a == 1u && b == 2u && d == 2u) // Cd * C
+        {
+            eq = GL_FUNC_ADD;
+            srcFactor = GL_ZERO;
+            dstFactor = cSrc;
+        }
+        else if (a == 2u && b == 1u && d == 1u) // Cd * (1 - C)
+        {
+            eq = GL_FUNC_ADD;
+            srcFactor = GL_ZERO;
+            dstFactor = cOneMinus;
+        }
+        else if (a == 1u && b == 0u && d == 0u) // (Cd - Cs) * C + Cs = Cs * (1 - C) + Cd * C
+        {
+            eq = GL_FUNC_ADD;
+            srcFactor = cOneMinus;
+            dstFactor = cSrc;
+        }
+        else if (a == 2u && b == 0u && d == 0u) // -Cs * C + Cs = Cs * (1 - C)
+        {
+            eq = GL_FUNC_ADD;
+            srcFactor = cOneMinus;
+            dstFactor = GL_ZERO;
+        }
+        else if (a == 2u && b == 1u && d == 0u) // -Cd * C + Cs = Cs - Cd * C
+        {
+            eq = GL_FUNC_SUBTRACT;
+            srcFactor = GL_ONE;
+            dstFactor = cSrc;
+        }
+        else if (a == 2u && (b == 0u || b == 1u) && d == 2u) // -(Cs|Cd) * C <= 0 -> clamped to 0
+        {
+            eq = GL_FUNC_ADD;
+            srcFactor = GL_ZERO;
+            dstFactor = GL_ZERO;
+        }
+        else
+        {
+            eq = GL_FUNC_ADD;
+            srcFactor = cSrc;
+            dstFactor = cOneMinus;
+        }
+
+        glBlendEquationSeparate(eq, GL_FUNC_ADD);
+        glBlendFuncSeparate(srcFactor, dstFactor, GL_ONE, GL_ZERO);
+    }
+
+    void EnsurePipelineBound(RtStateCache &sc)
+    {
+        if (!sc.initialized)
+        {
+            glBindVertexArray(vao);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            glUseProgram(gsProgram);
+            glDisable(GL_CULL_FACE);
+            glEnable(GL_SCISSOR_TEST);
+            glEnable(GL_DEPTH_TEST);
+            sc.initialized = true;
+        }
+    }
+
+    void ExecuteDrawPreloaded(const GlDrawKey &k, GLint firstVtx, uint32_t vtxCount, RtStateCache &sc)
+    {
+        static thread_local const bool s_blendAuditOn = msae_perf::enabled();
+        const uint8_t ate = static_cast<uint8_t>(k.test & 0x1u);
+        const uint8_t atst = static_cast<uint8_t>((k.test >> 1u) & 0x7u);
+        const uint8_t aref = static_cast<uint8_t>((k.test >> 4u) & 0xFFu);
+        const uint8_t afail = static_cast<uint8_t>((k.test >> 12u) & 0x3u);
+
+        if (ate && atst == 0u && afail == 0u)
+        {
+            ++dgSkipAte;
+            return;
+        }
+
+        const uint32_t neededH = std::max<uint32_t>(512u, static_cast<uint32_t>(k.scY1) + 1u);
+        const auto tFbo0 = s_blendAuditOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (!sc.colorTarget || sc.fbp != k.fbp || sc.fbw != k.fbw || sc.fpsm != k.fpsm || sc.zbp != k.zbp || sc.fbH < neededH)
+        {
+            FboEntry *colorTarget = nullptr;
+            const GLuint fbo = BindFbo(k.fbp, k.fbw, k.fpsm, k.zbp, neededH, colorTarget);
+            sc.boundFbo = fbo;
+            sc.colorTarget = colorTarget;
+            sc.fbp = k.fbp;
+            sc.fbw = k.fbw;
+            sc.fpsm = k.fpsm;
+            sc.zbp = k.zbp;
+            sc.fbW = colorTarget->width;
+            sc.fbH = colorTarget->height;
+            sc.initialized = false; // BindFbo might create a new target using temp FBO
+            EnsurePipelineBound(sc);
+            glUniform2f(locInvFbSize, 1.0f / static_cast<float>(sc.fbW), 1.0f / static_cast<float>(sc.fbH));
+            if (s_blendAuditOn)
+                ++rtFboBinds;
+        }
+        else
+        {
+            EnsurePipelineBound(sc);
+        }
+        if (s_blendAuditOn)
+            rtFboBindNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                    std::chrono::steady_clock::now() - tFbo0)
+                                                    .count());
+        sc.colorTarget->lastGpuWriteGen = ++writeEpoch;
+        if (k.fbw >= 8u)
+            lastWrittenMainFbp = k.fbp;
+
+        const uint8_t date = static_cast<uint8_t>((k.test >> 14u) & 0x1u);
+        const uint8_t datm = static_cast<uint8_t>((k.test >> 15u) & 0x1u);
+        const bool needDateTex = (date != 0u) && (k.fpsm == GS_PSM_CT32 || k.fpsm == GS_PSM_CT16 || k.fpsm == GS_PSM_CT16S);
+        const bool useShaderBlend = (k.abe != 0u) && !isHardwareBlendSupported(k.abe, k.alpha, k.pabe);
+        if (s_blendAuditOn)
+        {
+            if (needDateTex)
+                ++rtDateCopyDraws;
+            if (useShaderBlend)
+                ++rtShaderBlendDraws;
+            const uint8_t ba = static_cast<uint8_t>(k.alpha & 0x3u);
+            const uint8_t bb = static_cast<uint8_t>((k.alpha >> 2u) & 0x3u);
+            const uint8_t bc = static_cast<uint8_t>((k.alpha >> 4u) & 0x3u);
+            const uint8_t bd = static_cast<uint8_t>((k.alpha >> 6u) & 0x3u);
+            if (needDateTex || useShaderBlend)
+            {
+                const uint32_t idx = (date & 1u) | ((datm & 1u) << 1u) | (ba << 3u) | (bb << 5u) |
+                                     (bc << 7u) | (bd << 9u) | ((k.pabe & 1u) << 11u);
+                if (idx < 32u)
+                    ++rtBlendHistogram[idx];
+            }
+        }
+        if (needDateTex || useShaderBlend)
+        {
+            const auto tCopy0 = s_blendAuditOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const uint32_t copyW = sc.fbW * resScale;
+            const uint32_t copyH = sc.fbH * resScale;
+            glActiveTexture(GL_TEXTURE3);
+            if (dateCopyTex == 0u || dateCopyW != copyW || dateCopyH != copyH)
+            {
+                if (dateCopyTex != 0u)
+                    glDeleteTextures(1, &dateCopyTex);
+                glGenTextures(1, &dateCopyTex);
+                glBindTexture(GL_TEXTURE_2D, dateCopyTex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, copyW, copyH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                dateCopyW = copyW;
+                dateCopyH = copyH;
+            }
+            glBindTexture(GL_TEXTURE_2D, dateCopyTex);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, copyW, copyH);
+            if (s_blendAuditOn)
+                rtDateCopyNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                        std::chrono::steady_clock::now() - tCopy0)
+                                                        .count());
+        }
+
+        const int sx0 = std::max<int>(0, static_cast<int>(k.scX0));
+        const int sy0 = std::max<int>(0, static_cast<int>(k.scY0));
+        const int sx1 = std::min<int>(static_cast<int>(sc.fbW) - 1, static_cast<int>(k.scX1));
+        const int sy1 = std::min<int>(static_cast<int>(sc.fbH) - 1, static_cast<int>(k.scY1));
+        if (sx1 < sx0 || sy1 < sy0)
+        {
+            ++dgSkipScissor;
+            return;
+        }
+        if (sc.sx0 != sx0 || sc.sy0 != sy0 || sc.sx1 != sx1 || sc.sy1 != sy1)
+        {
+            const int rs = static_cast<int>(resScale);
+            glScissor(sx0 * rs, sy0 * rs, (sx1 - sx0 + 1) * rs, (sy1 - sy0 + 1) * rs);
+            sc.sx0 = sx0; sc.sy0 = sy0; sc.sx1 = sx1; sc.sy1 = sy1;
+        }
+
+        const uint8_t ztst = static_cast<uint8_t>((k.test >> 17u) & 0x3u);
+        if (sc.ztst != ztst)
+        {
+            static constexpr GLenum kDepthFuncs[4] = {GL_NEVER, GL_ALWAYS, GL_GEQUAL, GL_GREATER};
+            glDepthFunc(kDepthFuncs[ztst & 3u]);
+            sc.ztst = ztst;
+        }
+
+        bool wR = (k.fbmsk & 0x000000FFu) == 0u;
+        bool wG = (k.fbmsk & 0x0000FF00u) == 0u;
+        bool wB = (k.fbmsk & 0x00FF0000u) == 0u;
+        bool wA = (k.fpsm != GS_PSM_CT24) && ((k.fbmsk & 0xFF000000u) == 0u);
+        bool zWrite = (k.zmask == 0u);
+        if (ate && atst == 0u)
+        {
+            if (afail == 1u) zWrite = false;
+            else if (afail == 2u) wR = wG = wB = wA = false;
+            else if (afail == 3u) { zWrite = false; if (k.fpsm == GS_PSM_CT32) wA = false; }
+        }
+
+        bool isPaletted = false;
+        uint32_t actualW = k.texW;
+        uint32_t actualH = k.texH;
+        bool isRtt = false;
+        GLuint boundTex = fallbackWhiteTex;
+        GLuint boundClut = fallbackClutTex;
+        const auto tTex0 = s_blendAuditOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (k.tme)
+        {
+            boundTex = GetOrUploadTexture(k, isPaletted, actualW, actualH, isRtt);
+            if (isPaletted)
+                boundClut = GetOrUploadClut(k);
+        }
+        if (s_blendAuditOn)
+        {
+            rtTexBindNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                     std::chrono::steady_clock::now() - tTex0)
+                                                     .count());
+            if (k.tme)
+                ++rtTexBinds;
+        }
+
+        const GLuint wantT0 = (k.tme && isPaletted) ? boundTex : fallbackIdxTex;
+        const GLuint wantT1 = boundClut;
+        const GLuint wantT2 = (k.tme && !isPaletted) ? boundTex : fallbackWhiteTex;
+        if (sc.tex0 != wantT0)
+        {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, wantT0);
+            sc.tex0 = wantT0;
+        }
+        if (sc.tex1 != wantT1)
+        {
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, wantT1);
+            sc.tex1 = wantT1;
+        }
+        if (sc.tex2 != wantT2)
+        {
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, wantT2);
+            sc.tex2 = wantT2;
+        }
+
+        int texaMode = 0;
+        if (!isPaletted && k.tme)
+        {
+            if (k.tpsm == GS_PSM_CT24) texaMode = 1;
+            else if (k.tpsm == GS_PSM_CT16 || k.tpsm == GS_PSM_CT16S) texaMode = 2;
+        }
+
+        const int rttScaleVal = isRtt ? static_cast<int>(resScale) : 1;
+        const int sbVal = useShaderBlend ? 1 : 0;
+        const int preScaleMode = getPreScaleSrcMode(k.abe, k.alpha, k.pabe);
+        const int alphaA = static_cast<int>(k.alpha & 0x3u);
+        const int alphaB = static_cast<int>((k.alpha >> 2u) & 0x3u);
+        const int alphaC = static_cast<int>((k.alpha >> 4u) & 0x3u);
+        const int alphaD = static_cast<int>((k.alpha >> 6u) & 0x3u);
+        const int alphaFix = static_cast<int>((k.alpha >> 32u) & 0xFFu);
+        const int fpsmisCt24 = (k.fpsm == GS_PSM_CT24) ? 1 : 0;
+
+        const bool wasUniformsValid = sc.uniformsValid;
+        if (!sc.uniformsValid)
+        {
+            glUniform2f(locInvFbSize, 1.0f / static_cast<float>(sc.fbW), 1.0f / static_cast<float>(sc.fbH));
+            glUniform2i(locTexSize, static_cast<int>(k.texW), static_cast<int>(k.texH));
+            glUniform2i(locActualTexSize, static_cast<int>(actualW), static_cast<int>(actualH));
+            glUniform1i(locTme, k.tme);
+            glUniform1i(locFst, k.fst);
+            glUniform1i(locIsPaletted, isPaletted ? 1 : 0);
+            glUniform1i(locLinearFilter, k.linearFilter);
+            glUniform1i(locTfx, k.tfx);
+            glUniform1i(locTcc, k.tcc);
+            glUniform2i(locWrapMode, static_cast<int>(k.clamp & 0x3u), static_cast<int>((k.clamp >> 2u) & 0x3u));
+            glUniform4i(locClampBounds,
+                        static_cast<int>((k.clamp >> 4u) & 0x3FFu),
+                        static_cast<int>((k.clamp >> 14u) & 0x3FFu),
+                        static_cast<int>((k.clamp >> 24u) & 0x3FFu),
+                        static_cast<int>((k.clamp >> 34u) & 0x3FFu));
+            glUniform1i(locFge, k.fge);
+            glUniform3f(locFogColor, k.fogR / 255.0f, k.fogG / 255.0f, k.fogB / 255.0f);
+            glUniform1i(locAte, ate);
+            glUniform1i(locAtst, atst);
+            glUniform1i(locAref, aref);
+            glUniform1i(locFba, k.fba);
+            glUniform1i(locPabe, k.pabe);
+            glUniform1i(locTexaMode, texaMode);
+            glUniform3f(locTexaParams, k.ta0 / 255.0f, k.ta1 / 255.0f, k.aem ? 1.0f : 0.0f);
+            glUniform1i(locDate, needDateTex ? 1 : 0);
+            glUniform1i(locDatm, datm);
+            glUniform1i(locRttScale, rttScaleVal);
+            glUniform1i(locShaderBlend, sbVal);
+            glUniform1i(locPreScaleSrcMode, preScaleMode);
+            glUniform4i(locAlphaParams, alphaA, alphaB, alphaC, alphaD);
+            glUniform1i(locAlphaFix, alphaFix);
+            glUniform1i(locFpsmisCt24, fpsmisCt24);
+            sc.uniformsValid = true;
+        }
+        else
+        {
+            const GlDrawKey &lk = sc.lastKey;
+            if (sc.lastTexSizeW != static_cast<int>(k.texW) || sc.lastTexSizeH != static_cast<int>(k.texH))
+                glUniform2i(locTexSize, static_cast<int>(k.texW), static_cast<int>(k.texH));
+            if (sc.lastActW != static_cast<int>(actualW) || sc.lastActH != static_cast<int>(actualH))
+                glUniform2i(locActualTexSize, static_cast<int>(actualW), static_cast<int>(actualH));
+            if (lk.tme != k.tme) glUniform1i(locTme, k.tme);
+            if (lk.fst != k.fst) glUniform1i(locFst, k.fst);
+            if (sc.lastIsPal != (isPaletted ? 1 : 0)) glUniform1i(locIsPaletted, isPaletted ? 1 : 0);
+            if (lk.linearFilter != k.linearFilter) glUniform1i(locLinearFilter, k.linearFilter);
+            if (lk.tfx != k.tfx) glUniform1i(locTfx, k.tfx);
+            if (lk.tcc != k.tcc) glUniform1i(locTcc, k.tcc);
+            if (lk.clamp != k.clamp)
+            {
+                glUniform2i(locWrapMode, static_cast<int>(k.clamp & 0x3u), static_cast<int>((k.clamp >> 2u) & 0x3u));
+                glUniform4i(locClampBounds,
+                            static_cast<int>((k.clamp >> 4u) & 0x3FFu),
+                            static_cast<int>((k.clamp >> 14u) & 0x3FFu),
+                            static_cast<int>((k.clamp >> 24u) & 0x3FFu),
+                            static_cast<int>((k.clamp >> 34u) & 0x3FFu));
+            }
+            if (lk.fge != k.fge) glUniform1i(locFge, k.fge);
+            if (lk.fogR != k.fogR || lk.fogG != k.fogG || lk.fogB != k.fogB)
+                glUniform3f(locFogColor, k.fogR / 255.0f, k.fogG / 255.0f, k.fogB / 255.0f);
+            if (lk.test != k.test)
+            {
+                glUniform1i(locAte, ate);
+                glUniform1i(locAtst, atst);
+                glUniform1i(locAref, aref);
+            }
+            if (lk.fba != k.fba) glUniform1i(locFba, k.fba);
+            if (lk.pabe != k.pabe) glUniform1i(locPabe, k.pabe);
+            if (sc.lastTexaMode != texaMode) glUniform1i(locTexaMode, texaMode);
+            if (lk.ta0 != k.ta0 || lk.ta1 != k.ta1 || lk.aem != k.aem)
+                glUniform3f(locTexaParams, k.ta0 / 255.0f, k.ta1 / 255.0f, k.aem ? 1.0f : 0.0f);
+            if (sc.lastDate != (needDateTex ? 1 : 0)) glUniform1i(locDate, needDateTex ? 1 : 0);
+            if (sc.lastDatm != static_cast<int>(datm)) glUniform1i(locDatm, datm);
+            if (sc.lastRttScale != rttScaleVal) glUniform1i(locRttScale, rttScaleVal);
+            if (sc.lastShaderBlend != sbVal) glUniform1i(locShaderBlend, sbVal);
+            if (sc.lastPreScaleSrcMode != preScaleMode) glUniform1i(locPreScaleSrcMode, preScaleMode);
+            if (sbVal != 0)
+            {
+                if (sc.lastAlphaA != alphaA || sc.lastAlphaB != alphaB || sc.lastAlphaC != alphaC || sc.lastAlphaD != alphaD)
+                    glUniform4i(locAlphaParams, alphaA, alphaB, alphaC, alphaD);
+                if (sc.lastAlphaFix != alphaFix) glUniform1i(locAlphaFix, alphaFix);
+                if (sc.lastFpsmisCt24 != fpsmisCt24) glUniform1i(locFpsmisCt24, fpsmisCt24);
+            }
+            else if (preScaleMode == 2 && sc.lastAlphaFix != alphaFix)
+            {
+                glUniform1i(locAlphaFix, alphaFix);
+            }
+        }
+        sc.lastKey = k;
+        sc.lastTexSizeW = static_cast<int>(k.texW);
+        sc.lastTexSizeH = static_cast<int>(k.texH);
+        sc.lastActW = static_cast<int>(actualW);
+        sc.lastActH = static_cast<int>(actualH);
+        sc.lastIsPal = isPaletted ? 1 : 0;
+        sc.lastTexaMode = texaMode;
+        sc.lastDate = needDateTex ? 1 : 0;
+        sc.lastDatm = static_cast<int>(datm);
+        sc.lastRttScale = rttScaleVal;
+        sc.lastShaderBlend = sbVal;
+        sc.lastPreScaleSrcMode = preScaleMode;
+        if (sbVal != 0 || !wasUniformsValid)
+        {
+            sc.lastAlphaA = alphaA;
+            sc.lastAlphaB = alphaB;
+            sc.lastAlphaC = alphaC;
+            sc.lastAlphaD = alphaD;
+            sc.lastAlphaFix = alphaFix;
+            sc.lastFpsmisCt24 = fpsmisCt24;
+        }
+        else if (preScaleMode == 2)
+        {
+            sc.lastAlphaFix = alphaFix;
+        }
+        else if (sc.lastAlphaA < 0)
+        {
+            sc.lastAlphaA = alphaA;
+            sc.lastAlphaB = alphaB;
+            sc.lastAlphaC = alphaC;
+            sc.lastAlphaD = alphaD;
+            sc.lastAlphaFix = alphaFix;
+            sc.lastFpsmisCt24 = fpsmisCt24;
+        }
+
+        if (useShaderBlend)
+        {
+            if (sc.abe != 0u)
+            {
+                glDisable(GL_BLEND);
+                sc.abe = 0u;
+            }
+        }
+        else if (sc.abe != k.abe || (k.abe && (sc.alpha != k.alpha || sc.pabe != k.pabe)))
+        {
+            ApplyBlendState(k);
+            sc.abe = k.abe;
+            sc.alpha = k.alpha;
+            sc.pabe = k.pabe;
+        }
+
+        auto setMasks = [&](bool mr, bool mg, bool mb, bool ma, bool mz)
+        {
+            const uint8_t cBits = (mr ? 1u : 0u) | (mg ? 2u : 0u) | (mb ? 4u : 0u) | (ma ? 8u : 0u);
+            if (sc.colorMaskBits != cBits)
+            {
+                glColorMask(mr ? GL_TRUE : GL_FALSE, mg ? GL_TRUE : GL_FALSE, mb ? GL_TRUE : GL_FALSE, ma ? GL_TRUE : GL_FALSE);
+                sc.colorMaskBits = cBits;
+            }
+            const uint8_t dVal = mz ? 1u : 0u;
+            if (sc.depthMaskVal != dVal)
+            {
+                glDepthMask(mz ? GL_TRUE : GL_FALSE);
+                sc.depthMaskVal = dVal;
+            }
+        };
+
+        const bool dynamicAte = (ate != 0u) && (atst >= 2u);
+        ++dgDrawCalls;
+        if (dynamicAte && afail != 0u)
+            ++dgTwoPass;
+        if (!dynamicAte)
+        {
+            if (sc.lastAteMode != 0) { glUniform1i(locAteDiscardMode, 0); sc.lastAteMode = 0; }
+            setMasks(wR, wG, wB, wA, zWrite);
+            glDrawArrays(GL_TRIANGLES, firstVtx, static_cast<GLsizei>(vtxCount));
+        }
+        else if (afail == 0u)
+        {
+            if (sc.lastAteMode != 1) { glUniform1i(locAteDiscardMode, 1); sc.lastAteMode = 1; }
+            setMasks(wR, wG, wB, wA, zWrite);
+            glDrawArrays(GL_TRIANGLES, firstVtx, static_cast<GLsizei>(vtxCount));
+        }
+        else
+        {
+            if (sc.lastAteMode != 1) { glUniform1i(locAteDiscardMode, 1); sc.lastAteMode = 1; }
+            setMasks(wR, wG, wB, wA, zWrite);
+            glDrawArrays(GL_TRIANGLES, firstVtx, static_cast<GLsizei>(vtxCount));
+
+            if (sc.lastAteMode != 2) { glUniform1i(locAteDiscardMode, 2); sc.lastAteMode = 2; }
+            if (afail == 1u)
+                setMasks(wR, wG, wB, wA, false);
+            else if (afail == 2u)
+                setMasks(false, false, false, false, zWrite);
+            else
+                setMasks(wR, wG, wB, (k.fpsm != GS_PSM_CT32) && wA, false);
+            glDrawArrays(GL_TRIANGLES, firstVtx, static_cast<GLsizei>(vtxCount));
+        }
+    }
+
+    void ExecuteClearFramebuffer(const GSContext &ctx, uint32_t rgba)
+    {
+        if (!glInitialized.load(std::memory_order_relaxed) || ctx.frame.fbw == 0u)
+            return;
+
+        uint8_t r = static_cast<uint8_t>(rgba);
+        uint8_t g = static_cast<uint8_t>(rgba >> 8u);
+        uint8_t b = static_cast<uint8_t>(rgba >> 16u);
+        uint8_t a = static_cast<uint8_t>(rgba >> 24u);
+        if ((ctx.fba & 1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24)
+            a |= 0x80u;
+
+        FboEntry *colorTarget = nullptr;
+        const uint32_t neededH = std::max<uint32_t>(512u, static_cast<uint32_t>(ctx.scissor.y1) + 1u);
+        BindFbo(ctx.frame.fbp, ctx.frame.fbw, ctx.frame.psm, ctx.zbuf.zbp, neededH, colorTarget);
+        colorTarget->lastGpuWriteGen = ++writeEpoch;
+
+        const int sx0 = std::max<int>(0, static_cast<int>(ctx.scissor.x0));
+        const int sy0 = std::max<int>(0, static_cast<int>(ctx.scissor.y0));
+        const int sx1 = std::min<int>(static_cast<int>(colorTarget->width) - 1, static_cast<int>(ctx.scissor.x1));
+        const int sy1 = std::min<int>(static_cast<int>(colorTarget->height) - 1, static_cast<int>(ctx.scissor.y1));
+        if (sx1 < sx0 || sy1 < sy0)
+            return;
+
+        const int rs = static_cast<int>(resScale);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(sx0 * rs, sy0 * rs, (sx1 - sx0 + 1) * rs, (sy1 - sy0 + 1) * rs);
+        glColorMask((ctx.frame.fbmsk & 0x000000FFu) == 0u ? GL_TRUE : GL_FALSE,
+                    (ctx.frame.fbmsk & 0x0000FF00u) == 0u ? GL_TRUE : GL_FALSE,
+                    (ctx.frame.fbmsk & 0x00FF0000u) == 0u ? GL_TRUE : GL_FALSE,
+                    (ctx.frame.psm != GS_PSM_CT24 && (ctx.frame.fbmsk & 0xFF000000u) == 0u) ? GL_TRUE : GL_FALSE);
+        glClearColor(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+
+    void DrainCommands(bool useGl)
+    {
+        const bool perfOn = msae_perf::enabled();
+        uint64_t r = cmdRead.load(std::memory_order_relaxed);
+        const uint64_t w = cmdWrite.load(std::memory_order_acquire);
+        while (r < w)
+        {
+            const GlCmd &cmd = cmdRing[r & kCmdRingMask];
+            if (cmd.type == GlCmdType::Draw)
+            {
+                // Bulk-upload all consecutive Draw vertices into the streaming VBO in one map/unmap!
+                uint64_t endR = r;
+                uint64_t totalVerts = 0ull;
+                const uint64_t maxRunVerts = (kGpuVboBytes / 4u) / sizeof(GlVertex);
+                while (endR < w && cmdRing[endR & kCmdRingMask].type == GlCmdType::Draw)
+                {
+                    const uint32_t vc = cmdRing[endR & kCmdRingMask].u0;
+                    if (totalVerts + vc > maxRunVerts)
+                        break;
+                    totalVerts += vc;
+                    ++endR;
+                }
+
+                if (useGl && totalVerts > 0ull)
+                {
+                    const auto t0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    const size_t totalBytes = static_cast<size_t>(totalVerts) * sizeof(GlVertex);
+                    const size_t half = kGpuVboBytes / 2u;
+                    GLint baseFirstVtx = 0;
+                    if (vboPersistentPtr)
+                    {
+                        if (vboCursor + totalBytes > kGpuVboBytes)
+                        {
+                            if (vboHalfFence[1]) glDeleteSync(vboHalfFence[1]);
+                            vboHalfFence[1] = glFenceSync ? glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0) : nullptr;
+                            if (vboHalfFence[0])
+                            {
+                                if (glClientWaitSync)
+                                    glClientWaitSync(vboHalfFence[0], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull);
+                                glDeleteSync(vboHalfFence[0]);
+                                vboHalfFence[0] = nullptr;
+                            }
+                            vboCursor = 0u;
+                        }
+                        else if (vboCursor < half && vboCursor + totalBytes > half)
+                        {
+                            if (vboHalfFence[0]) glDeleteSync(vboHalfFence[0]);
+                            vboHalfFence[0] = glFenceSync ? glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0) : nullptr;
+                            if (vboHalfFence[1])
+                            {
+                                if (glClientWaitSync)
+                                    glClientWaitSync(vboHalfFence[1], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull);
+                                glDeleteSync(vboHalfFence[1]);
+                                vboHalfFence[1] = nullptr;
+                            }
+                        }
+                        baseFirstVtx = static_cast<GLint>(vboCursor / sizeof(GlVertex));
+                        uint8_t *dst = vboPersistentPtr + vboCursor;
+                        size_t copyOff = 0u;
+                        for (uint64_t idx = r; idx < endR; ++idx)
+                        {
+                            const GlCmd &dc = cmdRing[idx & kCmdRingMask];
+                            const size_t sliceBytes = static_cast<size_t>(dc.u0) * sizeof(GlVertex);
+                            std::memcpy(dst + copyOff, vtxRing.data() + (dc.uploadOffset & kVtxRingMask), sliceBytes);
+                            copyOff += sliceBytes;
+                        }
+                        vboCursor += totalBytes;
+                    }
+                    else
+                    {
+                        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+                        if (vboCursor + totalBytes > kGpuVboBytes)
+                        {
+                            glBufferData(GL_ARRAY_BUFFER, kGpuVboBytes, nullptr, GL_STREAM_DRAW);
+                            vboCursor = 0u;
+                        }
+                        const GLintptr baseOffsetBytes = static_cast<GLintptr>(vboCursor);
+                        baseFirstVtx = static_cast<GLint>(vboCursor / sizeof(GlVertex));
+                        uint8_t *mapped = static_cast<uint8_t *>(glMapBufferRange(
+                            GL_ARRAY_BUFFER, baseOffsetBytes, static_cast<GLsizeiptr>(totalBytes),
+                            GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT));
+                        size_t copyOff = 0u;
+                        for (uint64_t idx = r; idx < endR; ++idx)
+                        {
+                            const GlCmd &dc = cmdRing[idx & kCmdRingMask];
+                            const size_t sliceBytes = static_cast<size_t>(dc.u0) * sizeof(GlVertex);
+                            if (mapped)
+                                std::memcpy(mapped + copyOff, vtxRing.data() + (dc.uploadOffset & kVtxRingMask), sliceBytes);
+                            else
+                                glBufferSubData(GL_ARRAY_BUFFER, baseOffsetBytes + static_cast<GLintptr>(copyOff),
+                                                static_cast<GLsizeiptr>(sliceBytes), vtxRing.data() + (dc.uploadOffset & kVtxRingMask));
+                            copyOff += sliceBytes;
+                        }
+                        if (mapped)
+                            glUnmapBuffer(GL_ARRAY_BUFFER);
+                        vboCursor += totalBytes;
+                    }
+
+                    GLint curFirstVtx = baseFirstVtx;
+                    for (uint64_t idx = r; idx < endR; ++idx)
+                    {
+                        const GlCmd &dc = cmdRing[idx & kCmdRingMask];
+                        const GlDrawKey &dk = stateRing[dc.u1 & kStateRingMask];
+                        ExecuteDrawPreloaded(dk, curFirstVtx, dc.u0, rtStateCache);
+                        curFirstVtx += static_cast<GLint>(dc.u0);
+                        ++rtDraws;
+                        rtVerts += dc.u0;
+                    }
+                    if (perfOn)
+                        rtDrawNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                }
+
+                const uint64_t runCount = endR - r;
+                const GlCmd &lastCmd = cmdRing[(endR - 1ull) & kCmdRingMask];
+                stateRead.store(stateRead.load(std::memory_order_relaxed) + runCount, std::memory_order_release);
+                vtxRead.store(lastCmd.uploadOffset + lastCmd.u0, std::memory_order_release);
+                r = endR;
+                cmdRead.store(r, std::memory_order_release);
+                continue;
+            }
+
+            switch (cmd.type)
+            {
+            case GlCmdType::LoadClut:
+            {
+                const auto t0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                ExecuteLoadClut(cmd.payload.clut.tex0, cmd.payload.clut.texclut);
+                ++rtCluts;
+                if (perfOn)
+                    rtClutNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                break;
+            }
+            case GlCmdType::BeginTransfer:
+            {
+                const auto t0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                if (ExecuteBeginTransfer(cmd.payload.transfer, useGl))
+                    rtStateCache.invalidateTarget();
+                if (perfOn)
+                    rtTransferNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                break;
+            }
+            case GlCmdType::UploadImage:
+            {
+                const auto t0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const size_t idx = static_cast<size_t>(cmd.uploadOffset & kUploadRingMask);
+                const uint32_t sz = cmd.u0;
+                const size_t firstChunk = std::min<size_t>(sz, kUploadRingCapacity - idx);
+                if (firstChunk == sz)
+                {
+                    ExecuteUploadImage(uploadRing.data() + idx, sz);
+                }
+                else
+                {
+                    texScratch.resize(sz);
+                    std::memcpy(texScratch.data(), uploadRing.data() + idx, firstChunk);
+                    std::memcpy(texScratch.data() + firstChunk, uploadRing.data(), sz - firstChunk);
+                    ExecuteUploadImage(texScratch.data(), sz);
+                }
+                uploadRead.store(cmd.uploadOffset + sz, std::memory_order_release);
+                ++rtUploads;
+                if (perfOn)
+                    rtUpImgNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                break;
+            }
+            case GlCmdType::ClearFramebuffer:
+                ExecuteClearFramebuffer(cmd.payload.clear.context, cmd.payload.clear.rgba);
+                rtStateCache.invalidateTarget();
+                break;
+            case GlCmdType::TextureFlush:
+                break;
+            case GlCmdType::Reset:
+                ExecuteReset();
+                rtStateCache.invalidateTarget();
+                break;
+            default:
+                break;
+            }
+            ++r;
+            cmdRead.store(r, std::memory_order_release);
+        }
+    }
+
+    GLuint UploadFallbackDisplayFrame(int slot, const GSFrameReg &frame, uint32_t originX, uint32_t originY, uint32_t width, uint32_t height, uint32_t &outTexW, uint32_t &outTexH)
+    {
+        if (!vram || vramSize == 0u)
+            return fallbackWhiteTex;
+        const uint32_t fbp = frame.fbp;
+        const uint32_t fbw = frame.fbw ? frame.fbw : (kDefaultDisplayWidth / 64u);
+        const uint32_t blockPtr = framePageBaseToBlock(fbp);
+
+        presentScratch.resize(static_cast<size_t>(width) * height * 4u);
+        uint32_t *dst = reinterpret_cast<uint32_t *>(presentScratch.data());
+        for (uint32_t y = 0u; y < height; ++y)
+        {
+            const uint32_t sy = originY + y;
+            for (uint32_t x = 0u; x < width; ++x)
+            {
+                const uint32_t sx = originX + x;
+                if (frame.psm == GS_PSM_CT32 || frame.psm == GS_PSM_CT24)
+                {
+                    uint32_t col = GSMem::ReadCT32(vram, blockPtr, fbw, sx, sy);
+                    dst[y * width + x] = col | 0xFF000000u;
+                }
+                else if (frame.psm == GS_PSM_CT16 || frame.psm == GS_PSM_CT16S)
+                {
+                    const uint16_t raw = static_cast<uint16_t>(ReadVramPixel(frame.psm, blockPtr, fbw, sx, sy));
+                    dst[y * width + x] = Rgba5551ToRgba8888Expanded(raw) | 0xFF000000u;
+                }
+                else
+                {
+                    dst[y * width + x] = 0xFF000000u;
+                }
+            }
+        }
+
+        GLuint &tex = displayFallbackTex[slot & 1];
+        if (tex == 0u || displayFallbackW[slot & 1] != width || displayFallbackH[slot & 1] != height)
+        {
+            if (tex != 0u)
+                glDeleteTextures(1, &tex);
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            displayFallbackW[slot & 1] = width;
+            displayFallbackH[slot & 1] = height;
+        }
+        else
+        {
+            glBindTexture(GL_TEXTURE_2D, tex);
+        }
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+        outTexW = width;
+        outTexH = height;
+        return tex;
+    }
+
+    // Pick the texture the present pass should sample for one DISPLAY circuit.
+    //
+    // A render target is authoritative for its framebuffer region: draws write there, and
+    // VRAM writes into framebuffer memory are mirrored into it (MirrorVramWriteToFramebuffers),
+    // so the CPU readback path is only needed for regions that were never rendered to.
+    GLuint ResolveDisplayTexture(int slot,
+                                 const GSFrameReg &displayFrame,
+                                 const GSDisplayReadOrigin &origin,
+                                 uint32_t width,
+                                 uint32_t height,
+                                 const GSPresentationRequest &req,
+                                 bool allowFallbackMain,
+                                 float &outScaleX,
+                                 float &outScaleY,
+                                 float &outOffX,
+                                 float &outOffY)
+    {
+        const uint32_t dispFbw = displayFrame.fbw ? static_cast<uint32_t>(displayFrame.fbw) : (kDefaultDisplayWidth / 64u);
+        uint32_t dispStartPage = 0u, dispPages = 1u;
+        calcPageSpan(framePageBaseToBlock(displayFrame.fbp), dispFbw, displayFrame.psm, width, height, dispStartPage, dispPages);
+        const uint64_t dispDirtyGen = MaxPageGen(dispStartPage, dispPages);
+
+        FboEntry *bestFbo = nullptr;
+        uint64_t bestFreshGen = 0ull;
+        for (auto &kv : fboTargets)
+        {
+            if (kv.first.fbp != displayFrame.fbp || kv.first.fbw != dispFbw ||
+                !areColorFormatsCompatible(kv.first.psm, displayFrame.psm))
+                continue;
+            if (kv.second.needsVramResync)
+                resyncFboFromVram(kv.first, kv.second);
+            const uint64_t freshGen = std::max(kv.second.lastGpuWriteGen, kv.second.lastVramWriteGen);
+            if (freshGen > 0ull && freshGen >= dispDirtyGen && freshGen > bestFreshGen)
+            {
+                bestFreshGen = freshGen;
+                bestFbo = &kv.second;
+            }
+        }
+
+        auto useTarget = [&](const FboEntry &entry, bool applyOrigin)
+        {
+            outScaleX = static_cast<float>(width) / static_cast<float>(entry.width);
+            outScaleY = static_cast<float>(height) / static_cast<float>(entry.height);
+            outOffX = applyOrigin ? static_cast<float>(origin.x) / static_cast<float>(entry.width) : 0.0f;
+            outOffY = applyOrigin ? static_cast<float>(origin.y) / static_cast<float>(entry.height) : 0.0f;
+            glBindTexture(GL_TEXTURE_2D, entry.colorTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            return entry.colorTex;
+        };
+
+        if (bestFbo && bestFreshGen > 0ull)
+        {
+            ++dgPresFbo;
+            return useTarget(*bestFbo, true);
+        }
+
+        if (allowFallbackMain && dispDirtyGen == 0ull && lastWrittenMainFbp != UINT32_MAX && lastWrittenMainFbp != displayFrame.fbp)
+        {
+            for (const auto &kv : fboTargets)
+            {
+                if (kv.first.fbp == lastWrittenMainFbp && kv.second.lastGpuWriteGen > 0ull)
+                {
+                    ++dgPresMain;
+                    return useTarget(kv.second, false);
+                }
+            }
+        }
+
+        if (req.hasPreferredSource && req.preferredDestFbp == displayFrame.fbp)
+        {
+            const uint32_t prefFbp = req.preferredSource.fbp >> 5u;
+            for (const auto &kv : fboTargets)
+            {
+                if (kv.first.fbp == prefFbp && kv.second.lastGpuWriteGen > 0ull)
+                {
+                    ++dgPresPref;
+                    return useTarget(kv.second, false);
+                }
+            }
+        }
+
+        uint32_t texW = width, texH = height;
+        GLuint fallback = UploadFallbackDisplayFrame(slot, displayFrame, origin.x, origin.y, width, height, texW, texH);
+        ++dgPresVram;
+        outScaleX = 1.0f;
+        outScaleY = 1.0f;
+        outOffX = 0.0f;
+        outOffY = 0.0f;
+        return fallback;
+    }
+
+    bool RenderPresent(const GSPresentationRequest &request, int hostWidth, int hostHeight)
+    {
+        if (!EnsureGlInitialized())
+            return false;
+
+        const bool perfOn = msae_perf::enabled();
+        const auto perfT0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+        DrainCommands(true);
+
+        const GSPmodeState pmode = decodePmode(request.pmode);
+        static const bool s_allowInterlace = []() -> bool
+        {
+            const char *env = std::getenv("MSAE_INTERLACE");
+            return env != nullptr && std::strcmp(env, "1") == 0;
+        }();
+        const bool interlaced = (request.smode2 & 0x1ull) != 0ull;
+        const bool frameMode = ((request.smode2 >> 1u) & 0x1ull) != 0ull;
+        const bool fieldMode = s_allowInterlace && interlaced && !frameMode;
+        const bool oddField = fieldMode && ((request.vsyncTick & 1ull) != 0ull);
+
+        const GSFrameReg df1 = decodeDisplayFrame(request.dispfb1);
+        const GSFrameReg df2 = decodeDisplayFrame(request.dispfb2);
+        const GSDisplayReadOrigin org1 = decodeDisplayReadOrigin(request.dispfb1);
+        const GSDisplayReadOrigin org2 = decodeDisplayReadOrigin(request.dispfb2);
+        uint32_t w1 = 0u, h1 = 0u, w2 = 0u, h2 = 0u;
+        decodeDisplaySize(request.display1, w1, h1);
+        decodeDisplaySize(request.display2, w2, h2);
+        const bool valid1 = pmode.enableCrt1 && hasDisplaySetup(request.display1, df1);
+        const bool valid2 = pmode.enableCrt2 && hasDisplaySetup(request.display2, df2);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        rtStateCache.invalidateTarget();
+
+        if (valid1 || valid2)
+        {
+            const float screenW = static_cast<float>(std::max(1, hostWidth));
+            const float screenH = static_cast<float>(std::max(1, hostHeight));
+            static const float kTargetAspect = []() -> float
+            {
+                if (const char *env = std::getenv("MSAE_ASPECT"))
+                {
+                    if (std::strcmp(env, "4:3") == 0)
+                        return 4.0f / 3.0f;
+                }
+                return 16.0f / 9.0f;
+            }();
+            float dstW = screenW;
+            float dstH = screenW / kTargetAspect;
+            if (dstH > screenH)
+            {
+                dstH = screenH;
+                dstW = screenH * kTargetAspect;
+            }
+            const GLint vpX = static_cast<GLint>((screenW - dstW) * 0.5f);
+            const GLint vpY = static_cast<GLint>((screenH - dstH) * 0.5f);
+            glViewport(vpX, vpY, static_cast<GLsizei>(dstW), static_cast<GLsizei>(dstH));
+
+            float sx1 = 1.0f, sy1 = 1.0f, ox1 = 0.0f, oy1 = 0.0f;
+            float sx2 = 1.0f, sy2 = 1.0f, ox2 = 0.0f, oy2 = 0.0f;
+
+            glUseProgram(presentProgram);
+            if (valid1 && valid2)
+            {
+                glActiveTexture(GL_TEXTURE0);
+                GLuint t1 = ResolveDisplayTexture(0, df1, org1, w1, h1, request, false, sx1, sy1, ox1, oy1);
+                glBindTexture(GL_TEXTURE_2D, t1);
+                glActiveTexture(GL_TEXTURE1);
+                GLuint t2 = ResolveDisplayTexture(1, df2, org2, w2, h2, request, false, sx2, sy2, ox2, oy2);
+                glBindTexture(GL_TEXTURE_2D, t2);
+                glUniform1i(pLocDualCrt, 1);
+                glUniform1f(pLocDispHeight, static_cast<float>(std::max(h1, h2)));
+            }
+            else
+            {
+                const GSFrameReg &df = valid1 ? df1 : df2;
+                const GSDisplayReadOrigin &org = valid1 ? org1 : org2;
+                const uint32_t w = valid1 ? w1 : w2;
+                const uint32_t h = valid1 ? h1 : h2;
+                glActiveTexture(GL_TEXTURE0);
+                GLuint t = ResolveDisplayTexture(0, df, org, w, h, request, true, sx1, sy1, ox1, oy1);
+                glBindTexture(GL_TEXTURE_2D, t);
+                glUniform1i(pLocDualCrt, 0);
+                glUniform1f(pLocDispHeight, static_cast<float>(h));
+            }
+
+            glUniform2f(pLocScale1, sx1, sy1);
+            glUniform2f(pLocOffset1, ox1, oy1);
+            glUniform2f(pLocScale2, sx2, sy2);
+            glUniform2f(pLocOffset2, ox2, oy2);
+            glUniform1i(pLocSlbg, pmode.slbg ? 1 : 0);
+            glUniform1i(pLocMmod, pmode.mmod ? 1 : 0);
+            glUniform1f(pLocAlp, std::clamp(static_cast<float>(pmode.alp) / 128.0f, 0.0f, 1.0f));
+            glUniform3f(pLocBgColor,
+                        static_cast<uint8_t>(request.bgcolor) / 255.0f,
+                        static_cast<uint8_t>(request.bgcolor >> 8u) / 255.0f,
+                        static_cast<uint8_t>(request.bgcolor >> 16u) / 255.0f);
+            glUniform1i(pLocFieldMode, (fieldMode && resScale == 1u) ? 1 : 0);
+            glUniform1i(pLocOddField, oddField ? 1 : 0);
+
+            glBindVertexArray(emptyVao);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        else
+        {
+            ++dgPresNone;
+        }
+
+        // Restore clean GL state for Raylib / ImGui
+        glBindVertexArray(0);
+        glUseProgram(0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glViewport(0, 0, std::max(1, hostWidth), std::max(1, hostHeight));
+
+        if (perfOn)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            msae_perf::recordGsPresent(std::chrono::duration<double, std::milli>(now - perfT0).count());
+            const double winSec = std::chrono::duration<double>(now - rtPerfWinStart).count();
+            if (winSec >= 2.0)
+            {
+                std::fprintf(stderr,
+                             "[gs_gl] win=%.2fs draws=%llu verts=%llu texMiss=%llu clut=%llu upImg=%llu rawPkts=%llu | "
+                             "draw=%.1fms texUp=%.1fms clut=%.1fms upImg=%.1fms xfer=%.1fms rawGif=%.1fms | "
+                             "ringWait=%.1fms drainWait=%.1fms(%llu) scan=%.1fms enq=%.1fms sync=%.1fms sites=[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu] | "
+                             "d1=%u(%d) d2=%u(%d) main=%u pvbo=%d\n",
+                             winSec,
+                             static_cast<unsigned long long>(rtDraws),
+                             static_cast<unsigned long long>(rtVerts),
+                             static_cast<unsigned long long>(rtTexMisses),
+                             static_cast<unsigned long long>(rtCluts),
+                             static_cast<unsigned long long>(rtUploads),
+                             static_cast<unsigned long long>(rtRawGifPkts),
+                             static_cast<double>(rtDrawNs) * 1.0e-6,
+                             static_cast<double>(rtTexUpNs) * 1.0e-6,
+                             static_cast<double>(rtClutNs) * 1.0e-6,
+                             static_cast<double>(rtUpImgNs) * 1.0e-6,
+                             static_cast<double>(rtTransferNs) * 1.0e-6,
+                             static_cast<double>(rtRawGifNs) * 1.0e-6,
+                             static_cast<double>(asyncRingWaitNs.exchange(0ull, std::memory_order_relaxed)) * 1.0e-6,
+                             static_cast<double>(asyncDrainWaitNs.exchange(0ull, std::memory_order_relaxed)) * 1.0e-6,
+                             static_cast<unsigned long long>(asyncDrainCalls.exchange(0ull, std::memory_order_relaxed)),
+                             static_cast<double>(asyncScanNs.exchange(0ull, std::memory_order_relaxed)) * 1.0e-6,
+                             static_cast<double>(asyncEnqNs.exchange(0ull, std::memory_order_relaxed)) * 1.0e-6,
+                             static_cast<double>(asyncSyncFallbackNs.exchange(0ull, std::memory_order_relaxed)) * 1.0e-6,
+                             static_cast<unsigned long long>(asyncDrainBySite[1].exchange(0ull, std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(asyncDrainBySite[2].exchange(0ull, std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(asyncDrainBySite[3].exchange(0ull, std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(asyncDrainBySite[4].exchange(0ull, std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(asyncDrainBySite[5].exchange(0ull, std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(asyncDrainBySite[6].exchange(0ull, std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(asyncDrainBySite[7].exchange(0ull, std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(asyncDrainBySite[8].exchange(0ull, std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(asyncDrainBySite[9].exchange(0ull, std::memory_order_relaxed)),
+                             df1.fbp,
+                             valid1 ? 1 : 0,
+                             df2.fbp,
+                             valid2 ? 1 : 0,
+                             lastWrittenMainFbp == UINT32_MAX ? 0u : lastWrittenMainFbp,
+                             vboPersistentPtr ? 1 : 0);
+                std::fprintf(stderr,
+                             "[gs_gl.diag] pres[fbo=%llu main=%llu pref=%llu vram=%llu none=%llu] "
+                             "uplt[tex=%llu clut=%llu] mirror[calls=%llu px=%llu] "
+                             "submit=%llu kept=%llu cull[ztst=%llu fbmsk=%llu scissor=%llu degen=%llu] "
+                             "skip[ate=%llu scissor=%llu] glDraw=%llu twopass=%llu\n",
+                             static_cast<unsigned long long>(dgPresFbo),
+                             static_cast<unsigned long long>(dgPresMain),
+                             static_cast<unsigned long long>(dgPresPref),
+                             static_cast<unsigned long long>(dgPresVram),
+                             static_cast<unsigned long long>(dgPresNone),
+                             static_cast<unsigned long long>(dgTexUploadCalls),
+                             static_cast<unsigned long long>(dgClutUploadCalls),
+                             static_cast<unsigned long long>(dgMirrorCalls),
+                             static_cast<unsigned long long>(dgMirrorPixels),
+                             static_cast<unsigned long long>(dgSubmitBatches.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(dgKeptPrims.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(dgCullZtst.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(dgCullFbmsk.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(dgCullScissor.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(dgCullDegen.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(dgSkipAte),
+                             static_cast<unsigned long long>(dgSkipScissor),
+                             static_cast<unsigned long long>(dgDrawCalls),
+                             static_cast<unsigned long long>(dgTwoPass));
+                std::fprintf(stderr,
+                             "[gs_gl.blend] dateDraws=%llu shBlendDraws=%llu dateCopy=%.1fms texBinds=%llu texBind=%.1fms fboBinds=%llu fboBind=%.1fms hist:",
+                             static_cast<unsigned long long>(rtDateCopyDraws),
+                             static_cast<unsigned long long>(rtShaderBlendDraws),
+                             static_cast<double>(rtDateCopyNs) * 1.0e-6,
+                             static_cast<unsigned long long>(rtTexBinds),
+                             static_cast<double>(rtTexBindNs) * 1.0e-6,
+                             static_cast<unsigned long long>(rtFboBinds),
+                             static_cast<double>(rtFboBindNs) * 1.0e-6);
+                for (uint32_t i = 0u; i < 32u; ++i)
+                {
+                    if (rtBlendHistogram[i] != 0u)
+                        std::fprintf(stderr, " %u:%llu(date=%u,datm=%u,a=%u,b=%u,c=%u,d=%u,pabe=%u)",
+                                     i, static_cast<unsigned long long>(rtBlendHistogram[i]),
+                                     i & 1u, (i >> 1u) & 1u, (i >> 3u) & 3u, (i >> 5u) & 3u,
+                                     (i >> 7u) & 3u, (i >> 9u) & 3u, (i >> 11u) & 1u);
+                }
+                std::fprintf(stderr, "\n");
+                std::fflush(stderr);
+                rtDraws = rtVerts = rtTexMisses = rtCluts = rtUploads = 0ull;
+                rtDrawNs = rtTexUpNs = rtClutNs = rtUpImgNs = rtTransferNs = rtRawGifNs = rtRawGifPkts = 0ull;
+                rtDateCopyDraws = rtShaderBlendDraws = rtDateCopyNs = 0ull;
+                rtTexBindNs = rtTexBinds = rtFboBindNs = rtFboBinds = 0ull;
+                for (uint32_t i = 0u; i < 32u; ++i)
+                    rtBlendHistogram[i] = 0ull;
+                dgSubmitBatches.store(0ull, std::memory_order_relaxed);
+                dgKeptPrims.store(0ull, std::memory_order_relaxed);
+                dgCullZtst.store(0ull, std::memory_order_relaxed);
+                dgCullFbmsk.store(0ull, std::memory_order_relaxed);
+                dgCullScissor.store(0ull, std::memory_order_relaxed);
+                dgCullDegen.store(0ull, std::memory_order_relaxed);
+                dgSkipAte = dgSkipScissor = dgDrawCalls = dgTwoPass = 0ull;
+                dgMirrorCalls = dgMirrorPixels = 0ull;
+                dgTexUploadCalls = dgClutUploadCalls = 0ull;
+                dgPresFbo = dgPresMain = dgPresPref = dgPresVram = dgPresNone = 0ull;
+                rtPerfWinStart = now;
+            }
+        }
+        return true;
+    }
+
+    bool DrainPendingWorkOnRenderThread()
+    {
+        if (!glInitialized.load(std::memory_order_acquire) || shuttingDown.load(std::memory_order_relaxed))
+            return false;
+        const uint64_t descR = rawGifDescRead.load(std::memory_order_relaxed);
+        const uint64_t descW = rawGifDescWrite.load(std::memory_order_acquire);
+        const bool hasRawGif = descR < descW;
+        const bool hasCmds = cmdRead.load(std::memory_order_acquire) < cmdWrite.load(std::memory_order_acquire);
+        if (!hasRawGif && !hasCmds)
+            return false;
+
+        if (hasRawGif)
+        {
+            constexpr uint64_t kCoopRawGifChunk = 1024ull;
+            const uint64_t chunkEnd = (descW - descR > kCoopRawGifChunk) ? (descR + kCoopRawGifChunk) : descW;
+            DrainRawGifOnRenderThread(chunkEnd, /*flushAtTarget=*/false);
+        }
+        DrainCommands(true);
+        return true;
+    }
+
+    void ResetGlStateForHostOnRenderThread()
+    {
+        if (!glInitialized.load(std::memory_order_acquire) || shuttingDown.load(std::memory_order_relaxed))
+            return;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glUseProgram(0);
+        glBindVertexArray(0);
+        rtStateCache.invalidateTarget();
+    }
+};
+
+// =============================================================================
+// Public GSGlBackend Interface
+// =============================================================================
+
+GSGlBackend::GSGlBackend()
+    : m_impl(std::make_unique<Impl>())
+{
+}
+
+GSGlBackend::~GSGlBackend() = default;
+
+void GSGlBackend::Initialize(uint8_t *vram, uint32_t vramSize)
+{
+    if (vram && vramSize < GSMem::MEMORY_SIZE)
+        throw std::invalid_argument("GS GL backend requires at least 4 MiB of VRAM");
+    m_impl->WaitForRenderDrain();
+    m_impl->vram = vram;
+    m_impl->vramSize = vramSize;
+    Reset();
+}
+
+void GSGlBackend::Reset()
+{
+    m_impl->FlushOpenDraw();
+    m_impl->producerClutCbp.fill(UINT32_MAX);
+    m_impl->producerClutDirty = false;
+    m_impl->producerLastEmittedCbp = UINT32_MAX;
+    ++m_impl->producerClutVramEpoch;
+    GlCmd cmd{};
+    cmd.type = GlCmdType::Reset;
+    m_impl->PublishCmd(cmd);
+    m_impl->producerTransferSnapshot = {};
+    m_impl->producerTransferSnapshot.direction = 3u;
+    if (!m_impl->glInitialized.load(std::memory_order_acquire))
+        m_impl->DrainOnProducerIfNoGl();
+}
+
+void GSGlBackend::BeginPacket()
+{
+    ++m_impl->packetDepth;
+}
+
+void GSGlBackend::EndPacket()
+{
+    if (m_impl->packetDepth > 0u)
+    {
+        --m_impl->packetDepth;
+    }
+}
+
+void GSGlBackend::Submit(const GSPrimitiveBatch &batch)
+{
+    const bool perfOn = msae_perf::enabled();
+    const auto perfT0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    static const bool diagOn = msae_perf::enabled();
+    if (diagOn)
+        m_impl->dgSubmitBatches.fetch_add(1ull, std::memory_order_relaxed);
+
+    const GSDrawState &s = batch.state;
+    const GSContext &ctx = s.context;
+    const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
+    const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
+    const uint8_t zpsm = ctx.zbuf.psm;
+    const bool zWriteActive = (((ctx.test >> 17u) & 3u) != 0u) && !ctx.zbuf.zmask;
+    const bool fst = s.prim.fst;
+    const bool iip = s.prim.iip;
+
+    GlVertex outVerts[6];
+    uint32_t addCount = 0u;
+
+    auto makeVert = [&](const GSVertex &src, const GSVertex &colorSrc) -> GlVertex
+    {
+        GlVertex v{};
+        v.x = src.x - ofx;
+        v.y = src.y - ofy;
+        v.z = normalizeZ(src.z, zpsm);
+        if (fst)
+        {
+            v.s = static_cast<float>(src.u) * (1.0f / 16.0f);
+            v.t = static_cast<float>(src.v) * (1.0f / 16.0f);
+            v.q = 1.0f;
+        }
+        else
+        {
+            v.s = src.s;
+            v.t = src.t;
+            v.q = src.q;
+        }
+        v.r = colorSrc.r;
+        v.g = colorSrc.g;
+        v.b = colorSrc.b;
+        v.a = colorSrc.a;
+        v.fog = src.fog;
+        return v;
+    };
+
+    switch (s.prim.type)
+    {
+    case GS_PRIM_TRIANGLE:
+    case GS_PRIM_TRISTRIP:
+    case GS_PRIM_TRIFAN:
+    {
+        if (batch.vertexCount < 3u)
+            return;
+        if (((ctx.test >> 17u) & 3u) == 0u)
+        {
+            m_impl->dgCullZtst.fetch_add(1ull, std::memory_order_relaxed);
+            return;
+        }
+        if (ctx.frame.fbmsk == 0xFFFFFFFFu && !zWriteActive)
+        {
+            m_impl->dgCullFbmsk.fetch_add(1ull, std::memory_order_relaxed);
+            return;
+        }
+        const float fx0 = batch.vertices[0].x - ofx;
+        const float fy0 = batch.vertices[0].y - ofy;
+        const float fx1 = batch.vertices[1].x - ofx;
+        const float fy1 = batch.vertices[1].y - ofy;
+        const float fx2 = batch.vertices[2].x - ofx;
+        const float fy2 = batch.vertices[2].y - ofy;
+        const float minX = std::min({fx0, fx1, fx2});
+        const float maxX = std::max({fx0, fx1, fx2});
+        const float minY = std::min({fy0, fy1, fy2});
+        const float maxY = std::max({fy0, fy1, fy2});
+        if (maxX < static_cast<float>(ctx.scissor.x0) || minX > static_cast<float>(ctx.scissor.x1) ||
+            maxY < static_cast<float>(ctx.scissor.y0) || minY > static_cast<float>(ctx.scissor.y1))
+        {
+            m_impl->dgCullScissor.fetch_add(1ull, std::memory_order_relaxed);
+            return;
+        }
+        const float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
+        if (std::fabs(denom) < 0.001f)
+        {
+            m_impl->dgCullDegen.fetch_add(1ull, std::memory_order_relaxed);
+            return;
+        }
+        const GSVertex &cSrc = iip ? batch.vertices[0] : batch.vertices[2];
+        outVerts[0] = makeVert(batch.vertices[0], iip ? batch.vertices[0] : cSrc);
+        outVerts[1] = makeVert(batch.vertices[1], iip ? batch.vertices[1] : cSrc);
+        outVerts[2] = makeVert(batch.vertices[2], batch.vertices[2]);
+        addCount = 3u;
+        break;
+    }
+    case GS_PRIM_SPRITE:
+    {
+        if (batch.vertexCount < 2u)
+            return;
+        const GSVertex &v0 = batch.vertices[0];
+        const GSVertex &v1 = batch.vertices[1];
+        float x0 = v0.x - ofx;
+        float y0 = v0.y - ofy;
+        float x1 = v1.x - ofx;
+        float y1 = v1.y - ofy;
+        if (std::fabs(x1 - x0) < 0.0625f) x1 = x0 + 1.0f;
+        if (std::fabs(y1 - y0) < 0.0625f) y1 = y0 + 1.0f;
+
+        const float z1 = normalizeZ(v1.z, zpsm);
+        float s0, t0, s1, t1;
+        if (fst)
+        {
+            s0 = static_cast<float>(v0.u) * (1.0f / 16.0f);
+            t0 = static_cast<float>(v0.v) * (1.0f / 16.0f);
+            s1 = static_cast<float>(v1.u) * (1.0f / 16.0f);
+            t1 = static_cast<float>(v1.v) * (1.0f / 16.0f);
+        }
+        else
+        {
+            const float q0 = (std::fabs(v0.q) > 1.0e-8f) ? v0.q : 1.0f;
+            const float q1 = (std::fabs(v1.q) > 1.0e-8f) ? v1.q : 1.0f;
+            s0 = v0.s / q0;
+            t0 = v0.t / q0;
+            s1 = v1.s / q1;
+            t1 = v1.t / q1;
+        }
+        const GlVertex tl{x0, y0, z1, s0, t0, 1.0f, v1.r, v1.g, v1.b, v1.a, v1.fog, 0, 0, 0};
+        const GlVertex tr{x1, y0, z1, s1, t0, 1.0f, v1.r, v1.g, v1.b, v1.a, v1.fog, 0, 0, 0};
+        const GlVertex br{x1, y1, z1, s1, t1, 1.0f, v1.r, v1.g, v1.b, v1.a, v1.fog, 0, 0, 0};
+        const GlVertex bl{x0, y1, z1, s0, t1, 1.0f, v1.r, v1.g, v1.b, v1.a, v1.fog, 0, 0, 0};
+        outVerts[0] = tl;
+        outVerts[1] = tr;
+        outVerts[2] = br;
+        outVerts[3] = tl;
+        outVerts[4] = br;
+        outVerts[5] = bl;
+        addCount = 6u;
+        break;
+    }
+    case GS_PRIM_LINE:
+    case GS_PRIM_LINESTRIP:
+    {
+        if (batch.vertexCount < 2u)
+            return;
+        const GlVertex a = makeVert(batch.vertices[0], iip ? batch.vertices[0] : batch.vertices[1]);
+        const GlVertex b = makeVert(batch.vertices[1], batch.vertices[1]);
+        const float dx = b.x - a.x;
+        const float dy = b.y - a.y;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        float nx = 0.0f, ny = 0.5f;
+        if (len > 1.0e-4f)
+        {
+            nx = -dy / len * 0.5f;
+            ny = dx / len * 0.5f;
+        }
+        GlVertex a0 = a, a1 = a, b0 = b, b1 = b;
+        a0.x -= nx; a0.y -= ny;
+        a1.x += nx; a1.y += ny;
+        b0.x -= nx; b0.y -= ny;
+        b1.x += nx; b1.y += ny;
+        outVerts[0] = a0; outVerts[1] = b0; outVerts[2] = b1;
+        outVerts[3] = a0; outVerts[4] = b1; outVerts[5] = a1;
+        addCount = 6u;
+        break;
+    }
+    case GS_PRIM_POINT:
+    {
+        if (batch.vertexCount < 1u)
+            return;
+        GlVertex p = makeVert(batch.vertices[0], batch.vertices[0]);
+        GlVertex tl = p, tr = p, br = p, bl = p;
+        tr.x += 1.0f;
+        br.x += 1.0f; br.y += 1.0f;
+        bl.y += 1.0f;
+        outVerts[0] = tl; outVerts[1] = tr; outVerts[2] = br;
+        outVerts[3] = tl; outVerts[4] = br; outVerts[5] = bl;
+        addCount = 6u;
+        break;
+    }
+    default:
+        return;
+    }
+
+    if (diagOn)
+        m_impl->dgKeptPrims.fetch_add(1ull, std::memory_order_relaxed);
+
+    if (m_impl->producerClutDirty && s.prim.tme && isIndexedPsm(ctx.tex0.psm))
+    {
+        const GSTex0Reg &pt = m_impl->producerPendingClutTex0;
+        const GSTexClutReg &pc = m_impl->producerPendingTexclut;
+        const uint8_t fourBit = isFourBitIndexedPsm(pt.psm) ? 1u : 0u;
+        const uint32_t texclutPacked = static_cast<uint32_t>(pc.cbw) |
+                                       (static_cast<uint32_t>(pc.cou) << 6u) |
+                                       (static_cast<uint32_t>(pc.cov) << 12u);
+        const bool changed =
+            m_impl->producerLastEmittedCbp != pt.cbp ||
+            m_impl->producerLastEmittedCpsm != pt.cpsm ||
+            m_impl->producerLastEmittedCsm != pt.csm ||
+            m_impl->producerLastEmittedCsa != pt.csa ||
+            m_impl->producerLastEmittedFourBit != fourBit ||
+            m_impl->producerLastEmittedTexclut != texclutPacked ||
+            m_impl->producerLastEmittedClutEpoch != m_impl->producerClutVramEpoch;
+        if (changed)
+        {
+            m_impl->FlushOpenDraw();
+            GlCmd cmd{};
+            cmd.type = GlCmdType::LoadClut;
+            cmd.payload.clut.tex0 = pt;
+            cmd.payload.clut.texclut = pc;
+            m_impl->PublishCmd(cmd);
+            if (!m_impl->glInitialized.load(std::memory_order_acquire))
+                m_impl->DrainOnProducerIfNoGl();
+            m_impl->producerLastEmittedCbp = pt.cbp;
+            m_impl->producerLastEmittedCpsm = pt.cpsm;
+            m_impl->producerLastEmittedCsm = pt.csm;
+            m_impl->producerLastEmittedCsa = pt.csa;
+            m_impl->producerLastEmittedFourBit = fourBit;
+            m_impl->producerLastEmittedTexclut = texclutPacked;
+            m_impl->producerLastEmittedClutEpoch = m_impl->producerClutVramEpoch;
+        }
+        m_impl->producerClutDirty = false;
+    }
+
+    const GlDrawKey key = makeDrawKey(s);
+    const bool allowCoalesce = (key.abe == 0u) || Impl::isHardwareBlendSupported(key.abe, key.alpha, key.pabe);
+    if (m_impl->openDrawValid &&
+        !(allowCoalesce && m_impl->openDrawState == key && m_impl->openDrawVtxCount + addCount <= kMaxCoalescedVerts))
+    {
+        m_impl->FlushOpenDraw();
+    }
+
+    const uint64_t vtxStart = m_impl->AllocContiguousVertices(addCount);
+    std::memcpy(m_impl->vtxRing.data() + (vtxStart & kVtxRingMask), outVerts, addCount * sizeof(GlVertex));
+
+    if (m_impl->openDrawValid &&
+        vtxStart == m_impl->openDrawVtxStart + m_impl->openDrawVtxCount)
+    {
+        m_impl->openDrawVtxCount += addCount;
+    }
+    else
+    {
+        if (m_impl->openDrawValid)
+            m_impl->FlushOpenDraw();
+        m_impl->openDrawValid = true;
+        m_impl->openDrawState = key;
+        m_impl->openDrawVtxStart = vtxStart;
+        m_impl->openDrawVtxCount = addCount;
+    }
+    if (!allowCoalesce)
+        m_impl->FlushOpenDraw();
+
+    if (perfOn)
+    {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - perfT0).count();
+        msae_perf::recordGsDraw(ms, static_cast<uint32_t>(s.prim.type), 0u);
+    }
+}
+
+void GSGlBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+{
+    if (!m_impl->vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
+        return;
+
+    switch (tex0.cld)
+    {
+    case 0u:
+    case 6u:
+    case 7u:
+        return;
+    case 1u:
+        break;
+    case 2u:
+        m_impl->producerClutCbp[0] = tex0.cbp;
+        break;
+    case 3u:
+        m_impl->producerClutCbp[1] = tex0.cbp;
+        break;
+    case 4u:
+        if (m_impl->producerClutCbp[0] == tex0.cbp && m_impl->producerClutVramEpoch == m_impl->producerLastEmittedClutEpoch)
+            return;
+        m_impl->producerClutCbp[0] = tex0.cbp;
+        break;
+    case 5u:
+        if (m_impl->producerClutCbp[1] == tex0.cbp && m_impl->producerClutVramEpoch == m_impl->producerLastEmittedClutEpoch)
+            return;
+        m_impl->producerClutCbp[1] = tex0.cbp;
+        break;
+    default:
+        return;
+    }
+
+    m_impl->producerPendingClutTex0 = tex0;
+    m_impl->producerPendingTexclut = texclut;
+    m_impl->producerClutDirty = true;
+}
+
+void GSGlBackend::BeginTransfer(const GSTransferCommand &command)
+{
+    m_impl->FlushOpenDraw();
+    m_impl->producerActiveUploadNearClut = false;
+    if (command.direction == 0u || command.direction == 2u)
+    {
+        const uint32_t dbp = command.bitbltbuf.dbp;
+        if (command.bitbltbuf.dpsm == GS_PSM_CT32 || command.bitbltbuf.dpsm == GS_PSM_CT24 ||
+            command.bitbltbuf.dpsm == GS_PSM_CT16 || command.bitbltbuf.dpsm == GS_PSM_CT16S)
+        {
+            ++m_impl->producerClutVramEpoch;
+            m_impl->producerActiveUploadNearClut = true;
+        }
+        else if (m_impl->producerLastEmittedCbp != UINT32_MAX &&
+                 std::abs(static_cast<int32_t>(dbp) - static_cast<int32_t>(m_impl->producerLastEmittedCbp)) < 64)
+        {
+            ++m_impl->producerClutVramEpoch;
+            m_impl->producerActiveUploadNearClut = true;
+        }
+        for (uint32_t &cbp : m_impl->producerClutCbp)
+        {
+            if (cbp != UINT32_MAX && std::abs(static_cast<int32_t>(dbp) - static_cast<int32_t>(cbp)) < 64)
+                cbp = UINT32_MAX;
+        }
+    }
+    m_impl->producerTransferSnapshot.x = command.trxpos.dsax;
+    m_impl->producerTransferSnapshot.y = command.trxpos.dsay;
+    m_impl->producerTransferSnapshot.totalPixels = static_cast<uint32_t>(command.trxreg.rrw) * static_cast<uint32_t>(command.trxreg.rrh);
+    m_impl->producerTransferSnapshot.copiedPixels = 0u;
+    m_impl->producerTransferSnapshot.direction = command.direction;
+    m_impl->producerTransferSnapshot.localToHostPendingBytes = 0u;
+    if (command.direction == 1u)
+    {
+        std::lock_guard<std::mutex> lock(m_impl->localToHostMutex);
+        m_impl->producerLastLocalToHostKey = GSGlBackend::Impl::LocalToHostKey{
+            command.bitbltbuf.sbp,
+            std::max<uint32_t>(command.bitbltbuf.sbw, 1u),
+            command.bitbltbuf.spsm,
+            command.trxpos.ssax,
+            command.trxpos.ssay,
+            command.trxreg.rrw,
+            command.trxreg.rrh};
+    }
+
+    GlCmd cmd{};
+    cmd.type = GlCmdType::BeginTransfer;
+    cmd.payload.transfer = command;
+    m_impl->PublishCmd(cmd);
+    if (command.direction == 1u)
+    {
+        if (m_impl->inRenderThreadRawGifDrain)
+            m_impl->DrainCommands(true);
+        else
+            m_impl->WaitForRenderDrain();
+    }
+    else if (!m_impl->glInitialized.load(std::memory_order_acquire))
+    {
+        m_impl->DrainOnProducerIfNoGl();
+    }
+}
+
+void GSGlBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
+{
+    if (!data || sizeBytes == 0u)
+        return;
+    const bool perfOn = msae_perf::enabled();
+    const auto perfT0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    m_impl->FlushOpenDraw();
+    uint32_t offset = 0u;
+    while (offset < sizeBytes)
+    {
+        const uint32_t chunk = std::min<uint32_t>(sizeBytes - offset, static_cast<uint32_t>(kUploadRingCapacity / 2u));
+        const uint64_t uploadOff = m_impl->AllocUploadBytes(data + offset, chunk);
+        GlCmd cmd{};
+        cmd.type = GlCmdType::UploadImage;
+        cmd.u0 = chunk;
+        cmd.uploadOffset = uploadOff;
+        m_impl->PublishCmd(cmd);
+        offset += chunk;
+    }
+
+    if (!m_impl->glInitialized.load(std::memory_order_acquire))
+        m_impl->DrainOnProducerIfNoGl();
+
+    if (perfOn)
+        msae_perf::recordGsUpload(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - perfT0).count());
+}
+
+void GSGlBackend::Flush()
+{
+    m_impl->FlushOpenDraw();
+}
+
+void GSGlBackend::TextureFlush()
+{
+    // VRAM dirty-page epochs drive texture cache invalidation; TEXFLUSH does not need to break batching.
+}
+
+void GSGlBackend::Sync(GSSyncReason reason)
+{
+    m_impl->FlushOpenDraw();
+    // Only synchronous CPU readback / snapshot needs RenderThread drain;
+    // Finish/Reset/Presentation proceed asynchronously in FIFO order.
+    if (reason == GSSyncReason::LocalToHost || reason == GSSyncReason::DebugReadback)
+        m_impl->WaitForRenderDrain();
+}
+
+PresentationFrame GSGlBackend::Present(const GSPresentationRequest &)
+{
+    // Direct GPU presentation path is active (RenderDirectHostPresent).
+    return {};
+}
+
+bool GSGlBackend::RenderDirectHostPresent(const GSPresentationRequest &request, int hostWidth, int hostHeight)
+{
+    return m_impl->RenderPresent(request, hostWidth, hostHeight);
+}
+
+bool GSGlBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
+{
+    m_impl->FlushOpenDraw();
+    GlCmd cmd{};
+    cmd.type = GlCmdType::ClearFramebuffer;
+    cmd.payload.clear.context = context;
+    cmd.payload.clear.rgba = rgba;
+    m_impl->PublishCmd(cmd);
+    if (!m_impl->glInitialized.load(std::memory_order_acquire))
+        m_impl->DrainOnProducerIfNoGl();
+    return true;
+}
+
+uint32_t GSGlBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
+{
+    m_impl->WaitForRenderDrain();
+    std::lock_guard<std::mutex> lock(m_impl->localToHostMutex);
+    if (!dst || maxBytes == 0u || m_impl->localToHostReadPos >= m_impl->localToHostBuffer.size())
+        return 0u;
+    const size_t count = std::min<size_t>(maxBytes, m_impl->localToHostBuffer.size() - m_impl->localToHostReadPos);
+    std::memcpy(dst, m_impl->localToHostBuffer.data() + m_impl->localToHostReadPos, count);
+    m_impl->localToHostReadPos += count;
+    m_impl->activeTransferState.localToHostPendingBytes = m_impl->localToHostBuffer.size() - m_impl->localToHostReadPos;
+    return static_cast<uint32_t>(count);
+}
+
+uint32_t GSGlBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
+{
+    m_impl->WaitForRenderDrain();
+    return m_impl->ReadVramPixel(psm, base, bw, x, y);
+}
+
+void GSGlBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+{
+    m_impl->WaitForRenderDrain();
+    m_impl->WriteVramPixel(psm, base, bw, x, y, value);
+}
+
+void GSGlBackend::SnapshotVram(std::vector<uint8_t> &out) const
+{
+    m_impl->WaitForRenderDrain();
+    if (!m_impl->vram || m_impl->vramSize == 0u)
+    {
+        out.clear();
+        return;
+    }
+    out.assign(m_impl->vram, m_impl->vram + m_impl->vramSize);
+}
+
+GSTransferSnapshot GSGlBackend::GetTransferSnapshot() const
+{
+    return m_impl->activeTransferState;
+}
+
+namespace msae_gs
+{
+    void glRegisterRawGifConsumer(GSRasterBackend *backend, void *ctx, void (*cb)(void *, uint8_t, const uint8_t *, uint32_t, uint32_t, uint32_t))
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (!impl)
+            return;
+        impl->rawGifCallbackCtx = ctx;
+        impl->rawGifCallback = cb;
+    }
+
+    bool glTryEnqueueRawGif(GSRasterBackend *backend, const uint8_t *data, uint32_t sizeBytes)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return false;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        return impl && impl->TryEnqueueRawGif(data, sizeBytes);
+    }
+
+    bool glTryEnqueueRawGifNativeUpload(GSRasterBackend *backend,
+                                        uint64_t bitbltbuf,
+                                        uint64_t trxpos,
+                                        uint64_t trxreg,
+                                        uint64_t trxdir,
+                                        const uint8_t *data,
+                                        uint32_t sizeBytes)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return false;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        return impl && impl->TryEnqueueRawGifNativeUpload(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
+    }
+
+    bool glTryEnqueueRawGifClear(GSRasterBackend *backend, uint8_t kind, uint32_t u0, uint32_t u1)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return false;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        return impl && impl->TryEnqueueRawGifClear(kind, u0, u1);
+    }
+
+    void glDrainRawGifOnRenderThread(GSRasterBackend *backend)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (impl)
+            impl->DrainRawGifOnRenderThread();
+    }
+
+    uint64_t glGetRawGifWriteCursor(GSRasterBackend *backend)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return 0ull;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        return impl ? impl->rawGifDescWrite.load(std::memory_order_acquire) : 0ull;
+    }
+
+    void glDrainRawGifUpToOnRenderThread(GSRasterBackend *backend, uint64_t targetWrite)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (impl)
+            impl->DrainRawGifOnRenderThread(targetWrite);
+    }
+
+    bool glDrainActiveOnRenderThread()
+    {
+        auto *impl = GSGlBackend::Impl::s_activeGlImpl;
+        return impl && impl->DrainPendingWorkOnRenderThread();
+    }
+
+    void glResetStateForHostOnRenderThread()
+    {
+        auto *impl = GSGlBackend::Impl::s_activeGlImpl;
+        if (impl)
+            impl->ResetGlStateForHostOnRenderThread();
+    }
+
+    void glWaitForRawGifDrain(GSRasterBackend *backend, uint32_t siteId = 0u)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (impl)
+            impl->WaitForRawGifDrain(siteId);
+    }
+
+    bool glTryConsumeLocalToHostAsync(GSRasterBackend *backend, uint8_t *dst, uint32_t maxBytes, uint32_t &outBytes)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent() || !dst || maxBytes == 0u)
+            return false;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (!impl || !impl->glInitialized.load(std::memory_order_acquire))
+            return false;
+        std::lock_guard<std::mutex> lock(impl->localToHostMutex);
+        const GSGlBackend::Impl::LocalToHostCacheEntry *best = nullptr;
+        for (const auto &e : impl->l2hCache)
+        {
+            if (e.data.size() != maxBytes)
+                continue;
+            if (e.key == impl->producerLastLocalToHostKey)
+            {
+                best = &e;
+                break;
+            }
+            if (!best || e.seq > best->seq)
+                best = &e;
+        }
+        if (!best || best->data.empty())
+        {
+            return false;
+        }
+        const uint32_t count = std::min<uint32_t>(maxBytes, static_cast<uint32_t>(best->data.size()));
+        std::memcpy(dst, best->data.data(), count);
+        outBytes = count;
+        return true;
+    }
+
+    void glRecordAsyncGifProfile(GSRasterBackend *backend, uint64_t scanNs, uint64_t enqNs, uint64_t syncFallbackNs)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (!impl)
+            return;
+        if (scanNs)
+            impl->asyncScanNs.fetch_add(scanNs, std::memory_order_relaxed);
+        if (enqNs)
+            impl->asyncEnqNs.fetch_add(enqNs, std::memory_order_relaxed);
+        if (syncFallbackNs)
+            impl->asyncSyncFallbackNs.fetch_add(syncFallbackNs, std::memory_order_relaxed);
+    }
+
+    bool glTrySubmitPackedTriStrip(
+        GSRasterBackend *backend,
+        const GSDrawState &state,
+        const uint8_t *data,
+        uint32_t nloop,
+        bool isXyzf2,
+        GSVertex *vtxQueue,
+        int &vtxCount,
+        int &vtxIndex,
+        float &curS,
+        float &curT,
+        float &curQ,
+        uint8_t &curR,
+        uint8_t &curG,
+        uint8_t &curB,
+        uint8_t &curA,
+        uint16_t curU,
+        uint16_t curV,
+        uint8_t curFog)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent() || !data || !vtxQueue)
+            return false;
+
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (!impl)
+            return false;
+
+        const bool perfOn = msae_perf::enabled();
+        const auto perfT0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        static const bool diagOn = msae_perf::enabled();
+
+        const GSContext &ctx = state.context;
+        const uint8_t primType = state.prim.type;
+        const bool ztstZero = (((ctx.test >> 17u) & 3u) == 0u);
+        const bool zWriteActive = !ztstZero && !ctx.zbuf.zmask;
+        const bool fbmskCull = (ctx.frame.fbmsk == 0xFFFFFFFFu && !zWriteActive);
+        const bool cullAll = ztstZero || fbmskCull;
+
+        const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
+        const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
+        const float scX0 = static_cast<float>(ctx.scissor.x0);
+        const float scX1 = static_cast<float>(ctx.scissor.x1);
+        const float scY0 = static_cast<float>(ctx.scissor.y0);
+        const float scY1 = static_cast<float>(ctx.scissor.y1);
+        const uint8_t zpsm = ctx.zbuf.psm;
+        const bool fst = state.prim.fst;
+        const bool iip = state.prim.iip;
+
+        thread_local std::vector<GlVertex> stripVerts;
+        stripVerts.clear();
+        if (!cullAll && nloop > 0u)
+            stripVerts.reserve(static_cast<size_t>(nloop) * 3u);
+
+        uint64_t localBatches = 0ull;
+        uint64_t localZtst = 0ull;
+        uint64_t localFbmsk = 0ull;
+        uint64_t localScissor = 0ull;
+        uint64_t localDegen = 0ull;
+        uint64_t localKept = 0ull;
+
+        auto toGlVert = [&](const GSVertex &src, const GSVertex &colorSrc, float fx, float fy) noexcept -> GlVertex
+        {
+            GlVertex gv{};
+            gv.x = fx;
+            gv.y = fy;
+            gv.z = normalizeZ(src.z, zpsm);
+            if (fst)
+            {
+                gv.s = static_cast<float>(src.u) * (1.0f / 16.0f);
+                gv.t = static_cast<float>(src.v) * (1.0f / 16.0f);
+                gv.q = 1.0f;
+            }
+            else
+            {
+                gv.s = src.s;
+                gv.t = src.t;
+                gv.q = src.q;
+            }
+            gv.r = colorSrc.r;
+            gv.g = colorSrc.g;
+            gv.b = colorSrc.b;
+            gv.a = colorSrc.a;
+            gv.fog = src.fog;
+            return gv;
+        };
+
+        auto load64 = [](const uint8_t *p) noexcept -> uint64_t
+        {
+            uint64_t v;
+            std::memcpy(&v, p, 8u);
+            return v;
+        };
+
+        const uint8_t *ptr = data;
+        for (uint32_t loop = 0u; loop < nloop; ++loop, ptr += 48u)
+        {
+            const uint64_t stLo = load64(ptr);
+            const uint64_t stHi = load64(ptr + 8u);
+            const uint64_t colLo = load64(ptr + 16u);
+            const uint64_t colHi = load64(ptr + 24u);
+            const uint64_t xyzLo = load64(ptr + 32u);
+            const uint64_t xyzHi = load64(ptr + 40u);
+
+            const uint32_t sBits = static_cast<uint32_t>(stLo & 0xFFFFFFFFu);
+            const uint32_t tBits = static_cast<uint32_t>((stLo >> 32u) & 0xFFFFFFFFu);
+            const uint32_t qBits = static_cast<uint32_t>(stHi & 0xFFFFFFFFu);
+            std::memcpy(&curS, &sBits, 4u);
+            std::memcpy(&curT, &tBits, 4u);
+            std::memcpy(&curQ, &qBits, 4u);
+            if (curQ == 0.0f)
+                curQ = 1.0f;
+
+            curR = static_cast<uint8_t>(colLo & 0xFFu);
+            curG = static_cast<uint8_t>((colLo >> 32u) & 0xFFu);
+            curB = static_cast<uint8_t>(colHi & 0xFFu);
+            curA = static_cast<uint8_t>((colHi >> 32u) & 0xFFu);
+
+            const uint16_t vx = static_cast<uint16_t>(xyzLo & 0xFFFFu);
+            const uint16_t vy = static_cast<uint16_t>((xyzLo >> 32u) & 0xFFFFu);
+            const uint32_t vz = isXyzf2
+                                    ? static_cast<uint32_t>((xyzHi >> 4u) & 0xFFFFFFu)
+                                    : static_cast<uint32_t>(xyzHi & 0xFFFFFFFFu);
+            const uint8_t vfog = isXyzf2
+                                     ? static_cast<uint8_t>((xyzHi >> 36u) & 0xFFu)
+                                     : curFog;
+            const bool drawing = ((xyzHi >> 47u) & 1u) == 0u;
+
+            GSVertex &vtx = vtxQueue[vtxCount];
+            vtx.x = static_cast<float>(vx) * (1.0f / 16.0f);
+            vtx.y = static_cast<float>(vy) * (1.0f / 16.0f);
+            vtx.z = static_cast<float>(vz);
+            vtx.r = curR;
+            vtx.g = curG;
+            vtx.b = curB;
+            vtx.a = curA;
+            vtx.q = curQ;
+            vtx.s = curS;
+            vtx.t = curT;
+            vtx.u = curU;
+            vtx.v = curV;
+            vtx.fog = vfog;
+
+            ++vtxCount;
+            ++vtxIndex;
+            if (vtxCount >= 3)
+            {
+                if (drawing)
+                {
+                    ++localBatches;
+                    if (ztstZero)
+                    {
+                        ++localZtst;
+                    }
+                    else if (fbmskCull)
+                    {
+                        ++localFbmsk;
+                    }
+                    else
+                    {
+                        const float fx0 = vtxQueue[0].x - ofx;
+                        const float fy0 = vtxQueue[0].y - ofy;
+                        const float fx1 = vtxQueue[1].x - ofx;
+                        const float fy1 = vtxQueue[1].y - ofy;
+                        const float fx2 = vtxQueue[2].x - ofx;
+                        const float fy2 = vtxQueue[2].y - ofy;
+                        const float minX = std::min({fx0, fx1, fx2});
+                        const float maxX = std::max({fx0, fx1, fx2});
+                        const float minY = std::min({fy0, fy1, fy2});
+                        const float maxY = std::max({fy0, fy1, fy2});
+                        if (maxX < scX0 || minX > scX1 || maxY < scY0 || minY > scY1)
+                        {
+                            ++localScissor;
+                        }
+                        else
+                        {
+                            const float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
+                            if (std::fabs(denom) < 0.001f)
+                            {
+                                ++localDegen;
+                            }
+                            else
+                            {
+                                ++localKept;
+                                const GSVertex &cSrc = iip ? vtxQueue[0] : vtxQueue[2];
+                                stripVerts.push_back(toGlVert(vtxQueue[0], iip ? vtxQueue[0] : cSrc, fx0, fy0));
+                                stripVerts.push_back(toGlVert(vtxQueue[1], iip ? vtxQueue[1] : cSrc, fx1, fy1));
+                                stripVerts.push_back(toGlVert(vtxQueue[2], vtxQueue[2], fx2, fy2));
+                            }
+                        }
+                    }
+                }
+
+                if (primType == GS_PRIM_TRIANGLE)
+                {
+                    vtxCount = 0;
+                }
+                else if (primType == GS_PRIM_TRISTRIP)
+                {
+                    vtxQueue[0] = vtxQueue[1];
+                    vtxQueue[1] = vtxQueue[2];
+                    vtxCount = 2;
+                }
+                else
+                {
+                    vtxQueue[1] = vtxQueue[2];
+                    vtxCount = 2;
+                }
+            }
+        }
+
+        if (diagOn && localBatches > 0ull)
+        {
+            impl->dgSubmitBatches.fetch_add(localBatches, std::memory_order_relaxed);
+            if (localZtst) impl->dgCullZtst.fetch_add(localZtst, std::memory_order_relaxed);
+            if (localFbmsk) impl->dgCullFbmsk.fetch_add(localFbmsk, std::memory_order_relaxed);
+            if (localScissor) impl->dgCullScissor.fetch_add(localScissor, std::memory_order_relaxed);
+            if (localDegen) impl->dgCullDegen.fetch_add(localDegen, std::memory_order_relaxed);
+            if (localKept) impl->dgKeptPrims.fetch_add(localKept, std::memory_order_relaxed);
+        }
+
+        if (stripVerts.empty())
+            return true;
+
+        if (impl->producerClutDirty && state.prim.tme && isIndexedPsm(ctx.tex0.psm))
+        {
+            const GSTex0Reg &pt = impl->producerPendingClutTex0;
+            const GSTexClutReg &pc = impl->producerPendingTexclut;
+            const uint8_t fourBit = isFourBitIndexedPsm(pt.psm) ? 1u : 0u;
+            const uint32_t texclutPacked = static_cast<uint32_t>(pc.cbw) |
+                                           (static_cast<uint32_t>(pc.cou) << 6u) |
+                                           (static_cast<uint32_t>(pc.cov) << 12u);
+            const bool changed =
+                impl->producerLastEmittedCbp != pt.cbp ||
+                impl->producerLastEmittedCpsm != pt.cpsm ||
+                impl->producerLastEmittedCsm != pt.csm ||
+                impl->producerLastEmittedCsa != pt.csa ||
+                impl->producerLastEmittedFourBit != fourBit ||
+                impl->producerLastEmittedTexclut != texclutPacked ||
+                impl->producerLastEmittedClutEpoch != impl->producerClutVramEpoch;
+            if (changed)
+            {
+                impl->FlushOpenDraw();
+                GlCmd cmd{};
+                cmd.type = GlCmdType::LoadClut;
+                cmd.payload.clut.tex0 = pt;
+                cmd.payload.clut.texclut = pc;
+                impl->PublishCmd(cmd);
+                if (!impl->glInitialized.load(std::memory_order_acquire))
+                    impl->DrainOnProducerIfNoGl();
+                impl->producerLastEmittedCbp = pt.cbp;
+                impl->producerLastEmittedCpsm = pt.cpsm;
+                impl->producerLastEmittedCsm = pt.csm;
+                impl->producerLastEmittedCsa = pt.csa;
+                impl->producerLastEmittedFourBit = fourBit;
+                impl->producerLastEmittedTexclut = texclutPacked;
+                impl->producerLastEmittedClutEpoch = impl->producerClutVramEpoch;
+            }
+            impl->producerClutDirty = false;
+        }
+
+        const GlDrawKey key = makeDrawKey(state);
+        const bool allowCoalesce = (key.abe == 0u) || GSGlBackend::Impl::isHardwareBlendSupported(key.abe, key.alpha, key.pabe);
+        const GlVertex *srcVerts = stripVerts.data();
+        uint32_t remaining = static_cast<uint32_t>(stripVerts.size());
+        uint32_t srcOffset = 0u;
+        while (remaining > 0u)
+        {
+            if (impl->openDrawValid &&
+                !(allowCoalesce && impl->openDrawState == key && impl->openDrawVtxCount < kMaxCoalescedVerts))
+            {
+                impl->FlushOpenDraw();
+            }
+
+            const uint32_t availInOpen = impl->openDrawValid
+                                             ? (kMaxCoalescedVerts - impl->openDrawVtxCount)
+                                             : kMaxCoalescedVerts;
+            const uint32_t chunk = std::min(remaining, availInOpen);
+            const uint64_t vtxStart = impl->AllocContiguousVertices(chunk);
+            std::memcpy(impl->vtxRing.data() + (vtxStart & kVtxRingMask),
+                        srcVerts + srcOffset,
+                        static_cast<size_t>(chunk) * sizeof(GlVertex));
+
+            if (impl->openDrawValid &&
+                vtxStart == impl->openDrawVtxStart + impl->openDrawVtxCount)
+            {
+                impl->openDrawVtxCount += chunk;
+            }
+            else
+            {
+                if (impl->openDrawValid)
+                    impl->FlushOpenDraw();
+                impl->openDrawValid = true;
+                impl->openDrawState = key;
+                impl->openDrawVtxStart = vtxStart;
+                impl->openDrawVtxCount = chunk;
+            }
+            if (!allowCoalesce)
+                impl->FlushOpenDraw();
+
+            srcOffset += chunk;
+            remaining -= chunk;
+        }
+
+        if (perfOn && !impl->inRenderThreadRawGifDrain)
+        {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - perfT0).count();
+            msae_perf::recordGsDraw(ms, static_cast<uint32_t>(primType), 0u);
+        }
+        return true;
+    }
+} // namespace msae_gs
