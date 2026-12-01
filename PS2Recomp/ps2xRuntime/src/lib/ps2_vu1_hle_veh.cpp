@@ -1,0 +1,1321 @@
+#include "runtime/ps2_vu1_hle.h"
+
+#include "runtime/ps2_vu1.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+#include <emmintrin.h>
+#include <xmmintrin.h>
+#endif
+
+namespace ps2_vu1_hle
+{
+    namespace
+    {
+        constexpr uint32_t kOverlayBCodeBytes = 0x3488u;
+        constexpr uint64_t kOverlayBPrefixHash = 0x22f130cf314ae9f2ull;
+        constexpr uint64_t kOverlayBFullHash = 0xa446fbbbee287bb2ull;
+
+        uint64_t fnv1a64(const uint8_t *data, size_t size)
+        {
+            uint64_t hash = 0xcbf29ce484222325ull;
+            for (size_t i = 0; i < size; ++i)
+            {
+                hash ^= static_cast<uint64_t>(data[i]);
+                hash *= 0x100000001b3ull;
+            }
+            return hash;
+        }
+
+        inline float bitsToF32(uint32_t b)
+        {
+            float f = 0.0f;
+            std::memcpy(&f, &b, sizeof(f));
+            return f;
+        }
+
+        inline uint32_t f32ToBits(float f)
+        {
+            uint32_t b = 0u;
+            std::memcpy(&b, &f, sizeof(b));
+            return b;
+        }
+
+        inline int32_t s16(uint32_t v)
+        {
+            return static_cast<int32_t>(static_cast<int16_t>(v & 0xFFFFu));
+        }
+
+        inline float vuFastNorm(float f)
+        {
+            const uint32_t b = f32ToBits(f);
+            const uint32_t exp = b & 0x7F800000u;
+            if (exp == 0u)
+                return bitsToF32(b & 0x80000000u);
+            if (exp == 0x7F800000u)
+                return bitsToF32((b & 0x80000000u) | 0x7F7FFFFFu);
+            return f;
+        }
+
+        inline uint16_t readU16(const uint8_t *vuData, uint32_t qword, uint32_t lane)
+        {
+            const uint32_t off = (qword & 0x3FFu) * 16u + (lane & 3u) * 4u;
+            uint16_t v = 0u;
+            std::memcpy(&v, vuData + off, sizeof(v));
+            return v;
+        }
+
+        inline void writeU16(uint8_t *vuData, uint32_t qword, uint32_t lane, uint16_t val)
+        {
+            // Match VU1 ISW: zero-extended 16-bit integer written to full 32-bit lane.
+            const uint32_t off = (qword & 0x3FFu) * 16u + (lane & 3u) * 4u;
+            const uint32_t word = static_cast<uint32_t>(val);
+            std::memcpy(vuData + off, &word, sizeof(word));
+        }
+
+        inline __m128 loadQ(const uint8_t *vuData, uint32_t qword)
+        {
+            return _mm_loadu_ps(reinterpret_cast<const float *>(vuData + (qword & 0x3FFu) * 16u));
+        }
+
+        inline void storeQ(uint8_t *vuData, uint32_t qword, __m128 v)
+        {
+            _mm_storeu_ps(reinterpret_cast<float *>(vuData + (qword & 0x3FFu) * 16u), v);
+        }
+
+        inline void storeQ_xyz(uint8_t *vuData, uint32_t qword, __m128 v)
+        {
+            const __m128 old = loadQ(vuData, qword);
+            const __m128i xyzMask = _mm_set_epi32(0, -1, -1, -1);
+            const __m128 merged = _mm_castsi128_ps(_mm_or_si128(
+                _mm_and_si128(_mm_castps_si128(v), xyzMask),
+                _mm_andnot_si128(xyzMask, _mm_castps_si128(old))));
+            storeQ(vuData, qword, merged);
+        }
+
+        inline __m128 moveXY(__m128 dst, __m128 src)
+        {
+            return _mm_castpd_ps(_mm_move_sd(_mm_castps_pd(dst), _mm_castps_pd(src)));
+        }
+
+        inline __m128 clampFltMax(__m128 v)
+        {
+            const __m128 hi = _mm_castsi128_ps(_mm_set1_epi32(0x7F7FFFFFu));
+            const __m128 lo = _mm_castsi128_ps(_mm_set1_epi32(static_cast<int>(0xFF7FFFFFu)));
+            return _mm_max_ps(_mm_min_ps(v, hi), lo);
+        }
+
+        inline float vuDiv1Over(float w)
+        {
+            w = vuFastNorm(w);
+            if (w == 0.0f)
+            {
+                const uint32_t sign = (0x3F800000u ^ f32ToBits(w)) & 0x80000000u;
+                return bitsToF32(sign | 0x7F7FFFFFu);
+            }
+            return vuFastNorm(1.0f / w);
+        }
+
+        inline float vuRsqrt1Over(float x)
+        {
+            const uint32_t xBits = f32ToBits(vuFastNorm(x)) & 0x7FFFFFFFu;
+            const float ax = bitsToF32(xBits);
+            if (ax == 0.0f)
+            {
+                return bitsToF32(0x7F7FFFFFu);
+            }
+            return vuFastNorm(1.0f / std::sqrt(ax));
+        }
+
+        inline void clipStep(uint32_t &clip, __m128 vec, float wRaw)
+        {
+            const uint32_t wBits = f32ToBits(wRaw);
+            const uint32_t exp = wBits & 0x7F800000u;
+            const int32_t limit = static_cast<int32_t>((exp != 0u) ? (wBits & 0x7FFFFFFFu) : 0x007FFFFFu);
+
+            alignas(16) uint32_t raw[4];
+            _mm_store_ps(reinterpret_cast<float *>(raw), vec);
+
+            uint32_t flags = 0u;
+            for (int c = 0; c < 3; ++c)
+            {
+                const uint32_t a = raw[c];
+                if (static_cast<int32_t>(a) > limit)
+                    flags |= (1u << (c * 2));
+                if (static_cast<int32_t>(a ^ 0x80000000u) > limit)
+                    flags |= (1u << (c * 2 + 1));
+            }
+            clip = ((clip << 6u) | flags) & 0xFFFFFFu;
+        }
+
+        inline __m128 mat4Mul3PlusW(__m128 c0, __m128 c1, __m128 c2, __m128 c3, __m128 v)
+        {
+            const __m128 vx = clampFltMax(_mm_shuffle_ps(v, v, 0x00));
+            const __m128 vy = clampFltMax(_mm_shuffle_ps(v, v, 0x55));
+            const __m128 vz = clampFltMax(_mm_shuffle_ps(v, v, 0xAA));
+            __m128 acc = _mm_mul_ps(clampFltMax(c0), vx);
+            acc = _mm_add_ps(_mm_mul_ps(clampFltMax(c1), vy), acc);
+            acc = _mm_add_ps(_mm_mul_ps(clampFltMax(c2), vz), acc);
+            return _mm_add_ps(_mm_mul_ps(clampFltMax(c3), _mm_set1_ps(1.0f)), acc);
+        }
+
+        inline __m128 mat4Mul4(__m128 c0, __m128 c1, __m128 c2, __m128 c3, __m128 v)
+        {
+            const __m128 vx = clampFltMax(_mm_shuffle_ps(v, v, 0x00));
+            const __m128 vy = clampFltMax(_mm_shuffle_ps(v, v, 0x55));
+            const __m128 vz = clampFltMax(_mm_shuffle_ps(v, v, 0xAA));
+            const __m128 vw = clampFltMax(_mm_shuffle_ps(v, v, 0xFF));
+            __m128 acc = _mm_mul_ps(clampFltMax(c0), vx);
+            acc = _mm_add_ps(_mm_mul_ps(clampFltMax(c1), vy), acc);
+            acc = _mm_add_ps(_mm_mul_ps(clampFltMax(c2), vz), acc);
+            return _mm_add_ps(_mm_mul_ps(clampFltMax(c3), vw), acc);
+        }
+
+        inline __m128 mat3Mul3(__m128 c0, __m128 c1, __m128 c2, __m128 v)
+        {
+            const __m128 vx = clampFltMax(_mm_shuffle_ps(v, v, 0x00));
+            const __m128 vy = clampFltMax(_mm_shuffle_ps(v, v, 0x55));
+            const __m128 vz = clampFltMax(_mm_shuffle_ps(v, v, 0xAA));
+            __m128 acc = _mm_mul_ps(clampFltMax(c0), vx);
+            acc = _mm_add_ps(_mm_mul_ps(clampFltMax(c1), vy), acc);
+            return _mm_add_ps(_mm_mul_ps(clampFltMax(c2), vz), acc);
+        }
+
+        inline bool isOverlayBCode(const Vu1HleLegContext &ctx)
+        {
+            if (ctx.codeSize < kOverlayBCodeBytes || ctx.vuCode == nullptr)
+                return false;
+            thread_local uint64_t t_lastGen = ~0ull;
+            thread_local const uint8_t *t_lastCode = nullptr;
+            thread_local bool t_isOverlayB = false;
+            if (ctx.codeGeneration != t_lastGen || ctx.vuCode != t_lastCode || ctx.codeGeneration == 0ull)
+            {
+                t_lastGen = ctx.codeGeneration;
+                t_lastCode = ctx.vuCode;
+                constexpr uint32_t kVu1FullCodeBytes = 0x4000u;
+                if (ctx.codeSize >= kVu1FullCodeBytes)
+                {
+                    t_isOverlayB = (fnv1a64(ctx.vuCode, kVu1FullCodeBytes) == kOverlayBFullHash) ||
+                                   (fnv1a64(ctx.vuCode, kOverlayBCodeBytes) == kOverlayBPrefixHash);
+                }
+                else
+                {
+                    t_isOverlayB = (fnv1a64(ctx.vuCode, kOverlayBCodeBytes) == kOverlayBPrefixHash);
+                }
+            }
+            return t_isOverlayB;
+        }
+
+        struct LocalState
+        {
+            __m128 vf[32];
+            __m128 acc;
+            float q;
+            float i;
+            uint32_t clip;
+            int32_t vi[16];
+        };
+
+        void loadLocalState(LocalState &ls, const VU1State *st)
+        {
+            for (uint32_t r = 0u; r < 32u; ++r)
+                ls.vf[r] = _mm_loadu_ps(st->vf[r]);
+            ls.vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
+            ls.acc = _mm_loadu_ps(st->acc);
+            ls.q = st->q;
+            ls.i = st->i;
+            ls.clip = st->clip;
+            for (uint32_t r = 0u; r < 16u; ++r)
+                ls.vi[r] = s16(static_cast<uint32_t>(st->vi[r]));
+            ls.vi[0] = 0;
+        }
+
+        void storeLocalState(const LocalState &ls, VU1State *st)
+        {
+            for (uint32_t r = 1u; r < 32u; ++r)
+                _mm_storeu_ps(st->vf[r], ls.vf[r]);
+            _mm_storeu_ps(st->acc, ls.acc);
+            st->q = ls.q;
+            st->i = ls.i;
+            st->clip = ls.clip;
+            for (uint32_t r = 1u; r < 16u; ++r)
+                st->vi[r] = ls.vi[r];
+            st->vi[0] = 0;
+        }
+
+        // 0x0870: AABB/sphere frustum cull against 6 planes in q22..q27; writes q96.x.
+        void runFrustumCull0870(LocalState &ls, uint8_t *vuData, uint32_t top)
+        {
+            ls.vf[9] = loadQ(vuData, top);
+            ls.vf[5] = loadQ(vuData, 88u);
+            ls.vf[6] = loadQ(vuData, 89u);
+            ls.vf[7] = loadQ(vuData, 90u);
+            ls.vf[8] = loadQ(vuData, 91u);
+            ls.vf[11] = loadQ(vuData, 22u);
+            ls.vf[12] = loadQ(vuData, 23u);
+            ls.vf[13] = loadQ(vuData, 24u);
+            ls.vf[19] = loadQ(vuData, 28u);
+            ls.vf[14] = loadQ(vuData, 25u);
+            ls.vf[15] = loadQ(vuData, 26u);
+            ls.vf[16] = loadQ(vuData, 27u);
+
+            ls.vf[10] = mat4Mul3PlusW(ls.vf[5], ls.vf[6], ls.vf[7], ls.vf[8], ls.vf[9]);
+
+            const __m128 z10 = _mm_shuffle_ps(ls.vf[10], ls.vf[10], 0xAA);
+            ls.vf[20] = moveXY(ls.vf[20], _mm_add_ps(ls.vf[19], z10));
+
+            ls.vf[17] = mat3Mul3(ls.vf[11], ls.vf[12], ls.vf[13], ls.vf[10]);
+            ls.acc = mat3Mul3(ls.vf[14], ls.vf[15], ls.vf[16], ls.vf[10]);
+            ls.vf[18] = ls.acc;
+
+            ls.vf[19] = moveXY(ls.vf[19], _mm_add_ps(ls.vf[19], z10));
+            {
+                alignas(16) float f17[4], f20[4], f18[4], f19[4];
+                _mm_store_ps(f17, ls.vf[17]);
+                _mm_store_ps(f20, ls.vf[20]);
+                _mm_store_ps(f18, ls.vf[18]);
+                _mm_store_ps(f19, ls.vf[19]);
+                f20[2] = f17[3];
+                f19[2] = f18[3];
+                ls.vf[20] = _mm_load_ps(f20);
+                ls.vf[19] = _mm_load_ps(f19);
+            }
+
+            alignas(16) float f9[4];
+            _mm_store_ps(f9, ls.vf[9]);
+            clipStep(ls.clip, ls.vf[17], f9[3]);
+            clipStep(ls.clip, ls.vf[20], f9[3]);
+            clipStep(ls.clip, ls.vf[18], f9[3]);
+            clipStep(ls.clip, ls.vf[19], f9[3]);
+
+            if ((ls.clip & 0xAA9000u) != 0u)
+            {
+                ls.vi[1] = 1;
+                ls.vi[2] = 1;
+            }
+            else
+            {
+                ls.vi[1] = ((ls.clip | 0xFFFAA9u) == 0xFFFFFFu) ? 1 : 0;
+                ls.vi[2] = (ls.vi[1] != 0) ? 0 : 2;
+            }
+            writeU16(vuData, 96u, 0u, static_cast<uint16_t>(ls.vi[2]));
+        }
+
+        // Unpackers: 0x2e00 (packed pos, no rgba), 0x2ed0 (float pos, no rgba),
+        //            0x2f88 (packed pos, rgba),    0x3068 (float pos, rgba).
+        void runUnpacker(LocalState &ls, uint8_t *vuData, uint32_t top, uint32_t count,
+                         bool packedPos, bool unpackRgba)
+        {
+            const __m128 scaleItof12 = _mm_set1_ps(1.0f / 4096.0f);
+            const __m128 imm16 = _mm_set1_ps(16.0f);
+            const __m128 inv127 = _mm_set1_ps(bitsToF32(0x3C010204u));
+            const __m128 inv128 = _mm_set1_ps(bitsToF32(0x3C000000u));
+            const __m128 g66 = loadQ(vuData, 66u);
+            const __m128 g67 = loadQ(vuData, 67u);
+            const __m128i xyzMask = _mm_set_epi32(0, -1, -1, -1);
+
+            // 0x3068 (!packedPos && unpackRgba) increments vi09 twice before the loop
+            // (at 0x3070 before vi08=vi09+count, then again at 0x30a8) and increments
+            // vi09 before IBNE at 0x3100, so it executes exactly count-1 iterations.
+            const uint32_t loopCount = (!packedPos && unpackRgba && count > 0u) ? (count - 1u) : count;
+
+            for (uint32_t k = 0u; k < loopCount; ++k)
+            {
+                if (packedPos)
+                {
+                    const uint32_t posQ = (top + 2u + k) & 0x3FFu;
+                    const __m128 rawPos = loadQ(vuData, posQ);
+                    const __m128 posF = _mm_mul_ps(_mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128(rawPos)), scaleItof12), imm16);
+                    storeQ_xyz(vuData, posQ, posF);
+                    ls.vf[7] = posF;
+                }
+
+                // Normal at top + 114 + k: ITOF0.xyzw then MULi.xyz by 1/127
+                const uint32_t normQ = (top + 114u + k) & 0x3FFu;
+                const __m128 rawNorm = loadQ(vuData, normQ);
+                const __m128 normF = _mm_cvtepi32_ps(_mm_castps_si128(rawNorm));
+                const __m128 normScaled = _mm_castsi128_ps(_mm_or_si128(
+                    _mm_and_si128(_mm_castps_si128(_mm_mul_ps(normF, inv127)), xyzMask),
+                    _mm_andnot_si128(xyzMask, _mm_castps_si128(normF))));
+                storeQ(vuData, normQ, normScaled);
+                ls.vf[9] = normScaled;
+
+                // UV at top + 170 + k: ITOF12.xyzw then MULA.xy(g66) + MADD.xy(g67)
+                const uint32_t uvQ = (top + 170u + k) & 0x3FFu;
+                const __m128 rawUv = loadQ(vuData, uvQ);
+                const __m128 uvF = _mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128(rawUv)), scaleItof12);
+                const __m128 uvXY = _mm_add_ps(_mm_mul_ps(uvF, g67), _mm_mul_ps(uvF, g66));
+                const __m128 uvOut = moveXY(uvF, uvXY);
+                storeQ(vuData, uvQ, uvOut);
+                ls.vf[11] = uvOut;
+
+                if (unpackRgba)
+                {
+                    const uint32_t colQ = (top + 58u + k) & 0x3FFu;
+                    const __m128 rawCol = loadQ(vuData, colQ);
+                    const __m128 colOut = _mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128(rawCol)), inv128);
+                    storeQ(vuData, colQ, colOut);
+                    ls.vf[13] = colOut;
+                }
+            }
+            ls.vf[17] = g66;
+            ls.vf[18] = g67;
+            ls.vi[8] = s16(top + (( !packedPos && unpackRgba ) ? 3u : 4u) + count);
+            ls.vi[9] = ls.vi[8];
+            if (packedPos && !unpackRgba)
+                ls.i = 16.0f;
+            else if (!packedPos && !unpackRgba)
+                ls.i = bitsToF32(0x3C010204u);
+            else if (packedPos && unpackRgba)
+                ls.i = 16.0f;
+            else
+                ls.i = bitsToF32(0x3C000000u);
+        }
+
+        // 0x09a0 (multiply vertex color) / 0x0bb0 (replace with lit color): 4-dir + ambient.
+        void runDirLighting(LocalState &ls, uint8_t *vuData, uint32_t top, uint32_t count, bool mulVertexColor)
+        {
+            const __m128 inv128 = _mm_set1_ps(0.0078125f);
+            const __m128 zero = _mm_setzero_ps();
+
+            const __m128 r0 = loadQ(vuData, 88u);
+            const __m128 r1 = loadQ(vuData, 89u);
+            const __m128 r2 = loadQ(vuData, 90u);
+            const __m128 d0 = loadQ(vuData, 48u);
+            const __m128 d1 = loadQ(vuData, 49u);
+            const __m128 d2 = loadQ(vuData, 50u);
+
+            const __m128 l0 = mat3Mul3(d0, d1, d2, r0);
+            const __m128 l1 = mat3Mul3(d0, d1, d2, r1);
+            const __m128 l2 = mat3Mul3(d0, d1, d2, r2);
+
+            const __m128 c0 = _mm_mul_ps(loadQ(vuData, 52u), inv128);
+            const __m128 c1 = _mm_mul_ps(loadQ(vuData, 53u), inv128);
+            const __m128 c2 = _mm_mul_ps(loadQ(vuData, 54u), inv128);
+            const __m128 c3 = _mm_mul_ps(loadQ(vuData, 55u), inv128);
+            const __m128 amb = _mm_mul_ps(loadQ(vuData, 60u), inv128);
+
+            const uint32_t groups = (count + 3u) / 4u;
+            for (uint32_t g = 0u; g < groups; ++g)
+            {
+                const uint32_t base = g * 4u;
+                for (uint32_t j = 0u; j < 4u; ++j)
+                {
+                    const uint32_t idx = base + j;
+                    const __m128 n = loadQ(vuData, top + 114u + idx);
+                    const __m128 dots = _mm_max_ps(mat3Mul3(l0, l1, l2, n), zero);
+                    const __m128 diff = mat4Mul4(c0, c1, c2, c3, dots);
+                    __m128 lit = _mm_add_ps(diff, amb);
+                    if (mulVertexColor)
+                    {
+                        const __m128 vcol = loadQ(vuData, top + 58u + idx);
+                        lit = _mm_mul_ps(vcol, lit);
+                    }
+                    storeQ(vuData, top + 58u + idx, lit);
+                }
+            }
+            ls.vf[5] = l0;
+            ls.vf[6] = l1;
+            ls.vf[7] = l2;
+            ls.vf[8] = amb;
+            ls.vf[9] = c0;
+            ls.vf[10] = c1;
+            ls.vf[11] = c2;
+            ls.vf[12] = c3;
+            ls.i = 0.0078125f;
+            ls.vi[8] = s16(static_cast<uint32_t>(static_cast<int32_t>(count) - static_cast<int32_t>(groups * 4u)));
+            ls.vi[9] = s16(top + 2u + groups * 4u);
+        }
+
+        // 0x0da0: dynamic point light with inverse-world transform q92..95 & IEEE bit-hack rsqrt/sqrt.
+        void runPointLight0da0(LocalState &ls, uint8_t *vuData, uint32_t top, uint32_t count)
+        {
+            const __m128 pWorld = loadQ(vuData, 45u);
+            const __m128 m0 = loadQ(vuData, 92u);
+            const __m128 m1 = loadQ(vuData, 93u);
+            const __m128 m2 = loadQ(vuData, 94u);
+            const __m128 m3 = loadQ(vuData, 95u);
+            const __m128 lightPos = mat4Mul3PlusW(m0, m1, m2, m3, pWorld);
+
+            const __m128 inv128 = _mm_set1_ps(0.0078125f);
+            __m128 vf10 = _mm_mul_ps(loadQ(vuData, 46u), inv128);
+            const __m128 vf11Raw = loadQ(vuData, 47u);
+            alignas(16) float f11[4];
+            _mm_store_ps(f11, vf11Raw);
+            const float invRadius = vuDiv1Over(f11[0]);
+            const float radiusSq = f11[0] * f11[0];
+            const __m128 scaleY = _mm_set1_ps(f11[1]);
+            const __m128 vf10Scaled = _mm_mul_ps(vf10, scaleY);
+            const __m128 vf30 = _mm_mul_ps(vf10Scaled, _mm_set1_ps(invRadius));
+
+            const __m128 cSqrtOff = _mm_set1_ps(bitsToF32(0x4DFDD917u));
+            const __m128 cInvSqrtOff = _mm_set1_ps(bitsToF32(0x4EBE6B85u));
+            const __m128 cNegHalf = _mm_set1_ps(-0.5f);
+            const __m128 cPosHalf = _mm_set1_ps(0.5f);
+
+            const uint32_t groups = (count + 3u) / 4u;
+            for (uint32_t g = 0u; g < groups; ++g)
+            {
+                const uint32_t base = g * 4u;
+                __m128 d[4];
+                alignas(16) float r2Arr[4];
+                uint32_t inRangeMask = 0u;
+                for (uint32_t j = 0u; j < 4u; ++j)
+                {
+                    const __m128 pos = loadQ(vuData, top + 2u + base + j);
+                    d[j] = _mm_sub_ps(lightPos, pos);
+                    alignas(16) float dv[4];
+                    _mm_store_ps(dv, _mm_mul_ps(d[j], d[j]));
+                    const float r2 = (dv[0] + dv[1]) + dv[2];
+                    r2Arr[j] = r2;
+                    // SUBx.xyzw vf00, vf29, vf11.x -> negative sign bits in FMAND 0xF0
+                    // Bit 7 = x, bit 6 = y, bit 5 = z, bit 4 = w
+                    if ((f32ToBits(r2 - radiusSq) & 0x80000000u) != 0u)
+                    {
+                        inRangeMask |= (0x80u >> j);
+                    }
+                }
+                if (inRangeMask == 0u)
+                {
+                    continue;
+                }
+
+                const __m128 r2Vec = _mm_load_ps(r2Arr);
+                const __m128 r2AsFloat = _mm_cvtepi32_ps(_mm_castps_si128(r2Vec));
+                const __m128 invSqrtBitsF = _mm_add_ps(_mm_mul_ps(r2AsFloat, cNegHalf), cInvSqrtOff);
+                const __m128 sqrtBitsF = _mm_add_ps(_mm_mul_ps(r2AsFloat, cPosHalf), cSqrtOff);
+                const __m128 invSqrtVec = _mm_castsi128_ps(_mm_cvttps_epi32(invSqrtBitsF));
+                const __m128 sqrtVec = _mm_castsi128_ps(_mm_cvttps_epi32(sqrtBitsF));
+
+                alignas(16) float invSqrtArr[4];
+                alignas(16) float sqrtArr[4];
+                _mm_store_ps(invSqrtArr, invSqrtVec);
+                _mm_store_ps(sqrtArr, sqrtVec);
+
+                for (uint32_t j = 0u; j < 4u; ++j)
+                {
+                    float ndotl = 0.0f;
+                    if ((inRangeMask & (0x80u >> j)) != 0u)
+                    {
+                        const __m128 dNorm = _mm_mul_ps(d[j], _mm_set1_ps(invSqrtArr[j]));
+                        const __m128 norm = loadQ(vuData, top + 114u + base + j);
+                        alignas(16) float prod[4];
+                        _mm_store_ps(prod, _mm_mul_ps(dNorm, norm));
+                        ndotl = (prod[0] + prod[1]) + prod[2];
+                        if (ndotl < 0.0f)
+                            ndotl = 0.0f;
+                    }
+                    const __m128 attenCol = _mm_sub_ps(vf10Scaled, _mm_mul_ps(vf30, _mm_set1_ps(sqrtArr[j])));
+                    const __m128 curCol = loadQ(vuData, top + 58u + base + j);
+                    const __m128 outCol = _mm_add_ps(curCol, _mm_mul_ps(attenCol, _mm_set1_ps(ndotl)));
+                    storeQ_xyz(vuData, top + 58u + base + j, outCol);
+                }
+            }
+            ls.q = invRadius;
+            ls.i = 0.5f;
+            ls.vi[8] = s16(static_cast<uint32_t>(static_cast<int32_t>(count) - static_cast<int32_t>(groups * 4u)));
+            ls.vi[9] = s16(top + 2u + groups * 4u);
+        }
+
+        // 0x2270: Spherical reflection environment-map UV generator -> writes top+170.. and q98=(0.5,0.5,0,0).
+        void runEnvMap2270(LocalState &ls, uint8_t *vuData, uint32_t top, uint32_t count)
+        {
+            const __m128 m0 = loadQ(vuData, 88u);
+            const __m128 m1 = loadQ(vuData, 89u);
+            const __m128 m2 = loadQ(vuData, 90u);
+            const __m128 m3 = loadQ(vuData, 91u);
+
+            const __m128 half = _mm_set1_ps(0.5f);
+            const __m128 q16h = _mm_mul_ps(loadQ(vuData, 16u), half);
+            const __m128 q17h = _mm_mul_ps(loadQ(vuData, 17u), half);
+            alignas(16) float f16[4], f17[4];
+            _mm_store_ps(f16, q16h);
+            _mm_store_ps(f17, q17h);
+
+            const __m128 p0 = _mm_set_ps(0.0f, 0.0f, f17[0], f16[0]);
+            const __m128 p1 = _mm_set_ps(0.0f, 0.0f, f17[1], f16[1]);
+            const __m128 p2 = _mm_set_ps(0.0f, 0.0f, f17[2], f16[2]);
+
+            // Store (0.5, 0.5, 0.0, 0.0) into q98
+            storeQ(vuData, 98u, _mm_set_ps(0.0f, 0.0f, 0.5f, 0.5f));
+
+            // Software-pipelined loop at 0x2490..0x24a8 writes count+1 entries via SQI.xyz starting at top+170.
+            // Only indices 0..count-1 are read by the subsequent vertex kernel, but writing count+1 matches
+            // memory side-effects identically.
+            const uint32_t outCount = count + 1u;
+            float lastQ = ls.q;
+            for (uint32_t k = 0u; k < outCount; ++k)
+            {
+                const __m128 pos = loadQ(vuData, top + 2u + k);
+                const __m128 norm = loadQ(vuData, top + 114u + k);
+
+                const __m128 vp = mat4Mul3PlusW(m0, m1, m2, m3, pos);
+                const __m128 vn = mat4Mul4(m0, m1, m2, m3, norm);
+
+                alignas(16) float vpa[4];
+                _mm_store_ps(vpa, _mm_mul_ps(vp, vp));
+                const float r2 = (vpa[0] + vpa[1]) + vpa[2];
+                const float invLen = vuRsqrt1Over(r2);
+                lastQ = invLen;
+
+                const __m128 vDir = _mm_mul_ps(vp, _mm_set1_ps(invLen));
+                alignas(16) float vdn[4];
+                _mm_store_ps(vdn, _mm_mul_ps(vDir, vn));
+                const float dot = (vdn[0] + vdn[1]) + vdn[2];
+                const float twoDot = dot + dot;
+                const __m128 refl = _mm_sub_ps(_mm_mul_ps(vn, _mm_set1_ps(twoDot)), vDir);
+
+                const __m128 uv = mat3Mul3(p0, p1, p2, refl);
+                storeQ_xyz(vuData, top + 170u + k, uv);
+            }
+            ls.q = lastQ;
+            ls.i = 0.5f;
+            ls.vi[8] = -1;
+            ls.vi[11] = s16(top + 170u + outCount);
+        }
+
+        // 0x10d0 (prelit integer RGBA) & 0x1208 (float RGBA * q97 -> clamp[0,255] -> FTOI0)
+        void runVertexKernel(LocalState &ls, uint8_t *vuData, uint32_t top, uint32_t count, bool modulateColor)
+        {
+            const uint32_t ringA = readU16(vuData, 32u, 0u) & 0x3FFu;
+            const __m128 c0 = clampFltMax(ls.vf[1]);
+            const __m128 c1 = clampFltMax(ls.vf[2]);
+            const __m128 c2 = clampFltMax(ls.vf[3]);
+            const __m128 c3 = clampFltMax(ls.vf[4]);
+            const __m128 g28 = loadQ(vuData, 28u);
+            const __m128 g97 = loadQ(vuData, 97u);
+            const __m128 g98 = loadQ(vuData, 98u);
+            const __m128 immFtoi4 = _mm_set1_ps(16.0f);
+            const __m128 immFtoi12 = _mm_set1_ps(4096.0f);
+            const __m128 fogMax = _mm_set1_ps(0.99609375f);
+            const __m128 colMax = _mm_set1_ps(255.0f);
+            const __m128 zero = _mm_setzero_ps();
+            const __m128 ones = _mm_set1_ps(1.0f);
+            const __m128i xyzLaneMask = _mm_set_epi32(0, -1, -1, -1);
+
+            const __m128 g28z = _mm_shuffle_ps(g28, g28, 0xAA);
+            const __m128 g28w = _mm_shuffle_ps(g28, g28, 0xFF);
+
+            const float vf11W = vuFastNorm(_mm_cvtss_f32(_mm_shuffle_ps(ls.vf[11], ls.vf[11], 0xFF)));
+            const __m128 stZAndW = _mm_set_ps(vf11W, 1.0f, 0.0f, 0.0f);
+
+            int32_t lastPosW = 0;
+            int32_t lastAdcWord = 0;
+            for (uint32_t k = 0u; k < count; ++k)
+            {
+                const __m128 pos = loadQ(vuData, top + 2u + k);
+                const __m128 uv = loadQ(vuData, top + 170u + k);
+                const __m128 colIn = loadQ(vuData, top + 58u + k);
+
+                const __m128 px = clampFltMax(_mm_shuffle_ps(pos, pos, 0x00));
+                const __m128 py = clampFltMax(_mm_shuffle_ps(pos, pos, 0x55));
+                const __m128 pz = clampFltMax(_mm_shuffle_ps(pos, pos, 0xAA));
+
+                __m128 clipV;
+                if (k == 0u)
+                {
+                    __m128 a = _mm_mul_ps(c3, ones);
+                    a = _mm_add_ps(_mm_mul_ps(c0, px), a);
+                    a = _mm_add_ps(_mm_mul_ps(c1, py), a);
+                    clipV = _mm_add_ps(_mm_mul_ps(c2, pz), a);
+                }
+                else
+                {
+                    __m128 a = _mm_mul_ps(c0, px);
+                    a = _mm_add_ps(_mm_mul_ps(c1, py), a);
+                    a = _mm_add_ps(_mm_mul_ps(c2, pz), a);
+                    clipV = _mm_add_ps(_mm_mul_ps(c3, ones), a);
+                }
+
+                const __m128 wVec = _mm_shuffle_ps(clipV, clipV, 0xFF);
+                const float w = _mm_cvtss_f32(wVec);
+                const float qVal = vuDiv1Over(w);
+                const __m128 qVec = _mm_set1_ps(qVal);
+
+                const __m128 stSrc = _mm_add_ps(uv, g98);
+                const __m128 stq = _mm_mul_ps(_mm_shuffle_ps(stSrc, stZAndW, _MM_SHUFFLE(3, 2, 1, 0)), qVec);
+
+                __m128 rgbaOut = colIn;
+                if (modulateColor)
+                {
+                    const __m128 scaled = _mm_min_ps(_mm_max_ps(_mm_mul_ps(colIn, g97), zero), colMax);
+                    rgbaOut = _mm_castsi128_ps(_mm_cvttps_epi32(scaled));
+                }
+
+                const __m128 ndc = _mm_mul_ps(clipV, qVec);
+                const __m128i xyzI = _mm_cvttps_epi32(_mm_mul_ps(ndc, immFtoi4));
+
+                const __m128 wf = _mm_sub_ss(wVec, g28w);
+                const __m128 fogScaled = _mm_min_ss(_mm_max_ss(_mm_mul_ss(wf, g28z), zero), fogMax);
+                const int32_t fog12 = _mm_cvtsi128_si32(_mm_cvttps_epi32(_mm_mul_ss(fogScaled, immFtoi12)));
+
+                const int32_t posW = s16(readU16(vuData, top + 2u + k, 3u));
+                const int32_t adcWord = s16(static_cast<uint32_t>(fog12 | posW));
+                lastPosW = posW;
+                lastAdcWord = adcWord;
+
+                // In 0x1208, loop vertices k < count-1 overwrite w via ISW.w (zero-extended 16-bit),
+                // while the final vertex uses MFIR.w + SQ.w (sign-extended 32-bit).
+                // In 0x10d0, all vertices use MFIR.w + SQ.w (sign-extended 32-bit).
+                uint32_t wLaneBits = static_cast<uint32_t>(adcWord);
+                if (modulateColor && (k + 1u < count))
+                {
+                    wLaneBits = static_cast<uint32_t>(adcWord) & 0xFFFFu;
+                }
+
+                const __m128i xyzOut = _mm_or_si128(
+                    _mm_and_si128(xyzI, xyzLaneMask),
+                    _mm_slli_si128(_mm_cvtsi32_si128(static_cast<int32_t>(wLaneBits)), 12));
+
+                const uint32_t outBase = ringA + 1u + 3u * k;
+                storeQ(vuData, outBase + 0u, stq);
+                storeQ(vuData, outBase + 1u, rgbaOut);
+                storeQ(vuData, outBase + 2u, _mm_castsi128_ps(xyzOut));
+                ls.q = qVal;
+            }
+            storeQ(vuData, ringA, loadQ(vuData, top + 1u));
+            ls.i = modulateColor ? 255.0f : 0.99609375f;
+            ls.vi[8] = s16(top + 4u + count);
+            ls.vi[9] = s16(top + 4u + count);
+            ls.vi[10] = s16(ringA + 1u + 3u * count);
+            ls.vi[11] = lastPosW;
+            ls.vi[12] = lastAdcWord;
+            ls.vi[13] = s16(ringA);
+        }
+
+        // 0x1368: Secondary guard-band clip/ADC annotator.
+        // Returns false if a triangle triggers the polygon clipper at 0x1590
+        // (committing exact register state at pc=0x1590 when !diff so JIT finishes cleanly).
+        bool runSecondaryClip1368(LocalState &ls, Vu1HleLegContext &ctx, uint32_t top,
+                                  int32_t clipperTargetVi14, int32_t returnAddrVi15)
+        {
+            uint8_t *vuData = ctx.vuData;
+            int32_t cVi07 = s16(readU16(vuData, 32u, 0u));
+            int32_t cVi03 = static_cast<int32_t>(top);
+            int32_t cVi04 = 0x7FFF;
+            int32_t cVi10 = s16(readU16(vuData, top + 1u, 0u));
+            cVi07 = s16(static_cast<uint32_t>(cVi07 + 3));
+            cVi03 = s16(static_cast<uint32_t>(cVi03 + 2));
+            int32_t cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+            cVi10 &= cVi04;
+            cVi04 = s16(static_cast<uint32_t>(cVi04 + 1)); // 0x8000 (-32768)
+
+            __m128 cvf13 = loadQ(vuData, static_cast<uint32_t>(cVi03));
+            cVi03 = s16(static_cast<uint32_t>(cVi03 + 1));
+            const __m128 cvf5 = loadQ(vuData, 80u);
+            const __m128 cvf6 = loadQ(vuData, 81u);
+            const __m128 cvf7 = loadQ(vuData, 82u);
+            const __m128 cvf8 = loadQ(vuData, 83u);
+
+            cVi02 = s16(static_cast<uint32_t>(cVi02 | cVi04));
+            writeU16(vuData, static_cast<uint32_t>(cVi07), 3u, static_cast<uint16_t>(cVi02));
+            cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07 + 3), 3u));
+
+            __m128 cvf14 = mat4Mul3PlusW(cvf5, cvf6, cvf7, cvf8, cvf13);
+
+            const __m128 cvf9 = loadQ(vuData, 84u);
+            const __m128 cvf10 = loadQ(vuData, 85u);
+            const __m128 cvf11 = loadQ(vuData, 86u);
+            const __m128 cvf12 = loadQ(vuData, 87u);
+
+            cVi02 = s16(static_cast<uint32_t>(cVi02 | cVi04));
+            writeU16(vuData, static_cast<uint32_t>(cVi07 + 3), 3u, static_cast<uint16_t>(cVi02));
+
+            cvf13 = loadQ(vuData, static_cast<uint32_t>(cVi03));
+            cVi03 = s16(static_cast<uint32_t>(cVi03 + 1));
+            __m128 cvf17 = loadQ(vuData, static_cast<uint32_t>(cVi03 - 2));
+            cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+            cVi10 = s16(static_cast<uint32_t>(cVi10 + cVi03));
+
+            __m128 cvf15 = _mm_setzero_ps();
+            __m128 cvf16 = _mm_setzero_ps();
+            __m128 cvf18 = _mm_setzero_ps();
+            __m128 cvf19 = _mm_setzero_ps();
+            __m128 cvf20 = _mm_setzero_ps();
+            int32_t cVi05 = ls.vi[5];
+
+            do
+            {
+                alignas(16) float f14[4];
+                _mm_store_ps(f14, cvf14);
+                clipStep(ls.clip, cvf14, f14[3]);
+                cVi07 = s16(static_cast<uint32_t>(cVi07 + 3));
+
+                cvf15 = loadQ(vuData, static_cast<uint32_t>(cVi03 - 4));
+                cvf16 = loadQ(vuData, static_cast<uint32_t>(cVi03 - 3));
+                const bool takeClipBranch = (cVi02 >= 0);
+
+                cvf14 = mat4Mul3PlusW(cvf5, cvf6, cvf7, cvf8, cvf13);
+                cvf13 = loadQ(vuData, static_cast<uint32_t>(cVi03));
+                cVi03 = s16(static_cast<uint32_t>(cVi03 + 1));
+
+                if (takeClipBranch)
+                {
+                    if ((ls.clip & 0x03FFFFu) == 0u)
+                    {
+                        ls.vi[1] = 0;
+                    }
+                    else if (((ls.clip | 0xFFEFBEu) == 0xFFFFFFu) ||
+                             ((ls.clip | 0xFFDF7Du) == 0xFFFFFFu) ||
+                             ((ls.clip | 0xFFBEFBu) == 0xFFFFFFu) ||
+                             ((ls.clip | 0xFF7DF7u) == 0xFFFFFFu) ||
+                             ((ls.clip | 0xFEFBEFu) == 0xFFFFFFu) ||
+                             ((ls.clip | 0xFDF7DFu) == 0xFFFFFFu))
+                    {
+                        ls.vi[1] = 1;
+                        cVi05 = s16(static_cast<uint32_t>(cVi02 | cVi04));
+                        writeU16(vuData, static_cast<uint32_t>(cVi07 - 3), 3u, static_cast<uint16_t>(cVi05));
+                    }
+                    else
+                    {
+                        cvf18 = mat4Mul3PlusW(cvf9, cvf10, cvf11, cvf12, cvf15);
+                        cvf19 = mat4Mul3PlusW(cvf9, cvf10, cvf11, cvf12, cvf16);
+                        cvf20 = mat4Mul3PlusW(cvf9, cvf10, cvf11, cvf12, cvf17);
+                        const __m128 next15 = mat4Mul3PlusW(cvf5, cvf6, cvf7, cvf8, cvf16);
+                        {
+                            alignas(16) float f18[4], f19[4], f20[4];
+                            _mm_store_ps(f18, cvf18);
+                            _mm_store_ps(f19, cvf19);
+                            _mm_store_ps(f20, cvf20);
+                            clipStep(ls.clip, cvf18, f18[3]);
+                            clipStep(ls.clip, cvf19, f19[3]);
+                            clipStep(ls.clip, cvf20, f20[3]);
+                        }
+                        cvf15 = next15;
+                        cvf16 = mat4Mul3PlusW(cvf5, cvf6, cvf7, cvf8, cvf17);
+                        ls.vi[1] = ((ls.clip & 0x03FFFFu) != 0u) ? 1 : 0;
+                        if (ls.vi[1] != 0)
+                        {
+                            if (!kernelHleDiffEnabled())
+                            {
+                                ls.vf[5] = cvf5;
+                                ls.vf[6] = cvf6;
+                                ls.vf[7] = cvf7;
+                                ls.vf[8] = cvf8;
+                                ls.vf[9] = cvf9;
+                                ls.vf[10] = cvf10;
+                                ls.vf[11] = cvf11;
+                                ls.vf[12] = cvf12;
+                                ls.vf[13] = cvf13;
+                                ls.vf[14] = cvf14;
+                                ls.vf[15] = cvf15;
+                                ls.vf[16] = cvf16;
+                                ls.vf[17] = cvf17;
+                                ls.vf[18] = cvf18;
+                                ls.vf[19] = cvf19;
+                                ls.vf[20] = cvf20;
+                                ls.vi[2] = cVi02;
+                                ls.vi[3] = cVi03;
+                                ls.vi[4] = cVi04;
+                                ls.vi[5] = cVi05;
+                                ls.vi[7] = cVi07;
+                                ls.vi[10] = cVi10;
+                                ls.vi[14] = clipperTargetVi14;
+                                ls.vi[15] = returnAddrVi15;
+                                storeLocalState(ls, ctx.state);
+                                ctx.state->pc = 0x1590u;
+                            }
+                            return false;
+                        }
+                        cvf17 = loadQ(vuData, static_cast<uint32_t>(cVi03 - 2));
+                        {
+                            alignas(16) float f15[4], f16[4];
+                            _mm_store_ps(f15, cvf15);
+                            _mm_store_ps(f16, cvf16);
+                            clipStep(ls.clip, cvf15, f15[3]);
+                            clipStep(ls.clip, cvf16, f16[3]);
+                        }
+                        if (cVi03 == cVi10)
+                        {
+                            cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+                            break;
+                        }
+                        cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+                        continue;
+                    }
+                }
+
+                cvf17 = loadQ(vuData, static_cast<uint32_t>(cVi03 - 2));
+                cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+            } while (cVi03 != cVi10);
+
+            ls.vi[2] = cVi02;
+            ls.vi[3] = cVi03;
+            ls.vi[4] = cVi04;
+            ls.vi[5] = cVi05;
+            ls.vi[7] = cVi07;
+            ls.vi[10] = cVi10;
+            return true;
+        }
+
+        // 0x3120: Kick header block (q96.y), swap q32.x <-> q32.y (16-bit ISW), kick ringA.
+        void runXgkickSwap3120(LocalState &ls, Vu1HleLegContext &ctx, int32_t returnVi15)
+        {
+            uint8_t *vuData = ctx.vuData;
+            const uint16_t hdrQ = readU16(vuData, 96u, 1u);
+            const uint16_t rawRingA = readU16(vuData, 32u, 0u);
+            const uint16_t rawRingB = readU16(vuData, 32u, 1u);
+
+            ctx.xgkick(ctx.xgkickUser, hdrQ & 0x3FFu);
+            writeU16(vuData, 32u, 1u, rawRingA);
+            writeU16(vuData, 32u, 0u, rawRingB);
+            ctx.xgkick(ctx.xgkickUser, rawRingA & 0x3FFu);
+
+            ls.vi[1] = s16(hdrQ);
+            ls.vi[2] = s16(rawRingA);
+            ls.vi[3] = s16(rawRingB);
+            ls.vi[15] = returnVi15;
+        }
+
+        void setupPass1Globals(LocalState &ls, uint8_t *vuData)
+        {
+            ls.vf[13] = loadQ(vuData, 61u);
+            ls.vf[5] = loadQ(vuData, 65u);
+            ls.vi[2] = 62;
+            writeU16(vuData, 96u, 1u, 62u);
+            storeQ(vuData, 97u, ls.vf[13]);
+            storeQ(vuData, 98u, ls.vf[5]);
+            ls.vi[5] = 1;
+        }
+
+        void setupPass2Globals(LocalState &ls, uint8_t *vuData, uint32_t top)
+        {
+            ls.vi[6] = static_cast<int32_t>(top);
+            ls.vi[7] = s16(readU16(vuData, top + 1u, 0u)) & 0x7FFF;
+            ls.vi[4] = 0x7FFF;
+            ls.vf[13] = loadQ(vuData, 72u);
+            ls.vf[5] = loadQ(vuData, 73u);
+            ls.vi[2] = 69;
+            writeU16(vuData, 96u, 1u, 69u);
+            storeQ(vuData, 97u, ls.vf[13]);
+            storeQ(vuData, 98u, ls.vf[5]);
+        }
+
+        // 0x24c0: Vehicle setup loader -> matrix concat + inverse-world + UV init + mode dispatch.
+        bool runLoaderLeg24c0(Vu1HleLegContext &ctx)
+        {
+            VU1State *st = ctx.state;
+            uint8_t *vuData = ctx.vuData;
+
+            const int32_t vi04 = s16(readU16(vuData, 65u, 2u));
+            // Bit 5 (0x20) invokes 0x0098 (screen clear/rect with internal E-bit); keep on JIT.
+            if ((vi04 & 0x20) != 0)
+                return false;
+
+            const int32_t vi09 = s16(readU16(vuData, 65u, 3u));
+            uint32_t nextPc = 0u;
+            int32_t finalVi03 = 0;
+            switch (vi09)
+            {
+            case 0:
+                nextPc = 0x2860u;
+                finalVi03 = 1;
+                break;
+            case 1:
+                nextPc = 0x2928u;
+                finalVi03 = 2;
+                break;
+            case 2:
+                nextPc = 0x2b40u;
+                finalVi03 = 3;
+                break;
+            case 3:
+                nextPc = 0x2cb8u;
+                finalVi03 = 8;
+                break;
+            case 8:
+                nextPc = 0x31b0u;
+                finalVi03 = 8;
+                break;
+            default:
+                return false;
+            }
+
+            LocalState ls;
+            loadLocalState(ls, st);
+
+            const uint32_t top = st->top & 0x3FFu;
+            ls.vi[4] = vi04;
+            ls.vi[1] = static_cast<int32_t>(top);
+            ls.vi[8] = s16(readU16(vuData, top, 0u));
+            ls.vi[3] = 2;
+            ls.vi[2] = ls.vi[3] & vi04;
+            ls.vi[3] = 32;
+            ls.vi[14] = 0;
+
+            if (ls.vi[2] != 0)
+            {
+                // 0x0000: GIF emit helper
+                ls.vi[15] = 0x4a3;
+                uint16_t dstBlock = readU16(vuData, 32u, 0u);
+                const uint16_t kickBlock = dstBlock;
+                storeQ(vuData, dstBlock, loadQ(vuData, static_cast<uint32_t>(ls.vi[1])));
+                ls.vi[1] = s16(static_cast<uint32_t>(ls.vi[1] + 1));
+                dstBlock = static_cast<uint16_t>(dstBlock + 1u);
+                ls.vi[5] = 0x7FFF;
+                ls.vi[8] &= ls.vi[5];
+                ls.vi[6] = s16(kickBlock);
+                do
+                {
+                    const __m128 q0 = loadQ(vuData, static_cast<uint32_t>(ls.vi[1]));
+                    ls.vi[1] = s16(static_cast<uint32_t>(ls.vi[1] + 1));
+                    ls.vi[8] = s16(static_cast<uint32_t>(ls.vi[8] - 2));
+                    const __m128 q1 = loadQ(vuData, static_cast<uint32_t>(ls.vi[1]));
+                    ls.vi[1] = s16(static_cast<uint32_t>(ls.vi[1] + 1));
+                    storeQ(vuData, dstBlock, q0);
+                    dstBlock = static_cast<uint16_t>(dstBlock + 1u);
+                    storeQ(vuData, dstBlock, q1);
+                    dstBlock = static_cast<uint16_t>(dstBlock + 1u);
+                } while (ls.vi[8] > 0);
+                const uint16_t oldY = readU16(vuData, 32u, 1u);
+                ls.vi[8] = s16(oldY);
+                ctx.xgkick(ctx.xgkickUser, kickBlock & 0x3FFu);
+                writeU16(vuData, 32u, 1u, kickBlock);
+                writeU16(vuData, 32u, 0u, oldY);
+                ls.vi[2] = s16(dstBlock);
+            }
+
+            // 0x2518..0x2550 (bit 5 known clear)
+            ls.vi[3] = 1;
+            ls.vi[14] = 19;
+            ls.vi[2] = ls.vi[3] & vi04;
+            ls.vi[9] = vi09;
+            ls.vi[15] = 0x4b2;
+
+            const __m128 m12 = loadQ(vuData, 12u), m13 = loadQ(vuData, 13u), m14 = loadQ(vuData, 14u), m15 = loadQ(vuData, 15u);
+            const __m128 m8 = loadQ(vuData, 8u), m9 = loadQ(vuData, 9u), m10 = loadQ(vuData, 10u), m11 = loadQ(vuData, 11u);
+            const __m128 m16 = loadQ(vuData, 16u), m17 = loadQ(vuData, 17u), m18 = loadQ(vuData, 18u), m19 = loadQ(vuData, 19u);
+            const __m128 m4 = loadQ(vuData, 4u), m5 = loadQ(vuData, 5u), m6 = loadQ(vuData, 6u), m7 = loadQ(vuData, 7u);
+
+            if (ls.vi[2] != 0)
+            {
+                // 0x06a8: translation-only concat using q59
+                const __m128 v20 = loadQ(vuData, 59u);
+                storeQ(vuData, 84u, m12);
+                storeQ(vuData, 85u, m13);
+                storeQ(vuData, 86u, m14);
+                storeQ(vuData, 87u, mat4Mul4(m12, m13, m14, m15, v20));
+
+                storeQ(vuData, 80u, m8);
+                storeQ(vuData, 81u, m9);
+                storeQ(vuData, 82u, m10);
+                storeQ(vuData, 83u, mat4Mul4(m8, m9, m10, m11, v20));
+
+                storeQ(vuData, 88u, m16);
+                storeQ(vuData, 89u, m17);
+                storeQ(vuData, 90u, m18);
+                storeQ(vuData, 91u, mat4Mul4(m16, m17, m18, m19, v20));
+
+                ls.vf[1] = m4;
+                ls.vf[2] = m5;
+                ls.vf[3] = m6;
+                ls.vf[4] = mat4Mul4(m4, m5, m6, m7, v20);
+            }
+            else
+            {
+                // 0x0480: full 4x4 concat with object world matrix q56..59
+                ls.vi[14] = 0x90;
+                const __m128 v17 = loadQ(vuData, 56u), v18 = loadQ(vuData, 57u), v19 = loadQ(vuData, 58u), v20 = loadQ(vuData, 59u);
+
+                storeQ(vuData, 84u, mat4Mul4(m12, m13, m14, m15, v17));
+                storeQ(vuData, 85u, mat4Mul4(m12, m13, m14, m15, v18));
+                storeQ(vuData, 86u, mat4Mul4(m12, m13, m14, m15, v19));
+                storeQ(vuData, 87u, mat4Mul4(m12, m13, m14, m15, v20));
+
+                storeQ(vuData, 80u, mat4Mul4(m8, m9, m10, m11, v17));
+                storeQ(vuData, 81u, mat4Mul4(m8, m9, m10, m11, v18));
+                storeQ(vuData, 82u, mat4Mul4(m8, m9, m10, m11, v19));
+                storeQ(vuData, 83u, mat4Mul4(m8, m9, m10, m11, v20));
+
+                storeQ(vuData, 88u, mat4Mul4(m16, m17, m18, m19, v17));
+                storeQ(vuData, 89u, mat4Mul4(m16, m17, m18, m19, v18));
+                storeQ(vuData, 90u, mat4Mul4(m16, m17, m18, m19, v19));
+                storeQ(vuData, 91u, mat4Mul4(m16, m17, m18, m19, v20));
+
+                ls.vf[1] = mat4Mul4(m4, m5, m6, m7, v17);
+                ls.vf[2] = mat4Mul4(m4, m5, m6, m7, v18);
+                ls.vf[3] = mat4Mul4(m4, m5, m6, m7, v19);
+                ls.vf[4] = mat4Mul4(m4, m5, m6, m7, v20);
+            }
+
+            // 0x2590..0x25d0: point light inverse-world matrix q92..95
+            ls.vi[3] = 256;
+            ls.vi[5] = ls.vi[3] & vi04;
+            if (ls.vi[5] != 0)
+            {
+                ls.vi[15] = 0x4bb;
+                if (ls.vi[2] != 0)
+                {
+                    // 0x0820: identity rotation + translation q59 (SUBx.xyzw vf08, vf00.x == vf08)
+                    storeQ(vuData, 92u, _mm_set_ps(0.0f, 0.0f, 0.0f, 1.0f));
+                    storeQ(vuData, 93u, _mm_set_ps(0.0f, 0.0f, 1.0f, 0.0f));
+                    storeQ(vuData, 94u, _mm_set_ps(0.0f, 1.0f, 0.0f, 0.0f));
+                    storeQ(vuData, 95u, loadQ(vuData, 59u));
+                }
+                else
+                {
+                    // 0x0798: transpose orthonormal 3x3 q56..58 and compute -R^T * t
+                    alignas(16) float c0f[4], c1f[4], c2f[4], tf[4];
+                    _mm_store_ps(c0f, loadQ(vuData, 56u));
+                    _mm_store_ps(c1f, loadQ(vuData, 57u));
+                    _mm_store_ps(c2f, loadQ(vuData, 58u));
+                    _mm_store_ps(tf, loadQ(vuData, 59u));
+
+                    const __m128 rt0 = _mm_set_ps(0.0f, c2f[0], c1f[0], c0f[0]);
+                    const __m128 rt1 = _mm_set_ps(0.0f, c2f[1], c1f[1], c0f[1]);
+                    const __m128 rt2 = _mm_set_ps(0.0f, c2f[2], c1f[2], c0f[2]);
+
+                    __m128 negT = _mm_setzero_ps();
+                    negT = _mm_sub_ps(negT, _mm_mul_ps(clampFltMax(rt0), clampFltMax(_mm_set1_ps(tf[0]))));
+                    negT = _mm_sub_ps(negT, _mm_mul_ps(clampFltMax(rt1), clampFltMax(_mm_set1_ps(tf[1]))));
+                    negT = _mm_sub_ps(negT, _mm_mul_ps(clampFltMax(rt2), clampFltMax(_mm_set1_ps(tf[2]))));
+                    const __m128i xyzMask = _mm_set_epi32(0, -1, -1, -1);
+                    const __m128 oneW = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
+                    const __m128 q95 = _mm_castsi128_ps(_mm_or_si128(
+                        _mm_and_si128(_mm_castps_si128(negT), xyzMask),
+                        _mm_andnot_si128(xyzMask, _mm_castps_si128(oneW))));
+
+                    storeQ(vuData, 92u, rt0);
+                    storeQ(vuData, 93u, rt1);
+                    storeQ(vuData, 94u, rt2);
+                    storeQ(vuData, 95u, q95);
+                }
+            }
+
+            // 0x25d8..0x2640: identity UV bases
+            ls.vf[29] = _mm_set_ps(1.0f, 0.0f, 0.0f, 1.0f);
+            ls.vf[30] = _mm_set_ps(1.0f, 0.0f, 1.0f, 0.0f);
+            ls.vf[31] = _mm_set_ps(1.0f, 1.0f, 0.0f, 0.0f);
+            if ((vi04 & 0x200) == 0)
+            {
+                storeQ(vuData, 66u, ls.vf[29]);
+                storeQ(vuData, 67u, ls.vf[30]);
+                storeQ(vuData, 68u, ls.vf[31]);
+            }
+            if ((vi04 & 0x400) == 0)
+            {
+                storeQ(vuData, 74u, ls.vf[29]);
+                storeQ(vuData, 75u, ls.vf[30]);
+                storeQ(vuData, 76u, ls.vf[31]);
+            }
+
+            // Mode setup stub -> E-bit
+            setupPass1Globals(ls, vuData);
+            ls.vi[3] = finalVi03;
+
+            storeLocalState(ls, st);
+            st->pc = nextPc;
+            ctx.cyclesExecuted = 135ull;
+            return true;
+        }
+
+        // Body legs: 0x2860 (mode 0), 0x2928 (mode 1), 0x2b40 (mode 2), 0x2cb8 (mode 3), 0x31b0 (mode 8).
+        bool runBodyLegOverlayB(Vu1HleLegContext &ctx, uint32_t entryPc)
+        {
+            VU1State *st = ctx.state;
+            uint8_t *vuData = ctx.vuData;
+
+            const int32_t vi04 = s16(static_cast<uint32_t>(st->vi[4]));
+            const int32_t vi05Entry = s16(static_cast<uint32_t>(st->vi[5]));
+            const uint32_t top = st->top & 0x3FFu;
+            const int32_t vi07Raw = s16(readU16(vuData, top + 1u, 0u));
+            const uint32_t count = static_cast<uint32_t>(vi07Raw) & 0x7FFFu;
+
+            // Keep degenerate count==0 or >256 on JIT.
+            if (count == 0u || count > 256u)
+                return false;
+
+            const bool usesBodyPrep26b8 = (entryPc == 0x2860u || entryPc == 0x2b40u || entryPc == 0x2cb8u);
+            const bool twoPass = (entryPc != 0x2860u);
+            const bool pass2EnvMap = (entryPc == 0x2928u || entryPc == 0x2cb8u);
+            const bool modulateColor = usesBodyPrep26b8; // 0x1208 vs 0x10d0
+            const int32_t clipperVi14 = modulateColor ? 0x676 : 0x3c7;
+
+            LocalState ls;
+            loadLocalState(ls, st);
+            ls.vi[6] = static_cast<int32_t>(top);
+            ls.vi[7] = vi07Raw;
+
+            // ---- Frustum cull (0x0870) unless vi04 & 4 ----
+            if ((vi04 & 4) != 0)
+            {
+                ls.vi[2] = 2;
+                writeU16(vuData, 96u, 0u, 2u);
+                ls.vi[10] = 0x7FFF;
+                ls.vi[7] = static_cast<int32_t>(count);
+            }
+            else
+            {
+                runFrustumCull0870(ls, vuData, top);
+                ls.vi[10] = 0x7FFF;
+                if (ls.vi[2] == vi05Entry)
+                {
+                    // Culled batch: loop back to E-bit stop!
+                    ls.vi[4] = s16(readU16(vuData, 65u, 2u));
+                    if (twoPass)
+                    {
+                        // Modes 1/2/3/8 jump back to setupPass1Globals before their E-bit.
+                        setupPass1Globals(ls, vuData);
+                    }
+                    else
+                    {
+                        ls.vi[5] = 1;
+                    }
+                    storeLocalState(ls, st);
+                    st->pc = entryPc;
+                    ctx.cyclesExecuted = 60ull;
+                    return true;
+                }
+                ls.vi[7] = static_cast<int32_t>(count);
+            }
+
+            // ---- Unpack + optional lighting ----
+            if (usesBodyPrep26b8)
+            {
+                const bool normalsOnly = ((vi04 & 8) != 0);
+                const bool floatPos = ((vi04 & 16) != 0);
+                runUnpacker(ls, vuData, top, count, !floatPos, !normalsOnly);
+                runDirLighting(ls, vuData, top, count, !normalsOnly);
+                if ((vi04 & 256) != 0)
+                {
+                    runPointLight0da0(ls, vuData, top, count);
+                }
+                ls.vi[2] = s16(readU16(vuData, 96u, 0u));
+            }
+            else
+            {
+                // 0x2928 & 0x31b0: unpacker 0x2e00 / 0x2ed0 only (no lighting pass)
+                const bool floatPos = ((vi04 & 16) != 0);
+                runUnpacker(ls, vuData, top, count, !floatPos, false);
+            }
+
+            // ---- Pass 1: Vertex kernel -> optional 0x1368 clip -> 0x3120 XGKICK ----
+            runVertexKernel(ls, vuData, top, count, modulateColor);
+
+            const int32_t pass1ClipRet =
+                (entryPc == 0x2860u) ? 0x519 :
+                (entryPc == 0x2928u) ? 0x544 :
+                (entryPc == 0x2b40u) ? 0x575 :
+                (entryPc == 0x2cb8u) ? 0x5a4 : 0x657;
+            const int32_t pass1KickRet =
+                (entryPc == 0x2860u) ? 0x51b :
+                (entryPc == 0x2928u) ? 0x546 :
+                (entryPc == 0x2b40u) ? 0x577 :
+                (entryPc == 0x2cb8u) ? 0x5a6 : 0x659;
+
+            const int32_t clipStatus1 = s16(readU16(vuData, 96u, 0u));
+            ls.vi[3] = 128;
+            ls.vi[1] = vi04 & 128;
+            ls.vi[2] = clipStatus1;
+            if (ls.vi[1] == 0 && ls.vi[2] != 0)
+            {
+                if (!runSecondaryClip1368(ls, ctx, top, clipperVi14, pass1ClipRet))
+                {
+                    return false;
+                }
+            }
+            runXgkickSwap3120(ls, ctx, pass1KickRet);
+
+            // ---- Pass 2 (modes 1, 2, 3, 8) ----
+            if (twoPass)
+            {
+                setupPass2Globals(ls, vuData, top);
+                if (pass2EnvMap)
+                {
+                    runEnvMap2270(ls, vuData, top, count);
+                }
+                runVertexKernel(ls, vuData, top, count, modulateColor);
+
+                // Reload vi04 from 65.z in delay slot of Pass 2 kernel call
+                const int32_t vi04Pass2 = s16(readU16(vuData, 65u, 2u));
+                ls.vi[4] = vi04Pass2;
+                ls.vi[3] = 128;
+                ls.vi[1] = vi04Pass2 & 128;
+                ls.vi[2] = s16(readU16(vuData, 96u, 0u));
+
+                const int32_t pass2ClipRet =
+                    (entryPc == 0x2928u) ? 0x55c :
+                    (entryPc == 0x2b40u) ? 0x58b :
+                    (entryPc == 0x2cb8u) ? 0x5bc : 0x672;
+                const int32_t pass2KickRet =
+                    (entryPc == 0x2928u) ? 0x55e :
+                    (entryPc == 0x2b40u) ? 0x58d :
+                    (entryPc == 0x2cb8u) ? 0x5be : 0x674;
+
+                if (ls.vi[1] == 0 && ls.vi[2] != 0)
+                {
+                    if (!runSecondaryClip1368(ls, ctx, top, clipperVi14, pass2ClipRet))
+                    {
+                        return false;
+                    }
+                }
+                runXgkickSwap3120(ls, ctx, pass2KickRet);
+
+                // Restore Pass 1 globals & reload vi04 before E-bit
+                ls.vi[4] = s16(readU16(vuData, 65u, 2u));
+                setupPass1Globals(ls, vuData);
+            }
+            else
+            {
+                // 0x2860: B 0x2850; delay: ILW.z vi04, 65(vi00); 0x2850[E] IADDIU vi05, vi00, 1
+                ls.vi[4] = s16(readU16(vuData, 65u, 2u));
+                ls.vi[5] = 1;
+            }
+
+            storeLocalState(ls, st);
+            st->pc = entryPc;
+            ctx.cyclesExecuted = (twoPass ? 320ull : 180ull) + static_cast<uint64_t>(count) * (twoPass ? 85ull : 50ull);
+            return true;
+        }
+    } // namespace
+
+    bool card2HleEnabled()
+    {
+        static const bool s_on = []()
+        {
+            if (const char *v = std::getenv("MSAE_VU1_HLE_CARD2"))
+            {
+                return v[0] != '\0' && v[0] != '0';
+            }
+            if (const char *all = std::getenv("MSAE_DECOMP_ALL"))
+            {
+                return all[0] != '\0' && all[0] != '0';
+            }
+            return false;
+        }();
+        return s_on;
+    }
+
+    bool isOverlayBEntryPc(uint32_t pc)
+    {
+        return pc == 0x24c0u || pc == 0x2860u || pc == 0x2928u ||
+               pc == 0x2b40u || pc == 0x2cb8u || pc == 0x31b0u;
+    }
+
+    bool tryRunOverlayBLeg(Vu1HleLegContext &ctx)
+    {
+        if (ctx.state == nullptr || ctx.vuData == nullptr || ctx.dataSize < 0x4000u ||
+            ctx.xgkick == nullptr)
+        {
+            return false;
+        }
+        const uint32_t pc = ctx.state->pc;
+        if (!isOverlayBEntryPc(pc))
+        {
+            return false;
+        }
+        if (!isOverlayBCode(ctx))
+        {
+            return false;
+        }
+        if (pc == 0x24c0u)
+        {
+            return runLoaderLeg24c0(ctx);
+        }
+        return runBodyLegOverlayB(ctx, pc);
+    }
+} // namespace ps2_vu1_hle

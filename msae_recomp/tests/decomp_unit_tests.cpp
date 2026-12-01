@@ -1,0 +1,325 @@
+// Standalone clean-room host unit tests for all 8 decompiled Graphics & Audio
+// EE pipeline modules (msae_camera, msae_culling, msae_render_buckets,
+// msae_postfx, msae_music_stream, msae_audio_3d, msae_voice_mixer, msae_reverb).
+
+#include "msae_audio_3d.h"
+#include "msae_camera.h"
+#include "msae_culling.h"
+#include "msae_decomp_common.h"
+#include "msae_music_stream.h"
+#include "msae_postfx.h"
+#include "msae_render_buckets.h"
+#include "msae_reverb.h"
+#include "msae_voice_mixer.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace
+{
+    int g_failures = 0;
+
+    void check(bool cond, const char *name, const char *detail)
+    {
+        if (!cond)
+        {
+            std::fprintf(stderr, "[FAIL] %s: %s\n", name, detail);
+            ++g_failures;
+        }
+    }
+
+    void checkNear(float got, float expected, float tol, const char *name, const char *detail)
+    {
+        if (std::fabs(got - expected) > tol)
+        {
+            std::fprintf(stderr, "[FAIL] %s (%s): got=%g expected=%g tol=%g\n",
+                         name, detail, static_cast<double>(got), static_cast<double>(expected), static_cast<double>(tol));
+            ++g_failures;
+        }
+    }
+
+    void testCameraModule()
+    {
+        // 1. Perspective matrix (0x248CD8)
+        float mat[16] = {};
+        msae::decomp::camera::buildPerspectiveMatrix(mat, -2.0f, 2.0f, -1.0f, 1.0f, 0.5f, 100.5f);
+        checkNear(mat[0], 0.25f, 1e-6f, "camera_248CD8", "m[0] = 2n/(r-l)");
+        checkNear(mat[5], 0.50f, 1e-6f, "camera_248CD8", "m[5] = 2n/(t-b)");
+        checkNear(mat[8], 0.0f, 1e-6f, "camera_248CD8", "m[8] symmetric");
+        checkNear(mat[9], 0.0f, 1e-6f, "camera_248CD8", "m[9] symmetric");
+        checkNear(mat[10], -1.01f, 1e-5f, "camera_248CD8", "m[10] = (n+f)/(n-f)");
+        checkNear(mat[11], -1.0f, 1e-6f, "camera_248CD8", "m[11] = -1");
+        checkNear(mat[14], -1.005f, 1e-5f, "camera_248CD8", "m[14] = 2nf/(n-f)");
+
+        // 2. Frustum + guard-band plane blocks (0x280938)
+        float frustum[16] = {};
+        float guard[16] = {};
+        const float fovY = 1.04719755f; // 60 deg
+        const float aspect = 16.0f / 9.0f;
+        msae::decomp::camera::buildFrustumPlaneBlocks(frustum, guard, fovY, aspect, 640.0f, 512.0f);
+
+        // Col 0 and Col 1 are left/right planes: x components opposite, z components equal & negative.
+        checkNear(frustum[0], -frustum[1], 1e-6f, "camera_280938", "left/right x symmetry");
+        checkNear(frustum[8], frustum[9], 1e-6f, "camera_280938", "left/right z equal");
+        check(frustum[8] < 0.0f, "camera_280938", "left/right z negative");
+        // Col 2 and Col 3 are top/bottom planes: y components opposite, cos(30deg) = 0.8660254.
+        checkNear(frustum[6], 0.8660254f, 1e-5f, "camera_280938", "top plane cos(30)");
+        checkNear(frustum[7], -0.8660254f, 1e-5f, "camera_280938", "bottom plane -cos(30)");
+        checkNear(frustum[10], -0.5f, 1e-5f, "camera_280938", "top plane -sin(30)");
+        // Guard-band planes are wider than frustum planes (larger |sin|, smaller cos).
+        check(guard[0] < frustum[0], "camera_280938", "guard-band horizontal wider than frustum");
+        check(guard[6] < frustum[6], "camera_280938", "guard-band vertical wider than frustum");
+    }
+
+    void testCullingModule()
+    {
+        // 1. Frustum corner cull (0x253448)
+        const float identity[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1};
+        // Simple inward-pointing frustum planes around +Z axis (x <= z, -x <= z, y <= z, -y <= z)
+        const float planes[4][4] = {
+            {1.0f, 0.0f, 1.0f, 0.0f},
+            {-1.0f, 0.0f, 1.0f, 0.0f},
+            {0.0f, 1.0f, 1.0f, 0.0f},
+            {0.0f, -1.0f, 1.0f, 0.0f}};
+
+        // Box fully visible at z in [10, 12]
+        const float visCorners[8][4] = {
+            {-1, -1, 10, 1}, {1, -1, 10, 1}, {-1, 1, 10, 1}, {1, 1, 10, 1},
+            {-1, -1, 12, 1}, {1, -1, 12, 1}, {-1, 1, 12, 1}, {1, 1, 12, 1}};
+        float minZ = -1.0f;
+        const uint32_t vis = msae::decomp::culling::frustumCullCorners(
+            identity, planes, 0.5f, 100.0f, visCorners, 8u, nullptr, &minZ);
+        check(vis == 1u, "cull_253448", "in-frustum box should be visible");
+        checkNear(minZ, 0.5f, 1e-6f, "cull_253448", "minZ starts at nearZ=0.5 when all corners > nearZ");
+
+        // Box far outside +X plane (x in [50, 52], z in [10, 12])
+        const float outCorners[8][4] = {
+            {50, -1, 10, 1}, {52, -1, 10, 1}, {50, 1, 10, 1}, {52, 1, 10, 1},
+            {50, -1, 12, 1}, {52, -1, 12, 1}, {50, 1, 12, 1}, {52, 1, 12, 1}};
+        const uint32_t culled = msae::decomp::culling::frustumCullCorners(
+            identity, planes, 0.5f, 100.0f, outCorners, 8u, nullptr, nullptr);
+        check(culled == 0u, "cull_253448", "far-right box should be culled");
+
+        // Box enclosing camera origin -> fallback sphere test keeps it visible
+        const float originCorners[8][4] = {
+            {-5, -5, -5, 1}, {5, -5, -5, 1}, {-5, 5, -5, 1}, {5, 5, -5, 1},
+            {-5, -5, 5, 1}, {5, -5, 5, 1}, {-5, 5, 5, 1}, {5, 5, 5, 1}};
+        const uint32_t enclosing = msae::decomp::culling::frustumCullCorners(
+            identity, planes, 10.0f, 100.0f, originCorners, 8u, nullptr, nullptr);
+        check(enclosing == 1u, "cull_253448", "camera-enclosing box must pass sphere fallback");
+
+        // 2. OBB directional projection overlap (0x202E08)
+        const float dir[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+        const float halfA[3] = {2.0f, 1.0f, 2.0f};
+        const float halfB[3] = {1.0f, 1.0f, 1.0f};
+        float matBBehind[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, -5, 1};
+        float scratch[8][4] = {};
+        // B is fully behind A (z < 0) and strictly inside A's X span [-2, 2] -> returns 2
+        const int32_t rContained = msae::decomp::culling::testObbDirectionalOverlap(
+            dir, identity, halfA, matBBehind, halfB, scratch);
+        check(rContained == 2, "cull_202E08", "behind & X-contained should return 2");
+
+        // B is fully in front of A (z > 0) -> frontCountB == 8 -> returns 0
+        float matBFront[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 5, 1};
+        const int32_t rFront = msae::decomp::culling::testObbDirectionalOverlap(
+            dir, identity, halfA, matBFront, halfB, scratch);
+        check(rFront == 0, "cull_202E08", "fully in front should return 0");
+    }
+
+    void testBucketsModule()
+    {
+        // 1. GS TEX0 encoding (0x281830)
+        const uint64_t tex0 = msae::decomp::buckets::encodeGsTex0(
+            0x0100u, // basePage -> block 0x2000
+            0x0010u, // tbpOffset -> tbp0 = 0x2010
+            4u,      // tbw
+            0x13u,   // PSMT8 -> sets CLD bit 61
+            8u,      // tw (256)
+            8u,      // th (256)
+            1u,      // tcc
+            0u,      // tfx
+            true,
+            2u,      // clutPageOff -> (0x102 << 5) = 0x2040
+            4u);     // clutBlockOff -> cbp = 0x2044
+        check((tex0 & 0x3FFFull) == 0x2010ull, "buckets_281830", "TBP0 bits 0..13");
+        check(((tex0 >> 14) & 0x3Full) == 4ull, "buckets_281830", "TBW bits 14..19");
+        check(((tex0 >> 20) & 0x3Full) == 0x13ull, "buckets_281830", "PSM bits 20..25");
+        check(((tex0 >> 37) & 0x3FFFull) == 0x2044ull, "buckets_281830", "CBP bits 37..50");
+        check(((tex0 >> 61) & 0x7ull) == 1ull, "buckets_281830", "PSMT8 sets CLD=1");
+
+        // 2. VIF1 UNPACK V4_32 header (0x282168)
+        const uint32_t hdr = msae::decomp::buckets::encodeVif1UnpackHeader(9u, 0x30u);
+        check(hdr == 0x6C090030u, "buckets_282168", "VIF1 UNPACK V4_32 header encoding");
+    }
+
+    void testPostFxModule()
+    {
+        // 1. BT.601 RGBA5551 luminance
+        checkNear(msae::decomp::postfx::computeBt601LuminanceRgb5551(0x0000u), 0.0f, 1e-6f,
+                  "postfx_2172F8", "black pixel luminance");
+        // Pure white (31, 31, 31) -> (248, 248, 248) -> 248*(0.30+0.59+0.11) = 248.0
+        checkNear(msae::decomp::postfx::computeBt601LuminanceRgb5551(0x7FFFu), 248.0f, 1e-3f,
+                  "postfx_2172F8", "white pixel luminance");
+
+        // 2. Sun occlusion smoother (0x21AF80): instant rise, -16/frame decay
+        check(msae::decomp::postfx::smoothSunOcclusionCount(10, 200) == 200, "postfx_21AF80", "instant rise");
+        check(msae::decomp::postfx::smoothSunOcclusionCount(200, 10) == 184, "postfx_21AF80", "decay by 16");
+        check(msae::decomp::postfx::smoothSunOcclusionCount(20, 10) == 10, "postfx_21AF80", "clamp decay to target");
+
+        // 3. Full auto-exposure state update (0x2172F8) on uniform bright buffer
+        std::vector<uint16_t> pixels(256u * 128u, 0x7FFFu);
+        float ringBuf[2][6] = {};
+        int32_t ringCount[2] = {0, 0};
+        int32_t ringCursor[2] = {0, 0};
+        int32_t activeVp = 0;
+        float targetExp[2] = {1.0f, 1.0f};
+        float smoothedExp[2] = {1.0f, 1.0f};
+
+        msae::decomp::postfx::updateAutoExposureState(
+            pixels.data(), false, ringBuf, ringCount, ringCursor, activeVp,
+            targetExp, smoothedExp, 0.4f, 0.0f, 1.0f, 0.5f);
+        check(ringCount[0] == 1 && ringCursor[0] == 1, "postfx_2172F8", "ring count/cursor advanced");
+        check(targetExp[0] >= 0.4f && targetExp[0] < 0.5f, "postfx_2172F8", "bright scene lowers target exposure");
+        check(smoothedExp[0] < 1.0f && smoothedExp[0] > targetExp[0], "postfx_2172F8", "EMA moves toward target");
+    }
+
+    void testMusicModule()
+    {
+        msae::decomp::music::StreamWaitBoundState tracker{};
+        uint32_t state = 1u;
+        for (int i = 0; i < 7; ++i)
+        {
+            const uint32_t waiting = msae::decomp::music::checkPrebufferingBounded(0x100000u, state, tracker);
+            check(waiting == 1u && state == 1u, "music_241EA8", "polls 1..7 keep state==1");
+        }
+        const uint32_t eighth = msae::decomp::music::checkPrebufferingBounded(0x100000u, state, tracker);
+        check(eighth == 0u && state == 2u, "music_241EA8", "8th poll promotes stalled state 1->2");
+
+        check(msae::decomp::music::nextStateOnSwitchRequest(0) == 2u, "music_12FDB8", "active>=0 stops first");
+        check(msae::decomp::music::nextStateOnSwitchRequest(-1) == 4u, "music_12FDB8", "active<0 opens directly");
+    }
+
+    void testAudio3DModule()
+    {
+        msae::decomp::audio3d::Listener3D listener{};
+        listener.rightVec[0] = 1.0f;
+        listener.rightVec[1] = 0.0f;
+        listener.rightVec[2] = 0.0f;
+        listener.pos[0] = 0.0f;
+        listener.pos[1] = 0.0f;
+        listener.pos[2] = 0.0f;
+        listener.vel[0] = 0.0f;
+        listener.vel[1] = 0.0f;
+        listener.vel[2] = 0.0f;
+        listener.masterGain = 1.0f;
+
+        msae::decomp::audio3d::Emitter3D emitter{};
+        emitter.pos[0] = 10.0f; // Straight to listener's RIGHT
+        emitter.pos[1] = 0.0f;
+        emitter.pos[2] = 0.0f;
+        emitter.vel[0] = -10.0f; // Approaching listener
+        emitter.vel[1] = 0.0f;
+        emitter.vel[2] = 0.0f;
+        emitter.dir[0] = -1.0f;
+        emitter.dir[1] = 0.0f;
+        emitter.dir[2] = 0.0f;
+        emitter.baseGain = 1.0f;
+        emitter.maxDist = 100.0f;
+        emitter.rolloffExp = 1.0f;
+        emitter.refDist = 10.0f;
+        emitter.fadeStartDist = 80.0f;
+        emitter.cutoffDist = 100.0f;
+        emitter.minGain = 0.0f;
+        emitter.maxGain = 1.0f;
+        emitter.outerConeGain = 1.0f;
+        emitter.innerConeAngle = 0.0f;
+        emitter.outerConeAngle = 0.0f;
+        emitter.dopplerFactor = 1.0f;
+        emitter.scaleDistFlag = 0u;
+
+        msae::decomp::audio3d::SolverOut3D out{};
+        out.dopplerCur = 1.0f;
+        out.dopplerPrev = 1.0f;
+        out.dopplerRaw = 1.0f;
+
+        msae::decomp::audio3d::solve3dEmitter(listener, emitter, out);
+        // Straight right -> azimuth=0 -> L=sin(0)=0, R=cos(0)=1
+        checkNear(out.leftGain, 0.0f, 1e-4f, "audio3d_242730", "straight-right leftGain ~ 0");
+        checkNear(out.rightGain, 1.0f, 1e-4f, "audio3d_242730", "straight-right rightGain ~ 1");
+        // Approaching emitter -> Doppler raw = 343.3 / (343.3 - (-10))? Wait: dirUnit=(+1,0,0), vEmitter=-10 => 343.3 / 353.3?
+        // Wait: (343.3 - 0) / (343.3 - 1*(-10)) = 343.3 / 353.3; let's verify exact formula!
+        const float expectedRaw = 343.3f / (343.3f - (-10.0f));
+        checkNear(out.dopplerRaw, expectedRaw, 1e-5f, "audio3d_242730", "exact Doppler raw");
+        checkNear(out.dopplerCur, 0.5f * (1.0f + expectedRaw), 1e-5f, "audio3d_242730", "2-frame Doppler average");
+
+        // Straight ahead -> equal-power pan L == R == ~0.7071
+        emitter.pos[0] = 0.0f;
+        emitter.pos[2] = 10.0f;
+        msae::decomp::audio3d::solve3dEmitter(listener, emitter, out);
+        checkNear(out.leftGain, 0.70710678f, 1e-3f, "audio3d_242730", "center pan L ~ 0.7071");
+        checkNear(out.rightGain, 0.70710678f, 1e-3f, "audio3d_242730", "center pan R ~ 0.7071");
+    }
+
+    void testVoiceAndReverbModules()
+    {
+        // Voice comparator (0x23FCF8)
+        check(msae::decomp::voices::compareVoiceBankIds(-1, -1) == 0, "voice_23FCF8", "both -1 -> 0");
+        check(msae::decomp::voices::compareVoiceBankIds(-1, 5) == 1, "voice_23FCF8", "-1 vs active -> 1");
+        check(msae::decomp::voices::compareVoiceBankIds(5, -1) == -1, "voice_23FCF8", "active vs -1 -> -1");
+        check(msae::decomp::voices::compareVoiceBankIds(3, 7) == 0, "voice_23FCF8", "both active -> 0");
+
+        // Voice volume scaling
+        check(msae::decomp::voices::computeScaledVoiceVol(0.5f, 0.5f, 0x4000u, 1.0f) == 0x1000u,
+              "voice_240528", "volume scaling");
+
+        // Reverb zone detector (0x132B48) & SPU2 presets (0x240C18)
+        check(msae::decomp::reverb::detectReverbZoneFromWheelFlags(0x00u, 0x00u) == 0u, "reverb_132B48", "open snow");
+        check(msae::decomp::reverb::detectReverbZoneFromWheelFlags(0x40u, 0x00u) == 1u, "reverb_132B48", "front bit 6 -> tunnel");
+        check(msae::decomp::reverb::detectReverbZoneFromWheelFlags(0x00u, 0x40u) == 1u, "reverb_132B48", "rear bit 6 -> tunnel");
+        check(msae::decomp::reverb::isSpecialAudioSurface(4), "reverb_132B48", "surface 4");
+        check(msae::decomp::reverb::isSpecialAudioSurface(9), "reverb_132B48", "surface 9");
+        check(!msae::decomp::reverb::isSpecialAudioSurface(2), "reverb_132B48", "surface 2 not special");
+
+        const auto p0 = msae::decomp::reverb::selectReverbPreset(0u);
+        const auto p1 = msae::decomp::reverb::selectReverbPreset(1u);
+        check(p0.valid && p0.spu2Mode == 5u && p0.depthL == 0x666u && p0.depthR == 0x666u,
+              "reverb_240C18", "zone 0 preset mode=5 depth=0x666");
+        check(p1.valid && p1.spu2Mode == 1u && p1.depthL == 0xCCCu && p1.depthR == 0xCCCu,
+              "reverb_240C18", "zone 1 preset mode=1 depth=0xCCC");
+    }
+} // namespace
+
+int main()
+{
+    testCameraModule();
+    testCullingModule();
+    testBucketsModule();
+    testPostFxModule();
+    testMusicModule();
+    testAudio3DModule();
+    testVoiceAndReverbModules();
+
+    if (g_failures == 0)
+    {
+        std::printf("[PASS] all msae decomp unit tests passed (0 failures)\n");
+        return 0;
+    }
+    std::fprintf(stderr, "[FAIL] msae decomp unit tests had %d failure(s)\n", g_failures);
+    return 1;
+}

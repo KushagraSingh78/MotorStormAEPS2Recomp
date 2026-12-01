@@ -168,9 +168,14 @@ endif()
 # ---------------------------------------------------------------------------
 file(GLOB MSAE_RUNTIME_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/*.cpp"
 )
 
 add_executable(msae_recomp ${MSAE_RUNTIME_SOURCES})
+
+target_include_directories(msae_recomp PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp"
+)
 
 target_link_libraries(msae_recomp PRIVATE
     msae_recompiled

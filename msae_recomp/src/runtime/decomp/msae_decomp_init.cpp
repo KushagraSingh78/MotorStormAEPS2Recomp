@@ -1,0 +1,53 @@
+#include "msae_decomp_init.h"
+
+#include "msae_audio_3d.h"
+#include "msae_camera.h"
+#include "msae_culling.h"
+#include "msae_decomp_common.h"
+#include "msae_music_stream.h"
+#include "msae_postfx.h"
+#include "msae_render_buckets.h"
+#include "msae_reverb.h"
+#include "msae_voice_mixer.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+namespace msae::decomp
+{
+    void installAllHooks(PS2Runtime &runtime)
+    {
+        const bool cam = camera::isEnabled();
+        const bool cull = culling::isEnabled();
+        const bool bkt = buckets::isEnabled();
+        const bool pfx = postfx::isEnabled();
+        const bool mus = music::isEnabled();
+        const bool a3d = audio3d::isEnabled();
+        const bool vox = voices::isEnabled();
+        const bool rev = reverb::isEnabled();
+
+        if (!cam && !cull && !bkt && !pfx && !mus && !a3d && !vox && !rev)
+            return;
+
+        camera::installHooks(runtime);
+        culling::installHooks(runtime);
+        buckets::installHooks(runtime);
+        postfx::installHooks(runtime);
+        music::installHooks(runtime);
+        audio3d::installHooks(runtime);
+        voices::installHooks(runtime);
+        reverb::installHooks(runtime);
+
+        if (diffVerifyEnabled())
+        {
+            std::atexit(reportDiffSummaryAtExit);
+        }
+
+        std::fprintf(stderr,
+                     "[msae][decomp] hooks active: camera=%d culling=%d buckets=%d postfx=%d "
+                     "music=%d audio3d=%d voices=%d reverb=%d diff=%d\n",
+                     cam ? 1 : 0, cull ? 1 : 0, bkt ? 1 : 0, pfx ? 1 : 0,
+                     mus ? 1 : 0, a3d ? 1 : 0, vox ? 1 : 0, rev ? 1 : 0,
+                     diffVerifyEnabled() ? 1 : 0);
+    }
+} // namespace msae::decomp
