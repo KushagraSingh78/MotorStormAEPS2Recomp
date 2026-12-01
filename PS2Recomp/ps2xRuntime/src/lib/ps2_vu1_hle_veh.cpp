@@ -1,5 +1,6 @@
 #include "runtime/ps2_vu1_hle.h"
 
+#include "runtime/gs/gs_gl_backend.h"
 #include "runtime/ps2_vu1.h"
 
 #include <cmath>
@@ -578,10 +579,77 @@ namespace ps2_vu1_hle
             ls.vi[11] = s16(top + 170u + outCount);
         }
 
-        // 0x10d0 (prelit integer RGBA) & 0x1208 (float RGBA * q97 -> clamp[0,255] -> FTOI0)
-        void runVertexKernel(LocalState &ls, uint8_t *vuData, uint32_t top, uint32_t count, bool modulateColor)
+        struct DirectRingBuffer
         {
-            const uint32_t ringA = readU16(vuData, 32u, 0u) & 0x3FFu;
+            static constexpr uint32_t kMaxVerts = 64u;
+            bool active = false;
+            uint32_t ringA = 0u;
+            uint32_t top = 0u;
+            uint32_t count = 0u;
+            bool modulateColor = false;
+            msae_gs::DirectTriStripHeader hdr{};
+            msae_gs::DirectStripVertex verts[kMaxVerts];
+            uint32_t adcWords[kMaxVerts];
+        };
+
+        bool checkDirectEligibleTag(const Vu1HleLegContext &ctx,
+                                    const uint8_t *vuData,
+                                    uint32_t top,
+                                    uint32_t count,
+                                    msae_gs::DirectTriStripHeader &outHdr)
+        {
+            if (ctx.directTriStrip == nullptr || count < 3u || count > DirectRingBuffer::kMaxVerts)
+                return false;
+            const uint32_t tagOff = ((top + 1u) & 0x3FFu) * 16u;
+            uint64_t tagLo = 0ull, tagHi = 0ull;
+            std::memcpy(&tagLo, vuData + tagOff, 8u);
+            std::memcpy(&tagHi, vuData + tagOff + 8u, 8u);
+            const uint32_t tagNloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+            const bool tagEop = ((tagLo >> 15u) & 1u) != 0u;
+            const bool tagPre = ((tagLo >> 46u) & 1u) != 0u;
+            const uint16_t tagPrim = static_cast<uint16_t>((tagLo >> 47u) & 0x7FFu);
+            const uint32_t tagFlg = static_cast<uint32_t>((tagLo >> 58u) & 0x3u);
+            const uint32_t tagNreg = static_cast<uint32_t>((tagLo >> 60u) & 0xFu);
+            const uint32_t r0 = static_cast<uint32_t>(tagHi & 0xFu);
+            const uint32_t r1 = static_cast<uint32_t>((tagHi >> 4u) & 0xFu);
+            const uint32_t r2 = static_cast<uint32_t>((tagHi >> 8u) & 0xFu);
+            const uint32_t primType = tagPrim & 0x7u;
+            const bool primOk = !tagPre || (primType == 3u || primType == 4u || primType == 5u);
+            if (tagNloop == count && tagEop && tagFlg == 0u && tagNreg == 3u &&
+                r0 == 0x02u && r1 == 0x01u && (r2 == 0x04u || r2 == 0x05u) && primOk)
+            {
+                outHdr.vertexCount = count;
+                outHdr.primReg = tagPrim;
+                outHdr.pre = tagPre ? 1u : 0u;
+                outHdr.isXyzf2 = (r2 == 0x04u) ? 1u : 0u;
+                return true;
+            }
+            return false;
+        }
+
+        // 0x10d0 (prelit integer RGBA) & 0x1208 (float RGBA * q97 -> clamp[0,255] -> FTOI0)
+        // When directBuf != nullptr && directBuf->active && !materializeFallback, emits directly into
+        // directBuf->verts (avoiding VU1 ring RAM writes). On fallback (clipper bailout or directTriStrip
+        // returning false), materializeFallback=true repacks VU1 data RAM identically using directBuf->adcWords.
+        void runVertexKernel(LocalState &ls,
+                             uint8_t *vuData,
+                             uint32_t top,
+                             uint32_t count,
+                             bool modulateColor,
+                             DirectRingBuffer *directBuf = nullptr,
+                             bool materializeFallback = false)
+        {
+            const bool writeDirect = (directBuf != nullptr && directBuf->active && !materializeFallback);
+            const uint32_t ringA = materializeFallback
+                                       ? (directBuf->ringA & 0x3FFu)
+                                       : (readU16(vuData, 32u, 0u) & 0x3FFu);
+            if (writeDirect)
+            {
+                directBuf->ringA = ringA;
+                directBuf->top = top;
+                directBuf->count = count;
+                directBuf->modulateColor = modulateColor;
+            }
             const __m128 c0 = clampFltMax(ls.vf[1]);
             const __m128 c1 = clampFltMax(ls.vf[2]);
             const __m128 c2 = clampFltMax(ls.vf[3]);
@@ -649,58 +717,146 @@ namespace ps2_vu1_hle
                 const __m128 ndc = _mm_mul_ps(clipV, qVec);
                 const __m128i xyzI = _mm_cvttps_epi32(_mm_mul_ps(ndc, immFtoi4));
 
-                const __m128 wf = _mm_sub_ss(wVec, g28w);
-                const __m128 fogScaled = _mm_min_ss(_mm_max_ss(_mm_mul_ss(wf, g28z), zero), fogMax);
-                const int32_t fog12 = _mm_cvtsi128_si32(_mm_cvttps_epi32(_mm_mul_ss(fogScaled, immFtoi12)));
-
-                const int32_t posW = s16(readU16(vuData, top + 2u + k, 3u));
-                const int32_t adcWord = s16(static_cast<uint32_t>(fog12 | posW));
-                lastPosW = posW;
-                lastAdcWord = adcWord;
-
-                // In 0x1208, loop vertices k < count-1 overwrite w via ISW.w (zero-extended 16-bit),
-                // while the final vertex uses MFIR.w + SQ.w (sign-extended 32-bit).
-                // In 0x10d0, all vertices use MFIR.w + SQ.w (sign-extended 32-bit).
-                uint32_t wLaneBits = static_cast<uint32_t>(adcWord);
-                if (modulateColor && (k + 1u < count))
+                uint32_t wLaneBits = 0u;
+                if (materializeFallback && directBuf != nullptr)
                 {
-                    wLaneBits = static_cast<uint32_t>(adcWord) & 0xFFFFu;
+                    wLaneBits = directBuf->adcWords[k];
+                }
+                else
+                {
+                    const __m128 wf = _mm_sub_ss(wVec, g28w);
+                    const __m128 fogScaled = _mm_min_ss(_mm_max_ss(_mm_mul_ss(wf, g28z), zero), fogMax);
+                    const int32_t fog12 = _mm_cvtsi128_si32(_mm_cvttps_epi32(_mm_mul_ss(fogScaled, immFtoi12)));
+
+                    const int32_t posW = s16(readU16(vuData, top + 2u + k, 3u));
+                    const int32_t adcWord = s16(static_cast<uint32_t>(fog12 | posW));
+                    lastPosW = posW;
+                    lastAdcWord = adcWord;
+
+                    // In 0x1208, loop vertices k < count-1 overwrite w via ISW.w (zero-extended 16-bit),
+                    // while the final vertex uses MFIR.w + SQ.w (sign-extended 32-bit).
+                    // In 0x10d0, all vertices use MFIR.w + SQ.w (sign-extended 32-bit).
+                    wLaneBits = static_cast<uint32_t>(adcWord);
+                    if (modulateColor && (k + 1u < count))
+                    {
+                        wLaneBits = static_cast<uint32_t>(adcWord) & 0xFFFFu;
+                    }
                 }
 
-                const __m128i xyzOut = _mm_or_si128(
-                    _mm_and_si128(xyzI, xyzLaneMask),
-                    _mm_slli_si128(_mm_cvtsi32_si128(static_cast<int32_t>(wLaneBits)), 12));
+                if (writeDirect)
+                {
+                    alignas(16) float stqArr[4];
+                    alignas(16) uint32_t rgbaArr[4];
+                    alignas(16) uint32_t xyzArr[4];
+                    _mm_store_ps(stqArr, stq);
+                    _mm_store_si128(reinterpret_cast<__m128i *>(rgbaArr), _mm_castps_si128(rgbaOut));
+                    _mm_store_si128(reinterpret_cast<__m128i *>(xyzArr), xyzI);
 
-                const uint32_t outBase = ringA + 1u + 3u * k;
-                storeQ(vuData, outBase + 0u, stq);
-                storeQ(vuData, outBase + 1u, rgbaOut);
-                storeQ(vuData, outBase + 2u, _mm_castsi128_ps(xyzOut));
-                ls.q = qVal;
+                    msae_gs::DirectStripVertex &dv = directBuf->verts[k];
+                    const uint16_t vx = static_cast<uint16_t>(xyzArr[0] & 0xFFFFu);
+                    const uint16_t vy = static_cast<uint16_t>(xyzArr[1] & 0xFFFFu);
+                    dv.x = static_cast<float>(vx) * (1.0f / 16.0f);
+                    dv.y = static_cast<float>(vy) * (1.0f / 16.0f);
+                    dv.z = (directBuf->hdr.isXyzf2 != 0u)
+                               ? ((xyzArr[2] >> 4u) & 0xFFFFFFu)
+                               : xyzArr[2];
+                    dv.s = stqArr[0];
+                    dv.t = stqArr[1];
+                    dv.q = stqArr[2];
+                    dv.r = static_cast<uint8_t>(rgbaArr[0] & 0xFFu);
+                    dv.g = static_cast<uint8_t>(rgbaArr[1] & 0xFFu);
+                    dv.b = static_cast<uint8_t>(rgbaArr[2] & 0xFFu);
+                    dv.a = static_cast<uint8_t>(rgbaArr[3] & 0xFFu);
+                    dv.fog = static_cast<uint8_t>((wLaneBits >> 4u) & 0xFFu);
+                    dv.adc = static_cast<uint8_t>((wLaneBits >> 15u) & 1u);
+                    dv.pad = 0u;
+                    directBuf->adcWords[k] = wLaneBits;
+                }
+                else
+                {
+                    const __m128i xyzOut = _mm_or_si128(
+                        _mm_and_si128(xyzI, xyzLaneMask),
+                        _mm_slli_si128(_mm_cvtsi32_si128(static_cast<int32_t>(wLaneBits)), 12));
+
+                    const uint32_t outBase = ringA + 1u + 3u * k;
+                    storeQ(vuData, outBase + 0u, stq);
+                    storeQ(vuData, outBase + 1u, rgbaOut);
+                    storeQ(vuData, outBase + 2u, _mm_castsi128_ps(xyzOut));
+                }
+                if (!materializeFallback)
+                {
+                    ls.q = qVal;
+                }
             }
-            storeQ(vuData, ringA, loadQ(vuData, top + 1u));
-            ls.i = modulateColor ? 255.0f : 0.99609375f;
-            ls.vi[8] = s16(top + 4u + count);
-            ls.vi[9] = s16(top + 4u + count);
-            ls.vi[10] = s16(ringA + 1u + 3u * count);
-            ls.vi[11] = lastPosW;
-            ls.vi[12] = lastAdcWord;
-            ls.vi[13] = s16(ringA);
+            if (!writeDirect)
+            {
+                storeQ(vuData, ringA, loadQ(vuData, top + 1u));
+            }
+            if (!materializeFallback)
+            {
+                ls.i = modulateColor ? 255.0f : 0.99609375f;
+                ls.vi[8] = s16(top + 4u + count);
+                ls.vi[9] = s16(top + 4u + count);
+                ls.vi[10] = s16(ringA + 1u + 3u * count);
+                ls.vi[11] = lastPosW;
+                ls.vi[12] = lastAdcWord;
+                ls.vi[13] = s16(ringA);
+            }
         }
 
         // 0x1368: Secondary guard-band clip/ADC annotator.
         // Returns false if a triangle triggers the polygon clipper at 0x1590
         // (committing exact register state at pc=0x1590 when !diff so JIT finishes cleanly).
         bool runSecondaryClip1368(LocalState &ls, Vu1HleLegContext &ctx, uint32_t top,
-                                  int32_t clipperTargetVi14, int32_t returnAddrVi15)
+                                  int32_t clipperTargetVi14, int32_t returnAddrVi15,
+                                  DirectRingBuffer *directBuf = nullptr)
         {
             uint8_t *vuData = ctx.vuData;
+            const bool directMode = (directBuf != nullptr && directBuf->active);
+            const uint32_t ringA = directMode ? directBuf->ringA : 0u;
+            const uint32_t directCount = directMode ? directBuf->count : 0u;
+
+            auto readRingAdc = [&](int32_t qAddr) -> uint16_t
+            {
+                if (directMode)
+                {
+                    const int32_t rel = qAddr - static_cast<int32_t>(ringA + 3u);
+                    if (rel >= 0 && (rel % 3) == 0)
+                    {
+                        const uint32_t idx = static_cast<uint32_t>(rel / 3);
+                        if (idx < directCount)
+                            return static_cast<uint16_t>(directBuf->adcWords[idx] & 0xFFFFu);
+                    }
+                }
+                return readU16(vuData, static_cast<uint32_t>(qAddr), 3u);
+            };
+
+            auto writeRingAdc = [&](int32_t qAddr, uint16_t val)
+            {
+                if (directMode)
+                {
+                    const int32_t rel = qAddr - static_cast<int32_t>(ringA + 3u);
+                    if (rel >= 0 && (rel % 3) == 0)
+                    {
+                        const uint32_t idx = static_cast<uint32_t>(rel / 3);
+                        if (idx < directCount)
+                        {
+                            directBuf->adcWords[idx] = (directBuf->adcWords[idx] & ~0xFFFFu) | static_cast<uint32_t>(val);
+                            directBuf->verts[idx].adc = static_cast<uint8_t>((val >> 15u) & 1u);
+                            return;
+                        }
+                    }
+                }
+                writeU16(vuData, static_cast<uint32_t>(qAddr), 3u, val);
+            };
+
             int32_t cVi07 = s16(readU16(vuData, 32u, 0u));
             int32_t cVi03 = static_cast<int32_t>(top);
             int32_t cVi04 = 0x7FFF;
             int32_t cVi10 = s16(readU16(vuData, top + 1u, 0u));
             cVi07 = s16(static_cast<uint32_t>(cVi07 + 3));
             cVi03 = s16(static_cast<uint32_t>(cVi03 + 2));
-            int32_t cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+            int32_t cVi02 = s16(readRingAdc(cVi07));
             cVi10 &= cVi04;
             cVi04 = s16(static_cast<uint32_t>(cVi04 + 1)); // 0x8000 (-32768)
 
@@ -712,8 +868,8 @@ namespace ps2_vu1_hle
             const __m128 cvf8 = loadQ(vuData, 83u);
 
             cVi02 = s16(static_cast<uint32_t>(cVi02 | cVi04));
-            writeU16(vuData, static_cast<uint32_t>(cVi07), 3u, static_cast<uint16_t>(cVi02));
-            cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07 + 3), 3u));
+            writeRingAdc(cVi07, static_cast<uint16_t>(cVi02));
+            cVi02 = s16(readRingAdc(cVi07 + 3));
 
             __m128 cvf14 = mat4Mul3PlusW(cvf5, cvf6, cvf7, cvf8, cvf13);
 
@@ -723,12 +879,12 @@ namespace ps2_vu1_hle
             const __m128 cvf12 = loadQ(vuData, 87u);
 
             cVi02 = s16(static_cast<uint32_t>(cVi02 | cVi04));
-            writeU16(vuData, static_cast<uint32_t>(cVi07 + 3), 3u, static_cast<uint16_t>(cVi02));
+            writeRingAdc(cVi07 + 3, static_cast<uint16_t>(cVi02));
 
             cvf13 = loadQ(vuData, static_cast<uint32_t>(cVi03));
             cVi03 = s16(static_cast<uint32_t>(cVi03 + 1));
             __m128 cvf17 = loadQ(vuData, static_cast<uint32_t>(cVi03 - 2));
-            cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+            cVi02 = s16(readRingAdc(cVi07));
             cVi10 = s16(static_cast<uint32_t>(cVi10 + cVi03));
 
             __m128 cvf15 = _mm_setzero_ps();
@@ -768,7 +924,7 @@ namespace ps2_vu1_hle
                     {
                         ls.vi[1] = 1;
                         cVi05 = s16(static_cast<uint32_t>(cVi02 | cVi04));
-                        writeU16(vuData, static_cast<uint32_t>(cVi07 - 3), 3u, static_cast<uint16_t>(cVi05));
+                        writeRingAdc(cVi07 - 3, static_cast<uint16_t>(cVi05));
                     }
                     else
                     {
@@ -790,6 +946,12 @@ namespace ps2_vu1_hle
                         ls.vi[1] = ((ls.clip & 0x03FFFFu) != 0u) ? 1 : 0;
                         if (ls.vi[1] != 0)
                         {
+                            if (directMode)
+                            {
+                                runVertexKernel(ls, vuData, directBuf->top, directBuf->count,
+                                                directBuf->modulateColor, directBuf, /*materializeFallback=*/true);
+                                directBuf->active = false;
+                            }
                             if (!kernelHleDiffEnabled())
                             {
                                 ls.vf[5] = cvf5;
@@ -831,16 +993,16 @@ namespace ps2_vu1_hle
                         }
                         if (cVi03 == cVi10)
                         {
-                            cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+                            cVi02 = s16(readRingAdc(cVi07));
                             break;
                         }
-                        cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+                        cVi02 = s16(readRingAdc(cVi07));
                         continue;
                     }
                 }
 
                 cvf17 = loadQ(vuData, static_cast<uint32_t>(cVi03 - 2));
-                cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07), 3u));
+                cVi02 = s16(readRingAdc(cVi07));
             } while (cVi03 != cVi10);
 
             ls.vi[2] = cVi02;
@@ -852,8 +1014,9 @@ namespace ps2_vu1_hle
             return true;
         }
 
-        // 0x3120: Kick header block (q96.y), swap q32.x <-> q32.y (16-bit ISW), kick ringA.
-        void runXgkickSwap3120(LocalState &ls, Vu1HleLegContext &ctx, int32_t returnVi15)
+        // 0x3120: Kick header block (q96.y), swap q32.x <-> q32.y (16-bit ISW), kick ringA (or Direct VBO).
+        void runXgkickSwap3120(LocalState &ls, Vu1HleLegContext &ctx, int32_t returnVi15,
+                               DirectRingBuffer *directBuf = nullptr)
         {
             uint8_t *vuData = ctx.vuData;
             const uint16_t hdrQ = readU16(vuData, 96u, 1u);
@@ -863,7 +1026,18 @@ namespace ps2_vu1_hle
             ctx.xgkick(ctx.xgkickUser, hdrQ & 0x3FFu);
             writeU16(vuData, 32u, 1u, rawRingA);
             writeU16(vuData, 32u, 0u, rawRingB);
-            ctx.xgkick(ctx.xgkickUser, rawRingA & 0x3FFu);
+
+            const bool directMode = (directBuf != nullptr && directBuf->active && ctx.directTriStrip != nullptr);
+            if (!directMode || !ctx.directTriStrip(ctx.xgkickUser, &directBuf->hdr, directBuf->verts))
+            {
+                if (directBuf != nullptr && directBuf->active)
+                {
+                    runVertexKernel(ls, vuData, directBuf->top, directBuf->count,
+                                    directBuf->modulateColor, directBuf, /*materializeFallback=*/true);
+                    directBuf->active = false;
+                }
+                ctx.xgkick(ctx.xgkickUser, rawRingA & 0x3FFu);
+            }
 
             ls.vi[1] = s16(hdrQ);
             ls.vi[2] = s16(rawRingA);
@@ -1193,8 +1367,10 @@ namespace ps2_vu1_hle
                 runUnpacker(ls, vuData, top, count, !floatPos, false);
             }
 
-            // ---- Pass 1: Vertex kernel -> optional 0x1368 clip -> 0x3120 XGKICK ----
-            runVertexKernel(ls, vuData, top, count, modulateColor);
+            // ---- Pass 1: Vertex kernel -> optional 0x1368 clip -> 0x3120 XGKICK (or Direct VBO) ----
+            DirectRingBuffer directBuf;
+            directBuf.active = checkDirectEligibleTag(ctx, vuData, top, count, directBuf.hdr);
+            runVertexKernel(ls, vuData, top, count, modulateColor, &directBuf);
 
             const int32_t pass1ClipRet =
                 (entryPc == 0x2860u) ? 0x519 :
@@ -1213,12 +1389,12 @@ namespace ps2_vu1_hle
             ls.vi[2] = clipStatus1;
             if (ls.vi[1] == 0 && ls.vi[2] != 0)
             {
-                if (!runSecondaryClip1368(ls, ctx, top, clipperVi14, pass1ClipRet))
+                if (!runSecondaryClip1368(ls, ctx, top, clipperVi14, pass1ClipRet, &directBuf))
                 {
                     return false;
                 }
             }
-            runXgkickSwap3120(ls, ctx, pass1KickRet);
+            runXgkickSwap3120(ls, ctx, pass1KickRet, &directBuf);
 
             // ---- Pass 2 (modes 1, 2, 3, 8) ----
             if (twoPass)
@@ -1228,7 +1404,8 @@ namespace ps2_vu1_hle
                 {
                     runEnvMap2270(ls, vuData, top, count);
                 }
-                runVertexKernel(ls, vuData, top, count, modulateColor);
+                directBuf.active = checkDirectEligibleTag(ctx, vuData, top, count, directBuf.hdr);
+                runVertexKernel(ls, vuData, top, count, modulateColor, &directBuf);
 
                 // Reload vi04 from 65.z in delay slot of Pass 2 kernel call
                 const int32_t vi04Pass2 = s16(readU16(vuData, 65u, 2u));
@@ -1248,12 +1425,12 @@ namespace ps2_vu1_hle
 
                 if (ls.vi[1] == 0 && ls.vi[2] != 0)
                 {
-                    if (!runSecondaryClip1368(ls, ctx, top, clipperVi14, pass2ClipRet))
+                    if (!runSecondaryClip1368(ls, ctx, top, clipperVi14, pass2ClipRet, &directBuf))
                     {
                         return false;
                     }
                 }
-                runXgkickSwap3120(ls, ctx, pass2KickRet);
+                runXgkickSwap3120(ls, ctx, pass2KickRet, &directBuf);
 
                 // Restore Pass 1 globals & reload vi04 before E-bit
                 ls.vi[4] = s16(readU16(vuData, 65u, 2u));

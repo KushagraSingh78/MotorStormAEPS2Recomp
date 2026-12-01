@@ -4,6 +4,7 @@
 
 #include "msae_audio_3d.h"
 #include "msae_camera.h"
+#include "msae_collision.h"
 #include "msae_culling.h"
 #include "msae_decomp_common.h"
 #include "msae_music_stream.h"
@@ -386,12 +387,204 @@ namespace
         check(!msae::decomp::postfx::shouldSubmitSpeedBlurPass(0.0f, true), "enh_blur_zero", "zero strength skips blur");
         check(!msae::decomp::postfx::shouldSubmitSpeedBlurPass(-0.1f, true), "enh_blur_neg", "negative strength skips blur");
     }
+
+    void testCollisionModule()
+    {
+        using namespace msae::decomp::collision;
+
+        // 1. 0x2628F8: 5-plane Cyrus-Beck segment clipper
+        {
+            // Trivial outside reject on plane 2 (both > 0)
+            const float dA[5] = {-0.05f, -0.05f, 1.0f, -1.0f, -1.0f};
+            const float dB[5] = {-0.05f, -0.05f, 2.0f, -1.0f, -1.0f};
+            float tNum[2] = {9.0f, 9.0f};
+            float tDen[2] = {9.0f, 9.0f};
+            uint32_t hit[2] = {99u, 99u};
+            clipSegment5Planes(dA, dB, tNum, tDen, hit);
+            check(hit[0] == 0u && hit[1] == 0u, "collision_2628F8", "outside pair trivially rejected");
+        }
+        {
+            // Vertex A strictly inside all 5 planes, vertex B exits across bevel plane 3
+            const float dA[5] = {-0.04f, -0.06f, -1.0f, -0.5f, -1.0f};
+            const float dB[5] = {-0.04f, -0.06f, -1.0f,  1.5f, -1.0f};
+            float tNum[2] = {};
+            float tDen[2] = {};
+            uint32_t hit[2] = {};
+            clipSegment5Planes(dA, dB, tNum, tDen, hit);
+            check(hit[0] == 6u, "collision_2628F8", "inside endpoint A flags hit0=6");
+            check(hit[1] == 3u, "collision_2628F8", "exit across plane 3 flags hit1=3");
+            checkNear(tNum[1] / tDen[1], 0.75f, 1e-6f, "collision_2628F8", "exit ratio from B is 1.5 / 2.0 = 0.75");
+        }
+        {
+            // Crossing entry plane 2 at t0=0.75 and exit plane 4 at t1=0.75 -> t0+t1=1.5 > 1 -> empty reject
+            const float dA[5] = {-0.04f, -0.06f,  3.0f, -1.0f, -1.0f};
+            const float dB[5] = {-0.04f, -0.06f, -1.0f, -1.0f,  3.0f};
+            float tNum[2] = {};
+            float tDen[2] = {};
+            uint32_t hit[2] = {};
+            clipSegment5Planes(dA, dB, tNum, tDen, hit);
+            check(hit[0] == 0u && hit[1] == 0u, "collision_2628F8", "disjoint clipped interval rejected");
+        }
+
+        // Helper to construct a unit-normal MeshTriangle
+        auto makeTri = [](const float v0[3], const float v1[3], const float v2[3]) -> MeshTriangle
+        {
+            MeshTriangle t{};
+            for (int i = 0; i < 3; ++i)
+            {
+                t.v[0][i] = v0[i];
+                t.v[1][i] = v1[i];
+                t.v[2][i] = v2[i];
+            }
+            const float e1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
+            const float e2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
+            float nx = e1[1] * e2[2] - e1[2] * e2[1];
+            float ny = e1[2] * e2[0] - e1[0] * e2[2];
+            float nz = e1[0] * e2[1] - e1[1] * e2[0];
+            const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (len > 0.0f)
+            {
+                nx /= len;
+                ny /= len;
+                nz /= len;
+            }
+            t.plane[0] = nx;
+            t.plane[1] = ny;
+            t.plane[2] = nz;
+            t.plane[3] = nx * v0[0] + ny * v0[1] + nz * v0[2];
+            return t;
+        };
+
+        // Unit box centered at origin in poly space (half extents 1, 0.5, 1)
+        const float boxVerts[8][4] = {
+            {-1.0f, -0.5f, -1.0f, 1.0f}, {1.0f, -0.5f, -1.0f, 1.0f},
+            {-1.0f,  0.5f, -1.0f, 1.0f}, {1.0f,  0.5f, -1.0f, 1.0f},
+            {-1.0f, -0.5f,  1.0f, 1.0f}, {1.0f, -0.5f,  1.0f, 1.0f},
+            {-1.0f,  0.5f,  1.0f, 1.0f}, {1.0f,  0.5f,  1.0f, 1.0f},
+        };
+        const uint32_t adjData[8][3] = {
+            {1, 2, 4}, {0, 3, 5}, {0, 3, 6}, {1, 2, 7},
+            {0, 5, 6}, {1, 4, 7}, {2, 4, 7}, {3, 5, 6},
+        };
+        PolyAdjList boxAdj[8];
+        for (int i = 0; i < 8; ++i)
+        {
+            boxAdj[i].count = 3u;
+            boxAdj[i].neighbors = adjData[i];
+        }
+
+        const float identity[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1};
+        const float translateWorld[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            10, 20, 30, 1};
+
+        // 2. Single floor triangle at y = -0.45 (normal +Y, d = -0.45 < 0 -> front-facing toward box center)
+        //    Bottom box vertices at y = -0.50 penetrate by -0.05 (inside slabThickness 0.10).
+        {
+            const float v0[3] = {-3.0f, -0.45f, -3.0f};
+            const float v1[3] = {-3.0f, -0.45f,  3.0f};
+            const float v2[3] = { 3.0f, -0.45f,  0.0f};
+            const MeshTriangle floorTri = makeTri(v0, v1, v2);
+            ContactPoint raw[20]{};
+            ContactPoint fin[20]{};
+            uint32_t rawCount = 99u;
+            uint32_t finalCount = 99u;
+            evalMeshPolyCollision(&floorTri, 1u, boxVerts, 8u, boxAdj,
+                                  identity, translateWorld, 0.1f,
+                                  raw, &rawCount, fin, &finalCount, 20u);
+            check(rawCount > 0u, "collision_264B30_floor", "floor contact emits raw candidates");
+            check(finalCount == 1u, "collision_264B30_floor", "single floor triangle emits 1 best face contact");
+            checkNear(fin[0].normal[0], 0.0f, 1e-5f, "collision_264B30_floor", "normal.x == 0");
+            checkNear(fin[0].normal[1], 1.0f, 1e-5f, "collision_264B30_floor", "normal.y == 1");
+            checkNear(fin[0].normal[2], 0.0f, 1e-5f, "collision_264B30_floor", "normal.z == 0");
+            checkNear(fin[0].normal[3], -0.049f, 1e-4f, "collision_264B30_floor", "depth == -0.05 + 0.001");
+            checkNear(fin[0].pos[1], 19.5f, 1e-4f, "collision_264B30_floor", "world pos.y == 20 - 0.5");
+            check(fin[0].triIndex == 0u && fin[0].flags == 0u, "collision_264B30_floor", "triIndex=0, flags=0");
+        }
+
+        // 3. Shared-edge two-triangle angled ridge -> verifies Voronoi bevel smoothing
+        {
+            const float a0[3] = { 0.0f, -0.44f, -2.0f};
+            const float a1[3] = { 0.0f, -0.44f,  2.0f};
+            const float a2[3] = { 2.0f, -0.64f,  0.0f};
+            const float b0[3] = { 0.0f, -0.44f,  2.0f};
+            const float b1[3] = { 0.0f, -0.44f, -2.0f};
+            const float b2[3] = {-2.0f, -0.64f,  0.0f};
+            const MeshTriangle ridge[2] = {makeTri(a0, a1, a2), makeTri(b0, b1, b2)};
+            ContactPoint raw[20]{};
+            ContactPoint fin[20]{};
+            uint32_t rawCount = 0u;
+            uint32_t finalCount = 0u;
+            evalMeshPolyCollision(ridge, 2u, boxVerts, 8u, boxAdj,
+                                  identity, identity, 0.1f,
+                                  raw, &rawCount, fin, &finalCount, 20u);
+            check(finalCount >= 2u, "collision_264B30_shared", "shared ridge produces contacts");
+            // Check that at least one contact received the averaged vertical edge normal (0, 1, 0)
+            bool sawAveragedNormal = false;
+            for (uint32_t i = 0u; i < finalCount; ++i)
+            {
+                if (std::fabs(fin[i].normal[0]) < 1e-4f &&
+                    std::fabs(fin[i].normal[1] - 1.0f) < 1e-4f &&
+                    std::fabs(fin[i].normal[2]) < 1e-4f)
+                {
+                    sawAveragedNormal = true;
+                }
+            }
+            check(sawAveragedNormal, "collision_264B30_shared", "shared edge averages adjacent normals to +Y");
+        }
+
+        // 4. Back-facing plane (d > 0 in poly space) must be rejected from finalContacts
+        {
+            const float v0[3] = {-3.0f, 0.45f, -3.0f};
+            const float v1[3] = {-3.0f, 0.45f,  3.0f};
+            const float v2[3] = { 3.0f, 0.45f,  0.0f};
+            const MeshTriangle backTri = makeTri(v0, v1, v2); // normal +Y, d = +0.45 >= 0
+            ContactPoint raw[20]{};
+            ContactPoint fin[20]{};
+            uint32_t rawCount = 0u;
+            uint32_t finalCount = 99u;
+            evalMeshPolyCollision(&backTri, 1u, boxVerts, 8u, boxAdj,
+                                  identity, identity, 0.1f,
+                                  raw, &rawCount, fin, &finalCount, 20u);
+            check(finalCount == 0u, "collision_264B30_backface", "plane with d >= 0 rejected from finalContacts");
+        }
+
+        // 5. > 64 active triangles cap & maxContacts cap (memory safety under ASan)
+        {
+            std::vector<MeshTriangle> many(80u);
+            for (uint32_t k = 0u; k < 80u; ++k)
+            {
+                const float y = -0.48f + 0.0005f * static_cast<float>(k);
+                const float v0[3] = {-3.0f, y, -3.0f};
+                const float v1[3] = {-3.0f, y,  3.0f};
+                const float v2[3] = { 3.0f, y,  0.0f};
+                many[k] = makeTri(v0, v1, v2);
+            }
+            ContactPoint raw[4]{};
+            ContactPoint fin[4]{};
+            uint32_t rawCount = 0u;
+            uint32_t finalCount = 0u;
+            evalMeshPolyCollision(many.data(), static_cast<uint32_t>(many.size()),
+                                  boxVerts, 8u, boxAdj,
+                                  identity, identity, 0.1f,
+                                  raw, &rawCount, fin, &finalCount, 4u);
+            check(rawCount <= 4u && finalCount <= 4u && finalCount > 0u,
+                  "collision_264B30_caps", "respects 64-tri and maxContacts=4 caps without overflow");
+        }
+    }
 } // namespace
 
 int main()
 {
     testCameraModule();
     testCullingModule();
+    testCollisionModule();
     testBucketsModule();
     testPostFxModule();
     testMusicModule();

@@ -1,6 +1,7 @@
 #include "runtime/ps2_vu1.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_gl_backend.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
 #include "ps2_vu1_jit.h"
@@ -2533,7 +2534,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             std::memcpy(s_legSnap, vuData, 0x4000u);
             for (uint32_t r = 0; r < 32u; ++r)
             {
-                s_legVi[r] = m_state.vi[r];
+                if (r < 16u)
+                    s_legVi[r] = m_state.vi[r];
                 for (uint32_t c = 0; c < 4u; ++c)
                     s_legVf[r][c] = m_state.vf[r][c];
             }
@@ -2742,6 +2744,30 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                     {
                         static_cast<VU1Interpreter *>(u)->startXgkick(qwordAddr);
                     };
+                    if (ps2_vu1_hle::directVboEnabled())
+                    {
+                        hleCtx.directTriStrip = [](void *u,
+                                                   const msae_gs::DirectTriStripHeader *hdr,
+                                                   const msae_gs::DirectStripVertex *verts) -> bool
+                        {
+                            auto *self = static_cast<VU1Interpreter *>(u);
+                            if (!self || !hdr || !verts || !t_vu1FastMode || self->m_xgkick.active ||
+                                t_hleDiffJitRec.active || !self->m_activeGs)
+                            {
+                                return false;
+                            }
+                            if (!self->m_activeGs->supportsDirectHostPresentation())
+                            {
+                                return false;
+                            }
+                            if (msae_gs::glTrySubmitDirectTriStripFromVu1(self->m_activeGs, *hdr, verts))
+                            {
+                                ++g_xgkickThisRun;
+                                return true;
+                            }
+                            return false;
+                        };
+                    }
                     if (runOverlayHle(hleCtx))
                     {
                         m_cycle += hleCtx.cyclesExecuted;
@@ -3353,7 +3379,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         uint32_t viDiff = 0u, vfDiff = 0u;
         for (uint32_t r = 0; r < 32u; ++r)
         {
-            if (s_legVi[r] != m_state.vi[r])
+            if (r < 16u && s_legVi[r] != m_state.vi[r])
                 ++viDiff;
             for (uint32_t c = 0; c < 4u; ++c)
                 if (s_legVf[r][c] != m_state.vf[r][c])
@@ -3361,10 +3387,10 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         }
         std::fprintf(stderr, "  changedQwords=%u viDiff=%u vfDiff=%u\n", changed, viDiff, vfDiff);
         std::fprintf(stderr, "  viPre :");
-        for (uint32_t r = 0; r < 32u; ++r)
+        for (uint32_t r = 0; r < 16u; ++r)
             std::fprintf(stderr, " %d", static_cast<int>(s_legVi[r]));
         std::fprintf(stderr, "\n  viPost:");
-        for (uint32_t r = 0; r < 32u; ++r)
+        for (uint32_t r = 0; r < 16u; ++r)
             std::fprintf(stderr, " %d", static_cast<int>(m_state.vi[r]));
         std::fprintf(stderr, "\n  vfPost:");
         for (uint32_t r = 0; r < 20u; ++r)

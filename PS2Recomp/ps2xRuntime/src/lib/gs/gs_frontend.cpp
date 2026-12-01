@@ -351,6 +351,150 @@ namespace
         }
     }
 
+    bool processDirectTriStripBody(
+        GSRasterBackend *backend,
+        std::recursive_mutex &stateMutex,
+        std::mutex &presentSourceMutex,
+        const GSContext (&ctxArr)[2],
+        GSPrimReg &prim,
+        const GSTexaReg &texa,
+        const GSTexClutReg &texclut,
+        bool pabe,
+        uint64_t scanmsk,
+        uint64_t dimx,
+        uint64_t dthe,
+        uint64_t colclamp,
+        uint8_t fogR,
+        uint8_t fogG,
+        uint8_t fogB,
+        bool &hasPreferredDisplaySource,
+        uint32_t preferredDisplayDestFbp,
+        bool debugHistoryPaused,
+        GSVertex *vtxQueue,
+        int &vtxCount,
+        int &vtxIndex,
+        float &curS,
+        float &curT,
+        float &curQ,
+        uint8_t &curR,
+        uint8_t &curG,
+        uint8_t &curB,
+        uint8_t &curA,
+        uint16_t curU,
+        uint16_t curV,
+        uint8_t curFog,
+        const std::function<void(uint64_t)> &writePrimFn,
+        const std::function<void(bool)> &vertexKickFn,
+        const msae_gs::DirectTriStripHeader &hdr,
+        const msae_gs::DirectStripVertex *verts,
+        bool fromAsyncDrain)
+    {
+        if (!backend || !verts || hdr.vertexCount == 0u)
+            return false;
+
+        std::unique_lock<std::recursive_mutex> lock(stateMutex, std::defer_lock);
+        if (!fromAsyncDrain)
+        {
+            lock.lock();
+            msae_gs::glWaitForRawGifDrain(backend, 1u);
+        }
+
+        struct BackendPacketGuard
+        {
+            GSRasterBackend *b;
+            ~BackendPacketGuard() { b->EndPacket(); }
+        } packetGuard{backend};
+        backend->BeginPacket();
+
+        curQ = 1.0f;
+        if (hdr.pre != 0u)
+            writePrimFn(static_cast<uint64_t>(hdr.primReg) & 0x7FFull);
+
+        const bool isFastTri =
+            (prim.type == GS_PRIM_TRISTRIP || prim.type == GS_PRIM_TRIANGLE || prim.type == GS_PRIM_TRIFAN) &&
+            vtxCount <= 2 &&
+            debugHistoryPaused &&
+            backend->SupportsDirectHostPresent();
+
+        if (isFastTri)
+        {
+            const GSContext &ctx = ctxArr[prim.ctxt ? 1 : 0];
+            if (hasPreferredDisplaySource && ctx.frame.fbp == preferredDisplayDestFbp)
+            {
+                std::lock_guard<std::mutex> pLock(presentSourceMutex);
+                hasPreferredDisplaySource = false;
+            }
+            GSDrawState drawState{};
+            drawState.context = ctx;
+            drawState.prim = prim;
+            drawState.texa = texa;
+            drawState.texclut = texclut;
+            drawState.pabe = pabe;
+            drawState.scanmsk = scanmsk;
+            drawState.dimx = dimx;
+            drawState.dthe = dthe;
+            drawState.colclamp = colclamp;
+            drawState.fogR = fogR;
+            drawState.fogG = fogG;
+            drawState.fogB = fogB;
+            drawState.textureWidth = static_cast<uint16_t>(1u << std::min<uint32_t>(ctx.tex0.tw, 10u));
+            drawState.textureHeight = static_cast<uint16_t>(1u << std::min<uint32_t>(ctx.tex0.th, 10u));
+            const uint64_t tex1 = ctx.tex1;
+            const uint8_t mmag = static_cast<uint8_t>((tex1 >> 5u) & 0x1u);
+            const uint8_t mmin = static_cast<uint8_t>((tex1 >> 6u) & 0x7u);
+            drawState.linearFilter = mmag != 0u || mmin == 1u || (mmin & 0x4u) != 0u;
+            return msae_gs::glSubmitDirectTriStrip(
+                backend,
+                drawState,
+                verts,
+                hdr.vertexCount,
+                hdr.isXyzf2 != 0u,
+                vtxQueue,
+                vtxCount,
+                vtxIndex,
+                curS,
+                curT,
+                curQ,
+                curR,
+                curG,
+                curB,
+                curA,
+                curU,
+                curV,
+                curFog);
+        }
+
+        // Fallback for non-triangle PRIM when PRE==0 (lossless vertex kick).
+        for (uint32_t i = 0u; i < hdr.vertexCount; ++i)
+        {
+            const msae_gs::DirectStripVertex &dv = verts[i];
+            curS = dv.s;
+            curT = dv.t;
+            curQ = (dv.q == 0.0f) ? 1.0f : dv.q;
+            curR = dv.r;
+            curG = dv.g;
+            curB = dv.b;
+            curA = dv.a;
+
+            GSVertex &vtx = vtxQueue[vtxCount];
+            vtx.x = dv.x;
+            vtx.y = dv.y;
+            vtx.z = static_cast<float>(dv.z);
+            vtx.r = curR;
+            vtx.g = curG;
+            vtx.b = curB;
+            vtx.a = curA;
+            vtx.q = curQ;
+            vtx.s = curS;
+            vtx.t = curT;
+            vtx.u = curU;
+            vtx.v = curV;
+            vtx.fog = (hdr.isXyzf2 != 0u) ? dv.fog : curFog;
+            vertexKickFn(dv.adc == 0u);
+        }
+        return true;
+    }
+
     std::unique_ptr<GSRasterBackend> createDefaultRasterBackend()
     {
         const char *env = std::getenv("MSAE_GS_BACKEND");
@@ -367,11 +511,30 @@ namespace
     }
 }
 
+#define MSAE_REGISTER_DIRECT_TRISTRIP_FRONTEND()                                                      \
+    msae_gs::glRegisterDirectTriStripFrontend(                                                        \
+        m_backend.get(),                                                                              \
+        this,                                                                                         \
+        [this](const msae_gs::DirectTriStripHeader &hdr,                                              \
+               const msae_gs::DirectStripVertex *verts,                                               \
+               bool fromAsyncDrain) -> bool                                                           \
+        {                                                                                             \
+            return processDirectTriStripBody(                                                         \
+                m_backend.get(), m_stateMutex, m_presentSourceMutex, m_ctx, m_prim, m_texa,           \
+                m_texclut, m_pabe, m_scanmsk, m_dimx, m_dthe, m_colclamp, m_fogR, m_fogG, m_fogB,     \
+                m_hasPreferredDisplaySource, m_preferredDisplayDestFbp, m_debugHistoryPaused,         \
+                m_vtxQueue, m_vtxCount, m_vtxIndex, m_curS, m_curT, m_curQ, m_curR, m_curG, m_curB,   \
+                m_curA, m_curU, m_curV, m_curFog,                                                     \
+                [this](uint64_t primVal) { writeRegisterUnlocked(GS_REG_PRIM, primVal); },            \
+                [this](bool drawing) { vertexKick(drawing); },                                        \
+                hdr, verts, fromAsyncDrain);                                                          \
+        })
 
 GS::GS()
     : m_backend(createDefaultRasterBackend())
 {
     msae_gs::glRegisterRawGifConsumer(m_backend.get(), this, &asyncRawGifConsumerTrampoline);
+    MSAE_REGISTER_DIRECT_TRISTRIP_FRONTEND();
     reset();
 }
 
@@ -383,6 +546,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
     if (!m_backend)
         m_backend = createDefaultRasterBackend();
     msae_gs::glRegisterRawGifConsumer(m_backend.get(), this, &asyncRawGifConsumerTrampoline);
+    MSAE_REGISTER_DIRECT_TRISTRIP_FRONTEND();
     m_backend->Initialize(vram, vramSize);
     reset();
 }
@@ -2666,6 +2830,7 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 
     m_backend = std::move(backend);
     msae_gs::glRegisterRawGifConsumer(m_backend.get(), this, &asyncRawGifConsumerTrampoline);
+    MSAE_REGISTER_DIRECT_TRISTRIP_FRONTEND();
     m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
 }
 

@@ -168,10 +168,22 @@ endif()
 # ---------------------------------------------------------------------------
 file(GLOB MSAE_RUNTIME_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/*.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/*.cpp"
 )
 
-add_executable(msae_recomp ${MSAE_RUNTIME_SOURCES})
+set(MSAE_DECOMP_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_audio_3d.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_camera.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_collision.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_culling.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_decomp_init.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_music_stream.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_postfx.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_render_buckets.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_reverb.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_voice_mixer.cpp"
+)
+
+add_executable(msae_recomp ${MSAE_RUNTIME_SOURCES} ${MSAE_DECOMP_SOURCES})
 
 target_include_directories(msae_recomp PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp"

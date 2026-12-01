@@ -2,6 +2,7 @@
 
 #include "msae_audio_3d.h"
 #include "msae_camera.h"
+#include "msae_collision.h"
 #include "msae_culling.h"
 #include "msae_decomp_common.h"
 #include "msae_music_stream.h"
@@ -19,6 +20,7 @@ namespace msae::decomp
     {
         const bool cam = camera::isEnabled();
         const bool cull = culling::isEnabled();
+        const bool col = collision::isEnabled();
         const bool bkt = buckets::isEnabled();
         const bool pfx = postfx::isEnabled();
         const bool mus = music::isEnabled();
@@ -26,11 +28,12 @@ namespace msae::decomp
         const bool vox = voices::isEnabled();
         const bool rev = reverb::isEnabled();
 
-        if (!cam && !cull && !bkt && !pfx && !mus && !a3d && !vox && !rev)
+        if (!cam && !cull && !col && !bkt && !pfx && !mus && !a3d && !vox && !rev)
             return;
 
         camera::installHooks(runtime);
         culling::installHooks(runtime);
+        collision::installHooks(runtime);
         buckets::installHooks(runtime);
         postfx::installHooks(runtime);
         music::installHooks(runtime);
@@ -44,10 +47,10 @@ namespace msae::decomp
         }
 
         std::fprintf(stderr,
-                     "[msae][decomp] hooks active: camera=%d culling=%d buckets=%d postfx=%d "
+                     "[msae][decomp] hooks active: camera=%d culling=%d collision=%d buckets=%d postfx=%d "
                      "music=%d audio3d=%d voices=%d reverb=%d diff=%d "
                      "(fovScale=%.2f fovDeg=%.1f aspect=%.3f drawDist=%.2f expBias=%.2f bloom=%.2f aniso=%d motionBlur=%d)\n",
-                     cam ? 1 : 0, cull ? 1 : 0, bkt ? 1 : 0, pfx ? 1 : 0,
+                     cam ? 1 : 0, cull ? 1 : 0, col ? 1 : 0, bkt ? 1 : 0, pfx ? 1 : 0,
                      mus ? 1 : 0, a3d ? 1 : 0, vox ? 1 : 0, rev ? 1 : 0,
                      diffVerifyEnabled() ? 1 : 0,
                      configuredFovScale(),

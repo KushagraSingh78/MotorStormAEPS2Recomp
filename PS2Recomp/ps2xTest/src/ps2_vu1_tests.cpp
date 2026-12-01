@@ -1,15 +1,20 @@
 #include "MiniTest.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
+#include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_gl_backend.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_vu1_hle.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <thread>
 #include <vector>
 
 namespace
@@ -1765,6 +1770,305 @@ void register_ps2_vu1_tests()
             t.Equals(state.vi[4], static_cast<int16_t>(0x018C), "rejected Overlay B call must preserve vi04");
             t.Equals(fx.data[0], static_cast<uint8_t>(0x5Au), "rejected Overlay B call must preserve VU1 data");
             t.Equals(fx.data[32u * 16u], static_cast<uint8_t>(0xA5u), "rejected Overlay B call must preserve ring header");
+        });
+
+        tc.Run("Direct VBO toggle defaults OFF and respects kill-switch override", [](TestCase &t)
+        {
+            ps2_vu1_hle::setDirectVboOverrideForTests(-1);
+            const char *env = std::getenv("MSAE_DIRECT_VBO");
+            const bool expectedEnv = (env != nullptr && env[0] != '\0' && env[0] != '0');
+            t.Equals(ps2_vu1_hle::directVboEnabled(), expectedEnv,
+                     "MSAE_DIRECT_VBO should default OFF when env is unset");
+
+            ps2_vu1_hle::setDirectVboOverrideForTests(1);
+            t.IsTrue(ps2_vu1_hle::directVboEnabled(), "override=1 must enable direct VBO");
+
+            ps2_vu1_hle::setDirectVboOverrideForTests(0);
+            t.IsFalse(ps2_vu1_hle::directVboEnabled(), "kill-switch override=0 must disable direct VBO");
+
+            ps2_vu1_hle::setDirectVboOverrideForTests(-1);
+        });
+
+        tc.Run("Direct VBO seam matches XGKICK GIF register state, ADC skip, scissor and degenerate culling", [](TestCase &t)
+        {
+            std::vector<uint8_t> vramGif(PS2_GS_VRAM_SIZE, 0u);
+            std::vector<uint8_t> vramDirect(PS2_GS_VRAM_SIZE, 0u);
+
+            GS gsGif;
+            GS gsDirect;
+            auto glGif = std::make_unique<GSGlBackend>();
+            auto glDirect = std::make_unique<GSGlBackend>();
+            GSGlBackend *glDirectRaw = glDirect.get();
+            gsGif.setRasterBackend(std::move(glGif));
+            gsDirect.setRasterBackend(std::move(glDirect));
+            gsGif.init(vramGif.data(), static_cast<uint32_t>(vramGif.size()));
+            gsDirect.init(vramDirect.data(), static_cast<uint32_t>(vramDirect.size()));
+
+            // Build identical A+D GS setup packet: FRAME_1, ZBUF_1, XYOFFSET_1, SCISSOR_1, TEST_1, ALPHA_1, TEX0_1, FOGCOL
+            std::vector<uint8_t> setupPkt(16u * 9u, 0u);
+            const uint64_t adTagLo = 8ull | (1ull << 15u) | (1ull << 60u); // NLOOP=8, EOP=1, PACKED, NREG=1
+            const uint64_t adTagHi = 0x0Eull;                              // A+D
+            std::memcpy(setupPkt.data() + 0u, &adTagLo, 8u);
+            std::memcpy(setupPkt.data() + 8u, &adTagHi, 8u);
+            auto putAd = [&](size_t idx, uint8_t reg, uint64_t val)
+            {
+                const size_t off = (1u + idx) * 16u;
+                const uint64_t r64 = reg;
+                std::memcpy(setupPkt.data() + off, &val, 8u);
+                std::memcpy(setupPkt.data() + off + 8u, &r64, 8u);
+            };
+            putAd(0u, GS_REG_FRAME_1, (10ull << 16u));                         // fbp=0, fbw=10, CT32
+            putAd(1u, GS_REG_ZBUF_1, 0x00000080ull);                           // zbp=0x80, Z32
+            putAd(2u, GS_REG_XYOFFSET_1, (2048ull << 4u) | ((2048ull << 4u) << 32u));
+            putAd(3u, GS_REG_SCISSOR_1, (0ull) | (639ull << 16u) | (0ull << 32u) | (447ull << 48u));
+            putAd(4u, GS_REG_TEST_1, (1ull << 16u) | (1ull << 17u));           // ZTE=1, ZTST=ALWAYS
+            putAd(5u, GS_REG_ALPHA_1, 0x44ull | (0x80ull << 32u));             // (Cs-Cd)*As + Cd
+            putAd(6u, GS_REG_TEX0_1, 0x0100ull | (4ull << 14u) | (6ull << 26u) | (6ull << 30u));
+            putAd(7u, GS_REG_FOGCOL, 0x00112233ull);
+
+            gsGif.processGIFPacket(setupPkt.data(), static_cast<uint32_t>(setupPkt.size()));
+            gsDirect.processGIFPacket(setupPkt.data(), static_cast<uint32_t>(setupPkt.size()));
+
+            // Construct a 6-vertex TRISTRIP containing:
+            //   v0,v1,v2: valid visible triangle (kept #1)
+            //   v3: ADC=1 skip bit (not drawn)
+            //   v4: degenerate collinear triangle (culled)
+            //   v5: valid visible triangle (kept #2)
+            //   plus a second strip entirely outside scissor (culled)
+            const uint16_t primReg = static_cast<uint16_t>(GS_PRIM_TRISTRIP | (1u << 3u) | (1u << 4u) | (1u << 5u) | (1u << 6u));
+            auto makeDirectVert = [](float sx, float sy, uint32_t z24, float s, float tCoord, float q,
+                                     uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog, uint8_t adc)
+            {
+                msae_gs::DirectStripVertex v{};
+                v.x = 2048.0f + sx;
+                v.y = 2048.0f + sy;
+                v.z = z24;
+                v.s = s;
+                v.t = tCoord;
+                v.q = q;
+                v.r = r;
+                v.g = g;
+                v.b = b;
+                v.a = a;
+                v.fog = fog;
+                v.adc = adc;
+                return v;
+            };
+
+            const msae_gs::DirectStripVertex stripVerts[6] = {
+                makeDirectVert(10.0f, 10.0f, 0x123456u, 0.1f, 0.2f, 1.0f, 200u, 100u, 50u, 128u, 0x20u, 0u),
+                makeDirectVert(80.0f, 10.0f, 0x123456u, 0.9f, 0.2f, 1.0f, 180u, 120u, 60u, 128u, 0x22u, 0u),
+                makeDirectVert(10.0f, 80.0f, 0x123456u, 0.1f, 0.9f, 1.0f, 160u, 140u, 70u, 128u, 0x24u, 0u), // tri 1 kept
+                makeDirectVert(80.0f, 80.0f, 0x123456u, 0.9f, 0.9f, 1.0f, 140u, 160u, 80u, 128u, 0x26u, 1u), // ADC skip
+                makeDirectVert(10.0f, 80.0f, 0x123456u, 0.1f, 0.9f, 1.0f, 160u, 140u, 70u, 128u, 0x28u, 0u), // degenerate (v2==v4)
+                makeDirectVert(140.0f, 10.0f, 0x123456u, 0.5f, 0.5f, 1.0f, 220u, 210u, 200u, 128u, 0x2Au, 0u), // tri 2 kept
+            };
+
+            // Encode the exact same 6 vertices as a packed GIF packet (ST + RGBAQ + XYZF2)
+            std::vector<uint8_t> gifPkt(16u + 6u * 48u, 0u);
+            const uint64_t triTagLo = 6ull | (1ull << 15u) | (1ull << 46u) |
+                                      (static_cast<uint64_t>(primReg) << 47u) | (3ull << 60u);
+            const uint64_t triTagHi = 0x412ull; // ST(2), RGBAQ(1), XYZF2(4)
+            std::memcpy(gifPkt.data(), &triTagLo, 8u);
+            std::memcpy(gifPkt.data() + 8u, &triTagHi, 8u);
+            for (size_t i = 0u; i < 6u; ++i)
+            {
+                const auto &dv = stripVerts[i];
+                uint8_t *dst = gifPkt.data() + 16u + i * 48u;
+                uint32_t sb = 0u, tb = 0u, qb = 0u;
+                std::memcpy(&sb, &dv.s, 4u);
+                std::memcpy(&tb, &dv.t, 4u);
+                std::memcpy(&qb, &dv.q, 4u);
+                const uint64_t stLo = static_cast<uint64_t>(sb) | (static_cast<uint64_t>(tb) << 32u);
+                const uint64_t stHi = static_cast<uint64_t>(qb);
+                const uint64_t colLo = static_cast<uint64_t>(dv.r) | (static_cast<uint64_t>(dv.g) << 32u);
+                const uint64_t colHi = static_cast<uint64_t>(dv.b) | (static_cast<uint64_t>(dv.a) << 32u);
+                const uint16_t vx = static_cast<uint16_t>(dv.x * 16.0f);
+                const uint16_t vy = static_cast<uint16_t>(dv.y * 16.0f);
+                const uint64_t xyzLo = static_cast<uint64_t>(vx) | (static_cast<uint64_t>(vy) << 32u);
+                const uint64_t xyzHi = (static_cast<uint64_t>(dv.z & 0xFFFFFFu) << 4u) |
+                                       (static_cast<uint64_t>(dv.fog) << 36u) |
+                                       (static_cast<uint64_t>(dv.adc & 1u) << 47u);
+                std::memcpy(dst + 0u, &stLo, 8u);
+                std::memcpy(dst + 8u, &stHi, 8u);
+                std::memcpy(dst + 16u, &colLo, 8u);
+                std::memcpy(dst + 24u, &colHi, 8u);
+                std::memcpy(dst + 32u, &xyzLo, 8u);
+                std::memcpy(dst + 40u, &xyzHi, 8u);
+            }
+
+            gsGif.processGIFPacket(gifPkt.data(), static_cast<uint32_t>(gifPkt.size()));
+
+            msae_gs::DirectTriStripHeader hdr{};
+            hdr.vertexCount = 6u;
+            hdr.primReg = primReg;
+            hdr.pre = 1u;
+            hdr.isXyzf2 = 1u;
+            msae_gs::glResetDirectVboStats(glDirectRaw);
+            const bool accepted = msae_gs::glTrySubmitDirectTriStripFromVu1(&gsDirect, hdr, stripVerts);
+            t.IsTrue(accepted, "Direct VBO seam should accept valid triangle strip on GSGlBackend");
+
+            // Also submit an off-scissor strip (x in [700..800]) and confirm it emits 0 triangles
+            const msae_gs::DirectStripVertex offScissor[3] = {
+                makeDirectVert(700.0f, 10.0f, 0x1000u, 0.0f, 0.0f, 1.0f, 255u, 0u, 0u, 128u, 0u, 0u),
+                makeDirectVert(800.0f, 10.0f, 0x1000u, 1.0f, 0.0f, 1.0f, 255u, 0u, 0u, 128u, 0u, 0u),
+                makeDirectVert(750.0f, 80.0f, 0x1000u, 0.5f, 1.0f, 1.0f, 255u, 0u, 0u, 128u, 0u, 0u),
+            };
+            msae_gs::DirectTriStripHeader offHdr{};
+            offHdr.vertexCount = 3u;
+            offHdr.primReg = primReg;
+            offHdr.pre = 1u;
+            offHdr.isXyzf2 = 1u;
+            t.IsTrue(msae_gs::glTrySubmitDirectTriStripFromVu1(&gsDirect, offHdr, offScissor),
+                     "off-scissor strip should be accepted and scissor-culled cleanly");
+
+            msae_gs::DirectVboStats stats{};
+            msae_gs::glGetDirectVboStats(glDirectRaw, stats);
+            t.Equals(stats.submissions, static_cast<uint64_t>(2u), "expected 2 direct VBO submissions");
+            t.Equals(stats.verticesSubmitted, static_cast<uint64_t>(9u), "expected 9 submitted direct vertices");
+            t.Equals(stats.trianglesEmitted, static_cast<uint64_t>(2u),
+                     "expected exactly 2 kept triangles (1 ADC skip + 1 degenerate + 1 scissor culled)");
+
+            // Verify 1:1 GS register snapshot parity between XGKICK and Direct VBO
+            const GSDebugSnapshot snapGif = gsGif.getDebugSnapshot();
+            const GSDebugSnapshot snapDirect = gsDirect.getDebugSnapshot();
+            t.Equals(snapDirect.prim.type, snapGif.prim.type, "PRIM type must match XGKICK");
+            t.Equals(snapDirect.prim.iip, snapGif.prim.iip, "PRIM iip must match XGKICK");
+            t.Equals(snapDirect.prim.tme, snapGif.prim.tme, "PRIM tme must match XGKICK");
+            t.Equals(snapDirect.prim.fge, snapGif.prim.fge, "PRIM fge must match XGKICK");
+            t.Equals(snapDirect.prim.abe, snapGif.prim.abe, "PRIM abe must match XGKICK");
+            t.Equals(snapDirect.ctx[0].tex0.tbp0, snapGif.ctx[0].tex0.tbp0, "TEX0 must match XGKICK");
+            t.Equals(snapDirect.ctx[0].alpha, snapGif.ctx[0].alpha, "ALPHA_1 must match XGKICK");
+            t.Equals(snapDirect.ctx[0].test, snapGif.ctx[0].test, "TEST_1 must match XGKICK");
+        });
+
+        tc.Run("Direct VBO async SPSC ring preserves strict draw-order interleaving under concurrent producer/consumer", [](TestCase &t)
+        {
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GS gs;
+            auto glBackend = std::make_unique<GSGlBackend>();
+            GSGlBackend *glRaw = glBackend.get();
+            gs.setRasterBackend(std::move(glBackend));
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()));
+
+            // Enable SPSC ring queueing for headless TSan producer/consumer stress.
+            msae_gs::glSetDirectVboAsyncTestMode(glRaw, true);
+            msae_gs::glResetDirectVboStats(glRaw);
+
+            // Set up valid scissor/test/xyoffset synchronously first via A+D packet
+            std::vector<uint8_t> initPkt(16u * 5u, 0u);
+            const uint64_t tagLo = 4ull | (1ull << 15u) | (1ull << 60u);
+            const uint64_t tagHi = 0x0Eull;
+            std::memcpy(initPkt.data(), &tagLo, 8u);
+            std::memcpy(initPkt.data() + 8u, &tagHi, 8u);
+            auto putAd = [&](std::vector<uint8_t> &pkt, size_t idx, uint8_t reg, uint64_t val)
+            {
+                const size_t off = (1u + idx) * 16u;
+                const uint64_t r64 = reg;
+                std::memcpy(pkt.data() + off, &val, 8u);
+                std::memcpy(pkt.data() + off + 8u, &r64, 8u);
+            };
+            putAd(initPkt, 0u, GS_REG_FRAME_1, (10ull << 16u));
+            putAd(initPkt, 1u, GS_REG_XYOFFSET_1, (2048ull << 4u) | ((2048ull << 4u) << 32u));
+            putAd(initPkt, 2u, GS_REG_SCISSOR_1, (0ull) | (639ull << 16u) | (0ull << 32u) | (447ull << 48u));
+            putAd(initPkt, 3u, GS_REG_TEST_1, (1ull << 16u) | (1ull << 17u));
+            gs.processGIFPacket(initPkt.data(), static_cast<uint32_t>(initPkt.size()));
+            msae_gs::glDrainDirectVboAsyncTest(glRaw);
+
+            constexpr uint32_t kIterations = 256u;
+            std::atomic<bool> producerDone{false};
+
+            std::thread consumer([&]()
+            {
+                while (!producerDone.load(std::memory_order_acquire))
+                {
+                    msae_gs::glDrainDirectVboAsyncTest(glRaw);
+                    std::this_thread::yield();
+                }
+                msae_gs::glDrainDirectVboAsyncTest(glRaw);
+            });
+
+            // Interleave raw GIF TEX0 register updates (kind=0) with Direct VBO triangle strips (kind=4)
+            std::vector<uint8_t> texPkt(32u, 0u);
+            const uint64_t tLo = 1ull | (1ull << 15u) | (1ull << 60u);
+            const uint64_t tHi = 0x0Eull;
+            std::memcpy(texPkt.data(), &tLo, 8u);
+            std::memcpy(texPkt.data() + 8u, &tHi, 8u);
+
+            msae_gs::DirectStripVertex tri[3]{};
+            tri[0].x = 2058.0f; tri[0].y = 2058.0f; tri[0].z = 0x1000u; tri[0].q = 1.0f; tri[0].r = 255u; tri[0].a = 128u;
+            tri[1].x = 2128.0f; tri[1].y = 2058.0f; tri[1].z = 0x1000u; tri[1].q = 1.0f; tri[1].g = 255u; tri[1].a = 128u;
+            tri[2].x = 2058.0f; tri[2].y = 2128.0f; tri[2].z = 0x1000u; tri[2].q = 1.0f; tri[2].b = 255u; tri[2].a = 128u;
+
+            msae_gs::DirectTriStripHeader hdr{};
+            hdr.vertexCount = 3u;
+            hdr.primReg = static_cast<uint16_t>(GS_PRIM_TRISTRIP | (1u << 3u));
+            hdr.pre = 1u;
+            hdr.isXyzf2 = 1u;
+
+            for (uint32_t i = 0u; i < kIterations; ++i)
+            {
+                const uint64_t tex0Val = static_cast<uint64_t>(0x0200u + i) | (4ull << 14u);
+                putAd(texPkt, 0u, GS_REG_TEX0_1, tex0Val);
+                gs.processGIFPacket(texPkt.data(), static_cast<uint32_t>(texPkt.size()));
+                const bool ok = msae_gs::glTrySubmitDirectTriStripFromVu1(&gs, hdr, tri);
+                t.IsTrue(ok, "async direct VBO enqueue must succeed");
+            }
+
+            producerDone.store(true, std::memory_order_release);
+            consumer.join();
+            msae_gs::glSetDirectVboAsyncTestMode(glRaw, false);
+
+            msae_gs::DirectVboStats stats{};
+            msae_gs::glGetDirectVboStats(glRaw, stats);
+            t.Equals(stats.submissions, static_cast<uint64_t>(kIterations), "all async submissions counted");
+            t.Equals(stats.asyncEnqueues, static_cast<uint64_t>(kIterations), "all went through SPSC async ring");
+            t.Equals(stats.trianglesEmitted, static_cast<uint64_t>(kIterations), "all triangles emitted in order");
+
+            // Final TEX0 must equal the last interleaved raw-GIF packet's TBP0
+            const GSDebugSnapshot snap = gs.getDebugSnapshot();
+            t.Equals(snap.ctx[0].tex0.tbp0, static_cast<uint32_t>(0x0200u + kIterations - 1u),
+                     "final TEX0 proves strict FIFO ordering between kind=0 raw GIF and kind=4 direct strips");
+        });
+
+        tc.Run("Direct VBO falls back cleanly on CPU backend and unpaused debug history", [](TestCase &t)
+        {
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GS gs;
+            gs.setRasterBackend(std::make_unique<GSCpuBackend>());
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()));
+
+            msae_gs::DirectStripVertex tri[3]{};
+            tri[0].x = 2058.0f; tri[0].y = 2058.0f; tri[0].q = 1.0f;
+            tri[1].x = 2128.0f; tri[1].y = 2058.0f; tri[1].q = 1.0f;
+            tri[2].x = 2058.0f; tri[2].y = 2128.0f; tri[2].q = 1.0f;
+
+            msae_gs::DirectTriStripHeader hdr{};
+            hdr.vertexCount = 3u;
+            hdr.primReg = GS_PRIM_TRISTRIP;
+            hdr.pre = 1u;
+            hdr.isXyzf2 = 1u;
+
+            // CPU backend MUST decline Direct VBO so VU1 HLE cleanly falls back to XGKICK
+            t.IsFalse(msae_gs::glTrySubmitDirectTriStripFromVu1(&gs, hdr, tri),
+                      "CPU backend (MSAE_GS_BACKEND=cpu) must fall back to standard XGKICK");
+
+            // Switching to GL backend with debug history unpaused must also fall back cleanly
+            auto glBackend = std::make_unique<GSGlBackend>();
+            GSGlBackend *glRaw = glBackend.get();
+            gs.setRasterBackend(std::move(glBackend));
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()));
+            gs.setDebugHistoryPaused(false);
+            msae_gs::glResetDirectVboStats(glRaw);
+
+            t.IsFalse(msae_gs::glTrySubmitDirectTriStripFromVu1(&gs, hdr, tri),
+                      "unpaused GS debug history must fall back to standard XGKICK");
+            msae_gs::DirectVboStats stats{};
+            msae_gs::glGetDirectVboStats(glRaw, stats);
+            t.Equals(stats.fallbacks, static_cast<uint64_t>(1u), "fallback counter incremented");
+            gs.setDebugHistoryPaused(true);
+            t.IsTrue(msae_gs::glTrySubmitDirectTriStripFromVu1(&gs, hdr, tri),
+                     "re-pausing debug history re-enables Direct VBO");
         });
     });
 }
