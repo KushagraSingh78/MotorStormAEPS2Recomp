@@ -100,4 +100,13 @@ namespace ps2_vu1_hle
     bool kernelHleEnabled();
     bool kernelHleDiffEnabled();
     bool tryRunOverlayALeg(Vu1HleLegContext &ctx);
+
+    // Card 2 - VU1 Overlay B vehicle shader suite (hash 0xa446fbbbee287bb2):
+    //   0x24c0 loader, 0x2860 (mode 0), 0x2928 (mode 1), 0x2b40 (mode 2),
+    //   0x2cb8 (mode 3), 0x31b0 (mode 8).
+    // Opt-in via MSAE_VU1_HLE_CARD2=1 (or MSAE_DECOMP_ALL=1 unless overridden
+    // by MSAE_VU1_HLE_CARD2=0); diff-verified via MSAE_VU1_HLE_DIFF=1.
+    bool card2HleEnabled();
+    bool isOverlayBEntryPc(uint32_t pc);
+    bool tryRunOverlayBLeg(Vu1HleLegContext &ctx);
 }

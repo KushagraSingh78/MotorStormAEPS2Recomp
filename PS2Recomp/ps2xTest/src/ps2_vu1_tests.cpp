@@ -4,6 +4,7 @@
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu1.h"
+#include "runtime/ps2_vu1_hle.h"
 
 #include <cmath>
 #include <cstdint>
@@ -1711,6 +1712,59 @@ void register_ps2_vu1_tests()
                      "reserved opcode should retain the diagnostic PC");
             t.Equals(vu1.state().vi[1], 0,
                      "instruction following a reserved opcode must not execute");
+        });
+
+        tc.Run("Card 2 Overlay B entry PC classifier accepts all six vehicle shader legs", [](TestCase &t)
+        {
+            t.IsTrue(ps2_vu1_hle::isOverlayBEntryPc(0x24C0u), "0x24C0 loader leg should be recognized");
+            t.IsTrue(ps2_vu1_hle::isOverlayBEntryPc(0x2860u), "0x2860 mode 0 leg should be recognized");
+            t.IsTrue(ps2_vu1_hle::isOverlayBEntryPc(0x2928u), "0x2928 mode 1 leg should be recognized");
+            t.IsTrue(ps2_vu1_hle::isOverlayBEntryPc(0x2B40u), "0x2B40 mode 2 leg should be recognized");
+            t.IsTrue(ps2_vu1_hle::isOverlayBEntryPc(0x2CB8u), "0x2CB8 mode 3 envmap leg should be recognized");
+            t.IsTrue(ps2_vu1_hle::isOverlayBEntryPc(0x31B0u), "0x31B0 mode 8 leg should be recognized");
+
+            t.IsFalse(ps2_vu1_hle::isOverlayBEntryPc(0x1C28u), "Overlay A body PC must not match Overlay B");
+            t.IsFalse(ps2_vu1_hle::isOverlayBEntryPc(0x1B40u), "Overlay A loader PC must not match Overlay B");
+            t.IsFalse(ps2_vu1_hle::isOverlayBEntryPc(0x0000u), "zero PC must not match Overlay B");
+            t.IsFalse(ps2_vu1_hle::isOverlayBEntryPc(0x2868u), "mid-leg PC must not match Overlay B");
+        });
+
+        tc.Run("Card 2 Overlay B HLE falls back without mutating state on non-matching microcode", [](TestCase &t)
+        {
+            Vu1Fixture fx;
+            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+
+            // Populate synthetic non-Overlay-B microcode and sentinel VU1 data.
+            writeVuInstructionPair(fx.code, 0x2860u, 0u, kVuUpperNop);
+            fx.data[0] = 0x5Au;
+            fx.data[32u * 16u] = 0xA5u;
+
+            VU1State state{};
+            state.pc = 0x2860u;
+            state.vi[4] = 0x018C;
+            state.vi[9] = 0;
+
+            uint32_t kickCount = 0u;
+            ps2_vu1_hle::Vu1HleLegContext ctx{};
+            ctx.state = &state;
+            ctx.vuCode = fx.code;
+            ctx.codeSize = PS2_VU1_CODE_SIZE;
+            ctx.codeGeneration = 77ull;
+            ctx.vuData = fx.data;
+            ctx.dataSize = PS2_VU1_DATA_SIZE;
+            ctx.xgkickUser = &kickCount;
+            ctx.xgkick = [](void *user, uint32_t)
+            {
+                ++(*static_cast<uint32_t *>(user));
+            };
+
+            const bool handled = ps2_vu1_hle::tryRunOverlayBLeg(ctx);
+            t.IsFalse(handled, "non-Overlay-B microcode hash must cleanly fall back");
+            t.Equals(kickCount, 0u, "rejected Overlay B call must not issue XGKICK");
+            t.Equals(state.pc, 0x2860u, "rejected Overlay B call must preserve PC");
+            t.Equals(state.vi[4], static_cast<int16_t>(0x018C), "rejected Overlay B call must preserve vi04");
+            t.Equals(fx.data[0], static_cast<uint8_t>(0x5Au), "rejected Overlay B call must preserve VU1 data");
+            t.Equals(fx.data[32u * 16u], static_cast<uint8_t>(0xA5u), "rejected Overlay B call must preserve ring header");
         });
     });
 }

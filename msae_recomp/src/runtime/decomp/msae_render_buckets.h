@@ -1,0 +1,28 @@
+#pragma once
+
+#include "ps2_runtime.h"
+
+#include <cstdint>
+
+namespace msae::decomp::buckets
+{
+    bool isEnabled();
+
+    // Pure math / encoding helpers (unit-testable without full PS2Runtime).
+    uint64_t encodeGsTex0(uint16_t basePage,
+                          uint16_t tbpOffset,
+                          uint8_t tbw,
+                          uint8_t psm,
+                          uint8_t tw,
+                          uint8_t th,
+                          uint8_t tcc,
+                          uint8_t tfx,
+                          bool hasClut,
+                          uint8_t clutPageOff,
+                          uint8_t clutBlockOff);
+
+    uint32_t encodeVif1UnpackHeader(uint32_t qwordCount, uint32_t vuDestAddr);
+
+    // Register render-bucket and GS/VIF1 packet hooks when MSAE_DECOMP_BUCKETS (or MSAE_DECOMP_ALL) is enabled.
+    void installHooks(PS2Runtime &runtime);
+} // namespace msae::decomp::buckets

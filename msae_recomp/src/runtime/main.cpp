@@ -15,6 +15,7 @@
 
 #include "app_info.h"
 #include "host_heap.h"
+#include "decomp/msae_decomp_init.h"
 
 #include "ps2_runtime.h"
 #include "ps2_stubs.h"
@@ -2066,6 +2067,10 @@ int main(int argc, char *argv[])
         {
             std::atexit(reportQsortDiffSummary);
         }
+
+        // Strict 1:1 clean-room C++ decompiled Graphics & Audio EE pipeline hooks.
+        // Default OFF unless MSAE_DECOMP_ALL=1 or individual MSAE_DECOMP_<MOD>=1 is set.
+        msae::decomp::installAllHooks(runtime);
 
         // Required bring-up shim: keeps the bootstrap allocator control object
         // and owner node outside the region its constructor clears.

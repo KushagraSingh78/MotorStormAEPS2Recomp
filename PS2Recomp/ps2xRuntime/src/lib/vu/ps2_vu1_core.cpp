@@ -2681,10 +2681,21 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             VU1State hlePreState{};
             uint32_t hleEntryPc = m_state.pc;
 
-            if (m_unit == Unit::VU1 && (m_state.pc == 0x1c28u || m_state.pc == 0x1b40u) && dataSize >= 0x4000u)
+            const bool isOverlayAPc = (m_state.pc == 0x1c28u || m_state.pc == 0x1b40u);
+            const bool isOverlayBPc = ps2_vu1_hle::isOverlayBEntryPc(m_state.pc);
+            if (m_unit == Unit::VU1 && (isOverlayAPc || isOverlayBPc) && dataSize >= 0x4000u)
             {
                 static const bool s_hleDiff = ps2_vu1_hle::kernelHleDiffEnabled();
                 static const bool s_hleKernel = ps2_vu1_hle::kernelHleEnabled();
+                static const bool s_hleCard2 = ps2_vu1_hle::card2HleEnabled();
+                const auto runOverlayHle = [&](ps2_vu1_hle::Vu1HleLegContext &hleCtx) -> bool
+                {
+                    if (isOverlayAPc)
+                    {
+                        return ps2_vu1_hle::tryRunOverlayALeg(hleCtx);
+                    }
+                    return ps2_vu1_hle::tryRunOverlayBLeg(hleCtx);
+                };
                 if (s_hleDiff)
                 {
                     std::memcpy(hlePreData.data(), vuData, 0x4000u);
@@ -2708,7 +2719,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                         auto *d = static_cast<HleDryCtx *>(u);
                         recordDiffPacket(*d->kicks, d->vuData, d->dataSize, qwordAddr);
                     };
-                    if (ps2_vu1_hle::tryRunOverlayALeg(hleCtx))
+                    if (runOverlayHle(hleCtx))
                     {
                         hleDiffChecked = true;
                         hlePostState = m_state;
@@ -2717,7 +2728,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                     std::memcpy(vuData, hlePreData.data(), 0x4000u);
                     m_state = hlePreState;
                 }
-                else if (s_hleKernel)
+                else if ((isOverlayAPc && s_hleKernel) || (isOverlayBPc && s_hleCard2))
                 {
                     ps2_vu1_hle::Vu1HleLegContext hleCtx{};
                     hleCtx.state = &m_state;
@@ -2731,7 +2742,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                     {
                         static_cast<VU1Interpreter *>(u)->startXgkick(qwordAddr);
                     };
-                    if (ps2_vu1_hle::tryRunOverlayALeg(hleCtx))
+                    if (runOverlayHle(hleCtx))
                     {
                         m_cycle += hleCtx.cyclesExecuted;
                         m_state.cycles = m_cycle;
@@ -2741,14 +2752,16 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                         jitHit = true;
                         handledByHle = true;
                     }
+                    else
+                    {
+                        m_workingClip = m_state.clip;
+                    }
                 }
             }
 
             if (!handledByHle)
             {
-                static uint64_t s_diffChecked = 0ull, s_diffSkipped = 0ull, s_diffKickMismatch = 0ull, s_diffRingMismatch = 0ull, s_diffViMismatch = 0ull, s_diffPcMismatch = 0ull;
-                static uint64_t s_diffLogged = 0ull;
-                static auto s_lastDiffLog = std::chrono::steady_clock::now();
+                static uint64_t s_diffSkipped = 0ull;
                 if (hleDiffChecked)
                 {
                     t_hleDiffJitRec.kicks.clear();
@@ -2758,7 +2771,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 if (hleDiffChecked)
                 {
                     t_hleDiffJitRec.active = false;
-                    static uint64_t s_diffChecked = 0ull, s_diffSkipped = 0ull, s_diffKickMismatch = 0ull, s_diffRingMismatch = 0ull, s_diffStPadDiff = 0ull, s_diffViMismatch = 0ull, s_diffPcMismatch = 0ull;
+                    static uint64_t s_diffChecked = 0ull, s_diffKickMismatch = 0ull, s_diffRingMismatch = 0ull, s_diffStPadDiff = 0ull, s_diffViMismatch = 0ull, s_diffPcMismatch = 0ull;
                     static uint64_t s_diffLogged = 0ull;
                     static auto s_lastDiffLog = std::chrono::steady_clock::now();
                     ++s_diffChecked;
@@ -2882,7 +2895,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                         std::fflush(stderr);
                     }
                 }
-                else if (m_unit == Unit::VU1 && (hleEntryPc == 0x1c28u || hleEntryPc == 0x1b40u) && ps2_vu1_hle::kernelHleDiffEnabled())
+                else if (m_unit == Unit::VU1 && (hleEntryPc == 0x1c28u || hleEntryPc == 0x1b40u || ps2_vu1_hle::isOverlayBEntryPc(hleEntryPc)) && ps2_vu1_hle::kernelHleDiffEnabled())
                 {
                     ++s_diffSkipped;
                 }
