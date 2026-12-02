@@ -121,6 +121,18 @@
     - `MSAE_SKIN_DIFF=1` (`logs/skin_diff4_err.log`): `A=50,724`, `B1=18,306`, `B2=20,131` calls (`16,430,938` verts), `gt1(pos=0 norm=0)`, `maxPosD=1`, `maxNormD=1`, `wBad=0`, `b3Bad=0`.
     - `MSAE_SKIN_AUDIT=1` (`logs/skin_native_audit.log` vs `logs/skin_audit.log`): skinning time dropped from `61.80–161.77 ms / 2s` (avg `115.55`) to **`5.53–12.38 ms / 2s`** (avg **`9.26`**, ~12.5x speedup).
     - Clean 120 FPS race benchmark (`logs/skin_native_120fps.log` vs `logs/fix_verify_120fps.log`, last 16 race windows): `min=63.07 avg=76.62 max=102.17 FPS` (`13.27 ms/f`) -> **`min=68.24 avg=81.65 max=111.45 FPS`** (`12.42 ms/f`, `-0.85 ms/frame`).
+- **Step 12 — Card 2 VU1 Overlay B HLE, Direct VBO / GPU VS HLE / Native Strips / UBO Batching, Decomp EE Modules & MSVC PGO (DONE & VERIFIED, 2026-12-02)**:
+  - **Card 2 Overlay B Vehicle VU1 HLE (`PS2Recomp/ps2xRuntime/src/lib/ps2_vu1_hle_veh.cpp`, `MSAE_VU1_HLE_CARD2=1`)**: Replaced Overlay B vehicle shaders (`0x2cb8`, `0x2860`) with SIMD/native C++ HLE alongside Overlay A (`ps2_vu1_hle.cpp`, `MSAE_VU1_HLE_KERNEL=1`).
+  - **Direct VBO (`MSAE_DIRECT_VBO=1`) -> Native `GL_TRIANGLE_STRIP` (`MSAE_DIRECT_STRIP=1`) -> True GPU Vertex-Shader HLE (`MSAE_GPU_VU1_HLE=1`)**:
+    - Skips VU1 RAM GIF packing/unpacking (`glSubmitDirectVbo` -> `glSubmitDirectTriStrip` -> `glSubmitGpuVu1Chunk` in `gs_gl_backend.cpp`/`.h`).
+    - Added persistent 8 MiB EBO (`buildPs2TriStripIndices` with primitive restart `0xFFFFFFFFu`), 16 MiB raw VU1 VBO + 8 MiB `Vu1BatchBlock` UBO (`binding 1`, 128 batches/block), persistent `GsStateBlock` UBO (`binding 0`, `MSAE_GL_UBO_STATE=1`), `kGsVu1VertexShader` / `gsVu1Program` moving MVP + divide-by-W + STQ + clipW fog onto the GPU, and `glMultiDrawArrays` / `glMultiDrawElements` batching (`MSAE_GL_MULTIDRAW=1`). Fixed persistent VBO half-buffer wrap alignment (`if (needBytes <= half) vboCursor = half;`) and `0x0c38`/`0x1368` ADC annotation onto `GpuVu1RawVertex`.
+    - Verified via Tracy (`3,960,976` `gs_SubmitGpuVu1Chunk` calls, `128.12–142.47 FPS`) and RenderDoc (`0` GL/API errors, `543` `glDrawElements(GL_TRIANGLE_STRIP)` on `gsVu1Program` with `GsStateBlock`/`Vu1BatchBlock` UBO bindings).
+  - **Decompiled Native C++ EE Modules (`msae_recomp/src/runtime/decomp/`)**: Added AVX2/wide-SIMD collision (`msae_collision.cpp`, `0x264B30`, `MSAE_DECOMP_COLLISION=1`), camera, culling, postfx, render buckets, and audio modules (`audio_3d`, `reverb`, `voice_mixer`, `music_stream`), plus `MSAE_GFX_ENHANCE=1` (FOV/draw-distance/AF16x/motion-blur-off enhancements) and `play_msae_3x_180fps_optimized.bat`.
+    - *Caveat*: `MSAE_DECOMP_ALL=1`, full `MSAE_DECOMP_BUCKETS=1`, `MSAE_DECOMP_VOICES=1`, and `MSAE_DECOMP_MUSIC=1` currently stall boot right after IOP module loading (0 IPU frames). Safe working combination (enabled in `play_msae_3x_180fps_optimized.bat`): `COLLISION=1`, `CAMERA=1`, `CULLING=1`, `POSTFX=1`, `AUDIO3D=1`, `REVERB=1`, and `MSAE_DECOMP_BUCKETS` unset (keeping partial render-bucket hooks active via `MSAE_GFX_ENHANCE=1`).
+  - **Profiling Pass & MSVC PGO (`2026-12-02`)**:
+    - Added 1024-entry L1 texture/CLUT bind cache (`HwRgbaL1Entry` + `rtClutEpoch` + `hostRgbaCacheEvictGen`) in `GetOrUploadHwRgbaTexture` (`gs_gl_backend.cpp`), cached `FboEntry` page spans (`spanStartPage`/`spanPages`) + deferred `PendingUploadDirty` / `FlushPendingUploadTransferDirty()` in `ExecuteUploadImage`, fast-path `resolveFastScratchOrRdramPtr` for `LoadSpecial`/`StoreSpecial` in `ps2_runtime.cpp`, and 4-wide SSE2 SoA `0x0c38` guard-band clip fast path + SIMD `GpuVu1RawVertex` pack in `ps2_vu1_hle.cpp`.
+    - Added `MSAE_PGO_MODE=OFF|GEN|USE` (`/LTCG:PGI` -> `/LTCG:PGO`) in `msae_recomp/CMakeLists.txt`; trained a 90s race (`msae_recomp!1.pgc` = `2,647,504` B) and relinked `msae_recomp.exe` (`18,371/18,371` functions, `104,006,033,527` instructions optimized).
+    - **Verified Results (`3x` res, `180 FPS` cap, `MSAE_AUTOPAD=1`, `MSAE_PERF=1`)**: `ps2x_tests.exe` (`MSAE_GS_BACKEND=cpu`) `393` passed / `72` pre-existing failures (`465` total, `0` new failures, all `PS2VU1` HLE/DirectVBO/Card2 & `PS2AsyncVif1` tests passing); pre-PGO `122.75–143.38 FPS` -> **Post-PGO `127.50–143.63 FPS`** (`136.08–143.55 FPS` over the final 10 steady in-race 2s windows, menu/intro `xfer` down to `2.9–3.7 ms`, in-race `[gs_gl.blend]` `texBind=112.4–216.3 ms`).
 
 ---
 
@@ -143,19 +155,40 @@ Push-Location msae_recomp; ..\PS2Recomp\out\build\ps2xRecomp\Release\ps2_recomp.
 ```powershell
 .\msae_recomp\build\Release\msae_recomp.exe .\game_data\SCES_555.73
 ```
-Or double-click `play_msae_2x_60fps.bat` (runs manual controller + keyboard at 2x resolution, 60 FPS, 16:9 widescreen, rumble enabled, saving timestamped full and `[input]`/`[pad]` replay logs under `logs/`).
+Or double-click:
+- `play_msae_3x_180fps_optimized.bat` — **Recommended**: 3x internal OpenGL, 180 FPS target, 16:9 Hor+ widescreen, borderless fullscreen, AsyncVIF1 + GPU VU1 HLE (A+B) + Direct Strip/UBO/MultiDraw + safe native decomp modules (`COLLISION`, `CAMERA`, `CULLING`, `POSTFX`, `AUDIO3D`, `REVERB`), all debug logging disabled.
+- `play_msae_2x_60fps.bat` / `play_msae_2x_120fps.bat` / `play_msae_3x_120fps_enhanced.bat` — alternative resolution/cap presets.
+
+### Unit Tests & MSVC PGO Build
+```powershell
+# Run runtime/VU1 unit tests (CPU backend)
+Push-Location PS2Recomp; $env:MSAE_GS_BACKEND='cpu'; .\out\build\ps2xTest\Release\ps2x_tests.exe; Pop-Location
+
+# MSVC PGO workflow (instrumented run requires Hostx64\x64\pgort140.dll on PATH, graceful WM_CLOSE to flush .pgc)
+cmake -S msae_recomp -B msae_recomp\build -DMSAE_PGO_MODE=GEN -DMSAE_ENABLE_TRACY=OFF
+cmake --build msae_recomp\build --config Release --target msae_recomp -j 16
+# ... run training session (~90s MSAE_AUTOPAD=1) and close cleanly so Release\msae_recomp!1.pgc is written ...
+cmake -S msae_recomp -B msae_recomp\build -DMSAE_PGO_MODE=USE -DMSAE_ENABLE_TRACY=OFF
+cmake --build msae_recomp\build --config Release --target msae_recomp -j 16
+```
 
 ### Environment Variables & Diagnostics
 - `MSAE_GS_BACKEND=gl|cpu` — Select GS rasterizer (`gl` default; `cpu` selects `GSCpuBackend` ground-truth fallback).
 - `MSAE_ASPECT=16:9|4:3` — Display aspect & PS2 OSD widescreen config (`16:9` default Hor+ widescreen `1280x720`; `4:3` preserves `640x448`).
 - `MSAE_RES_SCALE=1|2|3|4` — Internal OpenGL FBO/RBO resolution multiplier (`1` default, clamped to `1..4`).
+- `MSAE_WINDOW_MODE=windowed|borderless|fullscreen` — Host window presentation mode (`F11` cycles, `Alt+Enter` toggles).
 - `MSAE_INTERLACE=1` — Re-enables interlacing field-line bobbing in `RenderPresent` / `GSCpuBackend` (disabled by default for progressive output across all `MSAE_RES_SCALE` values).
 - `MSAE_TARGET_FPS=30|60` — Frame-limiter target (`30` default; `60` unlocks the game's `0x2841e0` 30 FPS alarm while preserving 1:1 `COP0.Count` speed).
-- `MSAE_MAX_FPS=<n>` — Host pacer frame-rate cap (e.g., `120` for unlocked benchmarks).
+- `MSAE_MAX_FPS=<n>` — Host pacer frame-rate cap (e.g., `120` or `180` for high-refresh benchmarks).
 - `MSAE_REALTIME_TIMER=1|0` — Real-time 147.456 MHz BUSCLK timer hook (`0x2A8DD8`; default ON, `0` disables).
 - `MSAE_SKIN_NATIVE=1|0` — Card 4 native SSE2 vehicle skinning/morph hooks (`0x286078`/`0x288718`; default ON, `0` falls back to guest/VU0).
 - `MSAE_SKIN_DIFF=1` / `MSAE_SKIN_AUDIT=1` — In-process differential comparison (`orig` vs SSE2) and per-kernel timing breakdown for `0x286078`/`0x288718`.
 - `MSAE_VU1_HLE_KERNEL=1|0` — Card 1A native SSE2 VU1 Overlay A (`0x1b40`/`0x1c28`) leg HLE (`ps2_vu1_hle.cpp`; default ON, `0` disables and falls back to x64 VU1 JIT).
+- `MSAE_VU1_HLE_CARD2=1|0` — Card 2 Overlay B vehicle VU1 (`0x2cb8`/`0x2860`) HLE (`ps2_vu1_hle_veh.cpp`; keep unset/clear legacy Pass-2 flags `MSAE_VU1_HLE`, `MSAE_VU1_HLE_CULL`, `MSAE_VU1_HLE_EMPTY` to avoid corrupted strips).
+- `MSAE_DIRECT_VBO=1|0` / `MSAE_GPU_VU1_HLE=1|0` / `MSAE_DIRECT_STRIP=1|0` — Persistent mapped GPU VBO bypass (`glSubmitDirectVbo`), GPU VS vertex-shader HLE (`glSubmitGpuVu1Chunk` / `gsVu1Program`), and native `GL_TRIANGLE_STRIP` + primitive restart (`glSubmitDirectTriStrip` / `buildPs2TriStripIndices`).
+- `MSAE_GL_UBO_STATE=1|0` / `MSAE_GL_MULTIDRAW=1|0` — Persistent `GsStateBlock` UBO (`binding 0`) and `glMultiDrawArrays`/`glMultiDrawElements` batching in `gs_gl_backend.cpp`.
+- `MSAE_DECOMP_COLLISION=1` / `MSAE_DECOMP_CAMERA=1` / `MSAE_DECOMP_CULLING=1` / `MSAE_DECOMP_POSTFX=1` / `MSAE_DECOMP_AUDIO3D=1` / `MSAE_DECOMP_REVERB=1` — Verified native C++ decompiled EE hooks (`msae_recomp/src/runtime/decomp/`). Avoid setting `MSAE_DECOMP_ALL=1`, full `MSAE_DECOMP_BUCKETS=1`, `MSAE_DECOMP_VOICES=1`, or `MSAE_DECOMP_MUSIC=1` until their boot stalls are resolved.
+- `MSAE_GFX_ENHANCE=1` / `MSAE_FOV_SCALE` / `MSAE_DRAW_DIST_SCALE` / `MSAE_EXPOSURE_BIAS` / `MSAE_BLOOM_SCALE` / `MSAE_ANISO` / `MSAE_MOTION_BLUR=0` — Decomp visual enhancements (16x AF, 1.1x FOV, 1.5x draw distance, radial ghosting disable in `play_msae_3x_180fps_optimized.bat`).
 - `MSAE_VU1_HLE_DIFF=1` — In-process differential parity verifier running HLE alongside x64 VU1 JIT and checking kick counts/addresses, GS ring payload bytes, exit PC, and `vi[0..15]`.
 - `MSAE_ASYNC_VIF1=1` — Run VIF1 DMA chains (unpack + VU1 + GS submit) on a worker thread overlapping the EE (default off; on in `play_msae_2x_120fps.bat`). `MSAE_VIF1_STATS=1` prints `[vif1stats]` / `[vif1async]` kick, IRQ and wait breakdowns.
 - `MSAE_ASYNC_GIF=1|0` — Async RenderThread raw-GIF packet & upload offload (`1` default when using GL backend).
@@ -186,8 +219,9 @@ Or double-click `play_msae_2x_60fps.bat` (runs manual controller + keyboard at 2
 - **`include/runtime/gs/gs_gl_backend.h` & `src/lib/gs/gs_gl_backend.cpp`**:
   - Async producer-consumer SPSC ring buffers (`cmdRing`, `vtxRing`, `stateRing`, `uploadRing`) plus `32 MiB` raw-GIF byte ring + `131,072`-entry descriptor ring (`TryEnqueueRawGif`, `TryEnqueueRawGifNativeUpload`, `TryEnqueueRawGifClear`, `DrainRawGifOnRenderThread` single-pass snapshot drain with `1024`-descriptor cooperative slices in `DrainPendingWorkOnRenderThread` and deferred `ResetGlStateForHostOnRenderThread`); `Sync(Finish/Reset)`, `TextureFlush()`, and `LocalToLocal` remain non-blocking.
   - Producer-side primitive expansion + `glTrySubmitPackedTriStrip`, scissor & degenerate triangle culling, lazy `LoadClut` emission, and cross-packet draw coalescing.
-  - Persistent coherent mapped VBO (`glBufferStorage` + dual-half `glFenceSync`) with `glMapBufferRange` fallback.
-  - OpenGL 3.3 Core GS ubershader with `MSAE_RES_SCALE=1|2|3|4` scaling across FBO color/depth targets, `glViewport`, `glScissor`, `dateCopyTex`, VRAM mirror blits (`mirrorUploadTex`), and `uRttScale` post-process sampling.
+  - Persistent coherent mapped VBO/EBO/UBO rings (`glBufferStorage` + dual-half `glFenceSync` with wrap-alignment fix) and `glMapBufferRange` fallback: 16 MiB `vu1Vbo`, 8 MiB `ebo` (`buildPs2TriStripIndices` with primitive restart `0xFFFFFFFFu`), 8 MiB `vu1BatchUbo` (`Vu1BatchBlock`, binding `1`), and `stateUbo` (`GsStateBlock`, binding `0`, `MSAE_GL_UBO_STATE`), plus `glMultiDrawArrays`/`glMultiDrawElements` (`MSAE_GL_MULTIDRAW`) and `glSubmitDirectVbo`/`glSubmitDirectTriStrip`/`glSubmitGpuVu1Chunk`.
+  - 1024-entry direct-mapped L1 texture/CLUT cache (`HwRgbaL1Entry` / `rtClutEpoch` / `hostRgbaCacheEvictGen`) in `GetOrUploadHwRgbaTexture`, cached `FboEntry::spanStartPage`/`spanPages`, and `PendingUploadDirty` / `FlushPendingUploadTransferDirty()` deferring VRAM mirror work until transfer completion in `ExecuteUploadImage`.
+  - OpenGL 3.3 Core GS ubershader (`gsProgram` + GPU-transform `gsVu1Program` / `kGsVu1VertexShader`) with `MSAE_RES_SCALE=1|2|3|4` scaling across FBO color/depth targets, `glViewport`, `glScissor`, `dateCopyTex`, VRAM mirror blits (`mirrorUploadTex`), and `uRttScale` post-process sampling.
   - GPU FBO + `GL_DEPTH_COMPONENT32F` RBO cache keyed by `FBP`/`ZBP` (`partial-band resyncFboFromVram` so adjacent texture uploads do not overwrite live RTTs), GPU `ExecuteLocalToHost` FBO + depth (`Z32`/`Z24`/`Z16`/`Z16S` via `l2hDepthReadFbo`) downsample, 8-entry keyed `l2hCache` + mutex-protected `glTryConsumeLocalToHostAsync`, raw-GIF cursor drain up to latched `targetWrite` before `RenderPresent`, `RtStateCache::pabe` tracking, full `uAlphaParams`/`uAlphaFix`/`uFpsmisCt24` shadow-cache reset in `RtStateCache::invalidateTarget()` + `wasUniformsValid` tracking in `ExecuteDrawPreloaded` (fixing stale `uAlphaParams` on `alpha=0x58` `Cs*Ad+Cd` fullscreen passes), clamped `fetchTexel` + `TEXA` on RTTs, `uPreScaleSrcMode` (`As`/`FIX > 128` hardware blending) + uncoalesced `uShaderBlend` (`!isHardwareBlendSupported` + non-lerp `pabe`), `GL_R8UI`/`GL_RGBA8` dirty-page texture cache, LRU CLUT cache, `GL_TEXTURE4` upload unit isolation (`GetOrUploadClut`/`GetOrUploadTexture`), and `[gs_gl]` perf logging.
 - **`include/runtime/gs/gs_backend.h`, `include/runtime/gs/gs_frontend.h`, `src/lib/gs/gs_frontend.cpp`**:
   - Added `SupportsDirectHostPresent()` / `RenderDirectHostPresent(...)` (latching target + `glGetRawGifWriteCursor()` and calling `glDrainRawGifUpToOnRenderThread()` before present), `createDefaultRasterBackend()` (`MSAE_GS_BACKEND`), `m_presentSourceMutex`, and async PATH1/PATH3 raw-GIF offload + async `uploadImageNative` (`MSAE_ASYNC_GIF`), skipping per-packet `PrivRegWrite privWrites[64]` zero-init in `processGIFPacket`.
@@ -195,21 +229,25 @@ Or double-click `play_msae_2x_60fps.bat` (runs manual controller + keyboard at 2
   - Sets default `InitWindow` dimensions (`1280x720` for `16:9`, `640x448` for `4:3`), CPU fallback aspect, and PS2 OSD `screenType` (`ensureOsdConfigInitialized()` for `MSAE_ASPECT=16:9|4:3`).
   - Flushes Raylib batch (`rlDrawRenderBatchActive()`), calls `m_gs.renderDirectHostPresentation(GetScreenWidth(), GetScreenHeight())`, and runs a bounded cooperative `glDrainActiveOnRenderThread()` check + deferred `glResetStateForHostOnRenderThread()` inside the pacer loop alongside 1-frame-in-flight `onFrameSwap()` backpressure (`noteHostPresentLatch` / `waitForGuestFrameTick`, `MSAE_FRAME_BACKPRESSURE=1|0`) so GameThread cannot flood the raw-GIF ring or starve `SwapBuffers()`/`PollInputEvents()`.
   - Fast `dispatchGuestBranch` path inlining `g_ps2RecompiledFunctionTable[slot]` lookup for calls, gating `pushDispatchPc`, throttling `s_cop0RefreshSeq` (`4095`), fast-filtering timer wait PCs, and relaxing stop flag loads; added RenderDoc `MSAE_RDOC_CAPTURE_SEC` trigger.
+  - Fast-path `Load8`/`16`/`32`/`64`/`128` & `Store8`/`16`/`32`/`64`/`128` via `resolveFastScratchOrRdramPtr` for Scratchpad and direct/uncached/KSEG RDRAM aliases before C++ EH / DMAC drain.
 - **`src/lib/ps2_pad_host.h`, `ps2_pad_host.cpp`, `ps2_pad.cpp`, `Kernel/Stubs/Pad.cpp`**:
   - Dynamic `SDL2.dll` GameController + HIDAPI backend with Windows XInput & Raylib fallbacks, hot-plug Ports 1–2, analog L2/R2 trigger pressure (`data[17]`/`data[19]`), Port 1 keyboard merge, and DualShock 2 dual-motor rumble (`scePadInfoAct`, `scePadSetActAlign`, `scePadSetActDirect`).
-- **`include/runtime/ps2_vu1_hle.h`, `src/lib/ps2_vu1_hle.cpp`, `src/lib/vu/ps2_vu1_jit.h`, `ps2_vu1_jit.cpp`, `ps2_vu1_core.cpp`**:
-  - Card 1A Overlay A (`0x1b40`/`0x1c28`) SSE2 leg HLE (`tryRunOverlayALeg`, hashing `[0x0000..0x1FB0)` to stay immune to leftover Overlay B bytes in `0x2000..0x3488`; default ON via `MSAE_VU1_HLE_KERNEL=1|0` with `MSAE_VU1_HLE_DIFF=1` differential verifier in `ps2_vu1_core.cpp` and `0x0e60` / `(vi04 & 0x20)` JIT fallbacks). Kept out of `ps2_vu1.h` so `ps2_runtime` edits skip rebuilding `msae_recompiled`.
+- **`include/runtime/ps2_vu1_hle.h`, `src/lib/ps2_vu1_hle.cpp`, `src/lib/ps2_vu1_hle_veh.cpp`, `src/lib/vu/ps2_vu1_jit.h`, `ps2_vu1_jit.cpp`, `ps2_vu1_core.cpp`**:
+  - Card 1A Overlay A (`0x1b40`/`0x1c28`) SSE2/GPU leg HLE (`tryRunOverlayALeg`, hashing `[0x0000..0x1FB0)` to stay immune to leftover Overlay B bytes in `0x2000..0x3488`; 4-wide SSE2 SoA `0x0c38` guard-band clip fast path, SIMD `GpuVu1RawVertex` pack, default ON via `MSAE_VU1_HLE_KERNEL=1|0` with `MSAE_VU1_HLE_DIFF=1` and `0x0e60` / `(vi04 & 0x20)` JIT fallbacks).
+  - Card 2 Overlay B (`0x2cb8`/`0x2860`) vehicle VU1 HLE (`ps2_vu1_hle_veh.cpp`, `MSAE_VU1_HLE_CARD2=1`) submitting raw GPU VU1 strip chunks directly when `MSAE_GPU_VU1_HLE=1`. Kept out of `ps2_vu1.h` so `ps2_runtime` edits skip rebuilding `msae_recompiled`.
   - x64 JIT enabled for both `VU1` (`0x4000u`) and `VU0` (`0x1000u`, with operand sanitization & 32-pair `eBit` sticky `status` lookback) with unconditional MXCSR Round-Toward-Zero (`0x6000u` / `FE_TOWARDZERO`) across `VU1Interpreter::run()`: pinned `ACC` (`XMM5`), backward-loop-weighted dynamic top-10 `VF` (`XMM6..XMM15`) + top-2 `VI` (`RSI`/`RDI`), out-of-line `ColdBudgetExit`/`ColdCondBudgetExit`/`ColdDivZero` stubs, compile-time `vi == 0` direct `[R12 + disp]` `LQ`/`SQ`/`ILW`/`ISW` fast paths, inline MAC/status flag update (`emitUpdateMacStatusFlags`), narrowed non-`vf0` `MADDAbc` `[-FLT_MAX, +FLT_MAX]` SSE clamp, direct `Vu1JitContext::fastXgkick` dispatch, and `MSAE_VU1_PROF=1` / `MSAE_VU1_DUMP=1` diagnostics.
 
-### `msae_recomp/src/runtime/main.cpp` (Host Overrides & Shims)
-Active function replacements via `PS2Runtime::replaceFunction`:
-- **`0x233010`, `0x233348`, `0x233880` (`hostHeapAlloc` / `hostHeapFree`)**: Host first-fit free-list allocator over guest region `[0x398890, 0x1F8D570)`.
-- **`0x241EA8` (`boundedStreamWaitCheck`)**: Safety bound (`8` polls) on MultiStream stereo pre-buffer state polling (`0x241778`/`0x12FDB8`).
-- **`0x25E5E0` (`hostDecodeIpuFrame`)**: Replaces guest `ipum` frame decoding using FFmpeg `AV_CODEC_ID_IPU` + `libswscale`.
-- **`0x2A7870`, `0x2A78E8` (`hostSifFreeIopHeap`)**: Routes unstubbed `sceSifFreeIopHeap` wrapper calls to `ps2_stubs::sceSifFreeIopHeap`.
-- **`0x2A8DD8` (`hostGetTimerSystemTime`)**: Returns real-time 147.456 MHz BUSCLK ticks (`MSAE_REALTIME_TIMER=0` opt-out) so physics `dt` remains 1:1 below `MSAE_MAX_FPS`.
-- **`0x299E38` (`hostQsort`)**: Card 3 native `std::sort` fast path for render buckets (`0x23E0A8`), forwarding other comparators to lifted `qsort`.
-- **`0x286078` (`skinHookA`) & `0x288718` (`skinHookB`)**: Card 4 native SSE2 vehicle skinning/morph hooks (`nativeSkinA_2870D0`, `nativeSkinB_2893B0`, `nativeSkinB_289770`; `MSAE_SKIN_NATIVE=0` kill switch, `MSAE_SKIN_DIFF=1`, `MSAE_SKIN_AUDIT=1`).
+### `msae_recomp/src/runtime/` & `msae_recomp/CMakeLists.txt` (Host Layer, Decomp Modules & PGO)
+- **`msae_recomp/CMakeLists.txt` & `play_msae_3x_180fps_optimized.bat`**: Added `MSAE_PGO_MODE=OFF|GEN|USE` (`/LTCG:PGI` / `/LTCG:PGO` with `/PGD:$<TARGET_FILE_DIR:msae_recomp>/msae_recomp.pgd`), Release Tracy markers (`MSAE_ENABLE_TRACY=OFF`), and the optimized 3x 180 FPS launcher preset.
+- **`msae_recomp/src/runtime/decomp/`**: Strict 1:1 decompiled EE modules registered via `msae_decomp_init.cpp`: `msae_collision.cpp` (`0x264B30` AVX2/wide-SIMD collision), `msae_camera.cpp`, `msae_culling.cpp`, `msae_postfx.cpp`, `msae_render_buckets.cpp`, `msae_audio_3d.cpp`, `msae_reverb.cpp`, `msae_voice_mixer.cpp` (stalls boot), and `msae_music_stream.cpp` (stalls boot).
+- **`msae_recomp/src/runtime/main.cpp`** active function replacements via `PS2Runtime::replaceFunction`:
+  - **`0x233010`, `0x233348`, `0x233880` (`hostHeapAlloc` / `hostHeapFree`)**: Host first-fit free-list allocator over guest region `[0x398890, 0x1F8D570)`.
+  - **`0x241EA8` (`boundedStreamWaitCheck`)**: Safety bound (`8` polls) on MultiStream stereo pre-buffer state polling (`0x241778`/`0x12FDB8`).
+  - **`0x25E5E0` (`hostDecodeIpuFrame`)**: Replaces guest `ipum` frame decoding using FFmpeg `AV_CODEC_ID_IPU` + `libswscale`.
+  - **`0x2A7870`, `0x2A78E8` (`hostSifFreeIopHeap`)**: Routes unstubbed `sceSifFreeIopHeap` wrapper calls to `ps2_stubs::sceSifFreeIopHeap`.
+  - **`0x2A8DD8` (`hostGetTimerSystemTime`)**: Returns real-time 147.456 MHz BUSCLK ticks (`MSAE_REALTIME_TIMER=0` opt-out) so physics `dt` remains 1:1 below `MSAE_MAX_FPS`.
+  - **`0x299E38` (`hostQsort`)**: Card 3 native `std::sort` fast path for render buckets (`0x23E0A8`), forwarding other comparators to lifted `qsort`.
+  - **`0x286078` (`skinHookA`) & `0x288718` (`skinHookB`)**: Card 4 native SSE2 vehicle skinning/morph hooks (`nativeSkinA_2870D0`, `nativeSkinB_2893B0`, `nativeSkinB_289770`; `MSAE_SKIN_NATIVE=0` kill switch, `MSAE_SKIN_DIFF=1`, `MSAE_SKIN_AUDIT=1`).
 
 ### `msae_recomp/recomp.toml`
 Custom indirect `JALR` `entry_points`: `sub_00247970`, `sub_002B7908`, `sub_002B7960`, `sub_002B79D0`, `sub_002B7A50`.
@@ -238,12 +276,11 @@ Custom indirect `JALR` `entry_points`: `sub_00247970`, `sub_002B7908`, `sub_002B
 
 ## 6. Next Concrete Steps (In Priority Order)
 
-0. **Async VIF1 worker (`MSAE_ASYNC_VIF1=1`, see STATUS.md "Async VIF1 worker")** is in and enabled by `play_msae_2x_120fps.bat`: race 70–79 → 101–112 FPS avg. Frame time is now ≈ worker (VIF1+VU1, ~6.5 ms) + ~2–3 ms EE tail, so the VU1 HLE cards below now pay off 1:1. Before making it the runtime default: run more long sessions and look for `[vif1async] EE stuck` (one unexplained hang in 10 runs).
-
-1. **Card 1A (`TODISSASEMBLE.md`): VU1 `0x1c28` (+ `0x1b40`) SSE2 leg HLE — DONE & ENABLED BY DEFAULT** (`MSAE_VU1_HLE_KERNEL=0` disables; `MSAE_VU1_HLE_DIFF=1` verifies):
-   - Verified `0` mismatches across **5,054,293** Overlay A legs (`boot + Festival + race`, `kickMis=0`, `ringMis=0`, `viMis=0`, `pcMis=0`).
-   - Speedup: sync **77.85 -> 100.70 FPS** (`+29.4%`, `-2.97 ms/f`); async (`MSAE_ASYNC_VIF1=1`) **102.81 -> 122.03 FPS** (`+18.7%`, `-1.64 ms/f`, saturating 120 FPS cap; clean default smoke **123.06 FPS** avg).
-2. **Card 2 (`TODISSASEMBLE.md`): VU1 Vehicle Shader Suite (`0x2cb8`, `0x2860`, `0x24c0`) HLE**:
-   - Reuses Card 1A `ps2_vu1_hle.h` / `ps2_vu1_hle.cpp` + `MSAE_VU1_HLE_DIFF=1` infrastructure to recover remaining VU1 vehicle/chassis/wheel/env-map/rider cost.
-3. **Tier 2 Native C++ EE Hooks (`TODISSASEMBLE.md` Cards 5–9) & Audio/Heap Cleanup**:
-   - Replace `0x264B30` (`2,455` VU0 ops), `0x26C480` (spatial lookup), `0x253448`, `0x282168`/`0x281830`, and `0x289E88`/`0x289FF0` (~`1.1–1.8 ms/f` combined), plus SPU2 hardware reverb and `0x233010`/`0x241EA8` cleanup.
+1. **Fix boot stalls in remaining decomp EE modules (`msae_recomp/src/runtime/decomp/`)**:
+   - Isolate why full `MSAE_DECOMP_BUCKETS=1` (`0x23E988`, `0x281830`, `0x282168`, `0x289E88`, `0x289FF0`), `MSAE_DECOMP_VOICES=1`, and `MSAE_DECOMP_MUSIC=1` stall immediately after IOP module loading (0 IPU frames), while `COLLISION`, `CAMERA`, `CULLING`, `POSTFX`, `AUDIO3D`, `REVERB`, and partial buckets run cleanly.
+2. **Reduce in-race `upImg` (`279–361 ms / 2s`) & `xfer` (`141–319 ms / 2s`, `mirror[calls=556–795]`)**:
+   - Profile which in-race VRAM uploads/copies trigger `MirrorVramWriteToFramebuffers` (`ExecuteLocalToLocal` or single-chunk `UploadImage` writes to FBO targets) and coalesce/elide redundant GPU readback or mirror blits.
+3. **Reduce remaining `texBind` (`112–216 ms / 2s`, `81k–146k` binds/2s)**:
+   - Even with L1 texture/CLUT cache eliminating hashing/lookup misses in `GetOrUploadHwRgbaTexture`, track `GL_TEXTURE0` bound texture ID in `RtStateCache` so repeated same-texture draws elide redundant `glBindTexture` / `glActiveTexture` driver calls.
+4. **Promote `MSAE_ASYNC_VIF1=1` & Implement SPU2 Hardware Reverb**:
+   - Run extended endurance tests before making `MSAE_ASYNC_VIF1=1` default (guarding against the historical `[vif1async] EE stuck` edge case), and implement SPU2 hardware reverb (`EVOL` / reverb RAM effects in `iop_memory.cpp`).

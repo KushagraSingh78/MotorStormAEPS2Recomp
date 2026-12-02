@@ -9,6 +9,12 @@
 #if defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 namespace msae::decomp::collision
 {
@@ -70,6 +76,21 @@ namespace msae::decomp::collision
             const float lenSq = dot3Sse(v, v);
             const float q = (lenSq != 0.0f) ? (1.0f / std::sqrt(std::fabs(lenSq))) : 0.0f;
             return _mm_mul_ps(v, _mm_set1_ps(q));
+        }
+
+        inline __m128 normalize3SseFast(__m128 v) noexcept
+        {
+            const float lenSq = std::fabs(dot3Sse(v, v));
+            if (lenSq == 0.0f)
+                return _mm_setzero_ps();
+            const __m128 x = _mm_set_ss(lenSq);
+            __m128 y = _mm_rsqrt_ss(x);
+            const __m128 half = _mm_set_ss(0.5f);
+            const __m128 threeHalf = _mm_set_ss(1.5f);
+            const __m128 yy = _mm_mul_ss(y, y);
+            const __m128 corr = _mm_sub_ss(threeHalf, _mm_mul_ss(half, _mm_mul_ss(x, yy)));
+            y = _mm_mul_ss(y, corr);
+            return _mm_mul_ps(v, _mm_shuffle_ps(y, y, 0x00));
         }
 
         inline void storeVec3ZeroW(float dst[4], __m128 v, float w) noexcept
@@ -305,7 +326,7 @@ namespace msae::decomp::collision
 
     bool isEnabled()
     {
-        static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_COLLISION");
+        static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_COLLISION", gfxEnhanceEnabled());
         return enabled;
     }
 
@@ -316,6 +337,18 @@ namespace msae::decomp::collision
                             uint32_t outHitPlane[2])
     {
         // Phase 1: Trivial outside rejection against any of the 5 half-spaces.
+#if defined(_M_X64) || defined(__SSE2__)
+        const __m128 a4 = _mm_loadu_ps(dA);
+        const __m128 b4 = _mm_loadu_ps(dB);
+        const __m128 zero = _mm_setzero_ps();
+        const int outMask4 = _mm_movemask_ps(_mm_and_ps(_mm_cmpgt_ps(a4, zero), _mm_cmpgt_ps(b4, zero)));
+        if (outMask4 != 0 || (0.0f < dA[4] && 0.0f < dB[4]))
+        {
+            outHitPlane[1] = 0u;
+            outHitPlane[0] = 0u;
+            return;
+        }
+#else
         for (uint32_t p = 0u; p < 5u; ++p)
         {
             if (0.0f < dA[p] && 0.0f < dB[p])
@@ -325,6 +358,7 @@ namespace msae::decomp::collision
                 return;
             }
         }
+#endif
 
         // Phase 2: Initialize parametric interval [t0, 1 - t1] in rational form (num / den).
         outTNum[0] = 0.0f;
@@ -335,6 +369,45 @@ namespace msae::decomp::collision
         outHitPlane[1] = (dA[1] < 0.0f) ? 6u : 0u;
 
         // Phase 3: Clip against each crossing plane (strict sign change dA[p] * dB[p] < 0).
+#if defined(_M_X64) || defined(__SSE2__)
+        int crossMask = _mm_movemask_ps(_mm_cmplt_ps(_mm_mul_ps(a4, b4), zero)) |
+                        ((dA[4] * dB[4] < 0.0f) ? 16 : 0);
+        while (crossMask != 0)
+        {
+            unsigned long pIdx = 0;
+#ifdef _MSC_VER
+            _BitScanForward(&pIdx, static_cast<unsigned long>(crossMask));
+#else
+            pIdx = static_cast<unsigned long>(__builtin_ctz(static_cast<unsigned>(crossMask)));
+#endif
+            crossMask &= (crossMask - 1);
+            const uint32_t p = static_cast<uint32_t>(pIdx);
+            const float da = dA[p];
+            const float db = dB[p];
+            if (0.0f < da)
+            {
+                // Entering half-space (da > 0, db < 0) -> tighten entry parameter t0.
+                const float den = da - db;
+                if (outTNum[0] * den <= da * outTDen[0])
+                {
+                    outTNum[0] = da;
+                    outTDen[0] = den;
+                    outHitPlane[0] = p;
+                }
+            }
+            else
+            {
+                // Exiting half-space (da < 0, db > 0) -> tighten exit parameter t1 (from B).
+                const float den = db - da;
+                if (outTNum[1] * den <= db * outTDen[1])
+                {
+                    outTNum[1] = db;
+                    outTDen[1] = den;
+                    outHitPlane[1] = p;
+                }
+            }
+        }
+#else
         for (uint32_t p = 0u; p < 5u; ++p)
         {
             const float da = dA[p];
@@ -365,6 +438,7 @@ namespace msae::decomp::collision
                 }
             }
         }
+#endif
 
         // Phase 4: Reject empty clipped interval (t0 + t1 > 1).
         const float t0 = outTNum[0] / outTDen[0];
@@ -404,6 +478,48 @@ namespace msae::decomp::collision
         }
 
 #if defined(_M_X64) || defined(__SSE2__)
+        const bool fastSimd = !diffVerifyEnabled();
+        auto norm3 = [&](__m128 v) noexcept -> __m128
+        {
+            return fastSimd ? normalize3SseFast(v) : normalize3Sse(v);
+        };
+
+        const uint32_t paddedPolyVerts = (numPolyVerts + 7u) & ~7u;
+        alignas(32) float inlinePolyX[kInlinePolyVerts]{};
+        alignas(32) float inlinePolyY[kInlinePolyVerts]{};
+        alignas(32) float inlinePolyZ[kInlinePolyVerts]{};
+        std::vector<float> heapPolyX, heapPolyY, heapPolyZ;
+        float *polyX = inlinePolyX;
+        float *polyY = inlinePolyY;
+        float *polyZ = inlinePolyZ;
+        if (fastSimd)
+        {
+            if (paddedPolyVerts > kInlinePolyVerts)
+            {
+                heapPolyX.resize(paddedPolyVerts);
+                heapPolyY.resize(paddedPolyVerts);
+                heapPolyZ.resize(paddedPolyVerts);
+                polyX = heapPolyX.data();
+                polyY = heapPolyY.data();
+                polyZ = heapPolyZ.data();
+            }
+            for (uint32_t v = 0u; v < numPolyVerts; ++v)
+            {
+                polyX[v] = polyVerts[v][0];
+                polyY[v] = polyVerts[v][1];
+                polyZ[v] = polyVerts[v][2];
+            }
+            const float padX = polyVerts[numPolyVerts - 1u][0];
+            const float padY = polyVerts[numPolyVerts - 1u][1];
+            const float padZ = polyVerts[numPolyVerts - 1u][2];
+            for (uint32_t v = numPolyVerts; v < paddedPolyVerts; ++v)
+            {
+                polyX[v] = padX;
+                polyY[v] = padY;
+                polyZ[v] = padZ;
+            }
+        }
+
         const __m128 m2p0 = _mm_loadu_ps(meshToPoly + 0);
         const __m128 m2p1 = _mm_loadu_ps(meshToPoly + 4);
         const __m128 m2p2 = _mm_loadu_ps(meshToPoly + 8);
@@ -436,6 +552,62 @@ namespace msae::decomp::collision
             planePoly[3] = dot3Scalar(meshToPoly + 12, planePoly) + tri.plane[3];
 #endif
 
+#if defined(_M_X64) || defined(__SSE2__)
+            if (fastSimd)
+            {
+                bool hit = false;
+#if defined(__AVX2__)
+                const __m256 nx8 = _mm256_set1_ps(planePoly[0]);
+                const __m256 ny8 = _mm256_set1_ps(planePoly[1]);
+                const __m256 nz8 = _mm256_set1_ps(planePoly[2]);
+                const __m256 d8 = _mm256_set1_ps(planePoly[3]);
+                const __m256 zero8 = _mm256_setzero_ps();
+                for (uint32_t v = 0u; v < numPolyVerts; v += 8u)
+                {
+                    const __m256 px = _mm256_loadu_ps(polyX + v);
+                    const __m256 py = _mm256_loadu_ps(polyY + v);
+                    const __m256 pz = _mm256_loadu_ps(polyZ + v);
+                    const __m256 dot = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(px, nx8), _mm256_mul_ps(py, ny8)), _mm256_mul_ps(pz, nz8));
+                    const __m256 sd = _mm256_sub_ps(dot, d8);
+                    if (_mm256_movemask_ps(_mm256_cmp_ps(sd, zero8, _CMP_LT_OQ)) != 0)
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+#else
+                const __m128 nx4 = _mm_set1_ps(planePoly[0]);
+                const __m128 ny4 = _mm_set1_ps(planePoly[1]);
+                const __m128 nz4 = _mm_set1_ps(planePoly[2]);
+                const __m128 d4 = _mm_set1_ps(planePoly[3]);
+                const __m128 zero4 = _mm_setzero_ps();
+                for (uint32_t v = 0u; v < numPolyVerts; v += 4u)
+                {
+                    const __m128 px = _mm_loadu_ps(polyX + v);
+                    const __m128 py = _mm_loadu_ps(polyY + v);
+                    const __m128 pz = _mm_loadu_ps(polyZ + v);
+                    const __m128 dot = _mm_add_ps(_mm_add_ps(_mm_mul_ps(px, nx4), _mm_mul_ps(py, ny4)), _mm_mul_ps(pz, nz4));
+                    const __m128 sd = _mm_sub_ps(dot, d4);
+                    if (_mm_movemask_ps(_mm_cmplt_ps(sd, zero4)) != 0)
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+#endif
+                if (hit && activeCount < kMaxActiveTris)
+                {
+                    ActiveTri &dst = active[activeCount++];
+                    std::memcpy(dst.facePlane, planePoly, sizeof(planePoly));
+                    std::memcpy(dst.v, tri.v, sizeof(dst.v));
+                    dst.sharedEdge[0] = 0u;
+                    dst.sharedEdge[1] = 0u;
+                    dst.sharedEdge[2] = 0u;
+                    dst.hasAnyShared = 0u;
+                }
+                continue;
+            }
+#endif
             for (uint32_t v = 0u; v < numPolyVerts; ++v)
             {
 #if defined(_M_X64) || defined(__SSE2__)
@@ -510,12 +682,12 @@ namespace msae::decomp::collision
 
                             const __m128 nA = _mm_loadu_ps(triA.facePlane);
                             const __m128 nB = _mm_loadu_ps(triB.facePlane);
-                            const __m128 avgN = normalize3Sse(_mm_add_ps(nA, nB));
+                            const __m128 avgN = norm3(_mm_add_ps(nA, nB));
 
                             // Exact match to 0x264F60..0x264FAC: edge = M_3x3 * (triB.v[eb] - triA.v[ea]).
                             const __m128 edgeLocal = _mm_sub_ps(b0, a0);
                             const __m128 edgePoly = mat3MulVec3Sse(m2p0, m2p1, m2p2, edgeLocal);
-                            const __m128 bevelN = normalize3Sse(cross3Sse(edgePoly, avgN));
+                            const __m128 bevelN = norm3(cross3Sse(edgePoly, avgN));
                             const __m128 pPoly = mat4MulPoint3Sse(m2p0, m2p1, m2p2, m2p3, a0);
 
                             const float avgD = dot3Sse(pPoly, avgN);
@@ -607,7 +779,7 @@ namespace msae::decomp::collision
                 const __m128 v1 = _mm_loadu_ps(tri.v[eNext]);
                 const __m128 edgePoly = mat3MulVec3Sse(m2p0, m2p1, m2p2, _mm_sub_ps(v1, v0));
                 const __m128 faceN = _mm_loadu_ps(tri.facePlane);
-                const __m128 bevelN = normalize3Sse(cross3Sse(edgePoly, faceN));
+                const __m128 bevelN = norm3(cross3Sse(edgePoly, faceN));
                 const __m128 pPoly = mat4MulPoint3Sse(m2p0, m2p1, m2p2, m2p3, v0);
                 storeVec3ZeroW(tri.bevelPlane[e], bevelN, dot3Sse(pPoly, bevelN));
 #else
@@ -635,19 +807,94 @@ namespace msae::decomp::collision
 
             // Step 3c: Compute 5 signed plane distances for every poly vertex.
 #if defined(_M_X64) || defined(__SSE2__)
-            const __m128 faceN = _mm_loadu_ps(tri.facePlane);
-            const __m128 bev0 = _mm_loadu_ps(tri.bevelPlane[0]);
-            const __m128 bev1 = _mm_loadu_ps(tri.bevelPlane[1]);
-            const __m128 bev2 = _mm_loadu_ps(tri.bevelPlane[2]);
-            for (uint32_t v = 0u; v < numPolyVerts; ++v)
+            if (fastSimd)
             {
-                const __m128 pv = _mm_loadu_ps(polyVerts[v]);
-                const float d0 = dot3Sse(pv, faceN) - tri.facePlane[3];
-                vertDists[v][0] = d0;
-                vertDists[v][1] = (-d0) - slabThickness;
-                vertDists[v][2] = dot3Sse(pv, bev0) - tri.bevelPlane[0][3];
-                vertDists[v][3] = dot3Sse(pv, bev1) - tri.bevelPlane[1][3];
-                vertDists[v][4] = dot3Sse(pv, bev2) - tri.bevelPlane[2][3];
+#if defined(__AVX2__)
+                const __m256 fNx = _mm256_set1_ps(tri.facePlane[0]), fNy = _mm256_set1_ps(tri.facePlane[1]), fNz = _mm256_set1_ps(tri.facePlane[2]), fNd = _mm256_set1_ps(tri.facePlane[3]);
+                const __m256 b0x = _mm256_set1_ps(tri.bevelPlane[0][0]), b0y = _mm256_set1_ps(tri.bevelPlane[0][1]), b0z = _mm256_set1_ps(tri.bevelPlane[0][2]), b0d = _mm256_set1_ps(tri.bevelPlane[0][3]);
+                const __m256 b1x = _mm256_set1_ps(tri.bevelPlane[1][0]), b1y = _mm256_set1_ps(tri.bevelPlane[1][1]), b1z = _mm256_set1_ps(tri.bevelPlane[1][2]), b1d = _mm256_set1_ps(tri.bevelPlane[1][3]);
+                const __m256 b2x = _mm256_set1_ps(tri.bevelPlane[2][0]), b2y = _mm256_set1_ps(tri.bevelPlane[2][1]), b2z = _mm256_set1_ps(tri.bevelPlane[2][2]), b2d = _mm256_set1_ps(tri.bevelPlane[2][3]);
+                const __m256 slab8 = _mm256_set1_ps(slabThickness);
+                const __m256 zero8 = _mm256_setzero_ps();
+                for (uint32_t v = 0u; v < numPolyVerts; v += 8u)
+                {
+                    const __m256 px = _mm256_loadu_ps(polyX + v);
+                    const __m256 py = _mm256_loadu_ps(polyY + v);
+                    const __m256 pz = _mm256_loadu_ps(polyZ + v);
+                    const __m256 d0v = _mm256_sub_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(px, fNx), _mm256_mul_ps(py, fNy)), _mm256_mul_ps(pz, fNz)), fNd);
+                    const __m256 d1v = _mm256_sub_ps(_mm256_sub_ps(zero8, d0v), slab8);
+                    const __m256 d2v = _mm256_sub_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(px, b0x), _mm256_mul_ps(py, b0y)), _mm256_mul_ps(pz, b0z)), b0d);
+                    const __m256 d3v = _mm256_sub_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(px, b1x), _mm256_mul_ps(py, b1y)), _mm256_mul_ps(pz, b1z)), b1d);
+                    const __m256 d4v = _mm256_sub_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(px, b2x), _mm256_mul_ps(py, b2y)), _mm256_mul_ps(pz, b2z)), b2d);
+
+                    alignas(32) float d0a[8], d1a[8], d2a[8], d3a[8], d4a[8];
+                    _mm256_store_ps(d0a, d0v);
+                    _mm256_store_ps(d1a, d1v);
+                    _mm256_store_ps(d2a, d2v);
+                    _mm256_store_ps(d3a, d3v);
+                    _mm256_store_ps(d4a, d4v);
+                    const uint32_t laneCount = std::min(8u, numPolyVerts - v);
+                    for (uint32_t j = 0u; j < laneCount; ++j)
+                    {
+                        vertDists[v + j][0] = d0a[j];
+                        vertDists[v + j][1] = d1a[j];
+                        vertDists[v + j][2] = d2a[j];
+                        vertDists[v + j][3] = d3a[j];
+                        vertDists[v + j][4] = d4a[j];
+                    }
+                }
+#else
+                const __m128 fNx = _mm_set1_ps(tri.facePlane[0]), fNy = _mm_set1_ps(tri.facePlane[1]), fNz = _mm_set1_ps(tri.facePlane[2]), fNd = _mm_set1_ps(tri.facePlane[3]);
+                const __m128 b0x = _mm_set1_ps(tri.bevelPlane[0][0]), b0y = _mm_set1_ps(tri.bevelPlane[0][1]), b0z = _mm_set1_ps(tri.bevelPlane[0][2]), b0d = _mm_set1_ps(tri.bevelPlane[0][3]);
+                const __m128 b1x = _mm_set1_ps(tri.bevelPlane[1][0]), b1y = _mm_set1_ps(tri.bevelPlane[1][1]), b1z = _mm_set1_ps(tri.bevelPlane[1][2]), b1d = _mm_set1_ps(tri.bevelPlane[1][3]);
+                const __m128 b2x = _mm_set1_ps(tri.bevelPlane[2][0]), b2y = _mm_set1_ps(tri.bevelPlane[2][1]), b2z = _mm_set1_ps(tri.bevelPlane[2][2]), b2d = _mm_set1_ps(tri.bevelPlane[2][3]);
+                const __m128 slab4 = _mm_set1_ps(slabThickness);
+                const __m128 zero4 = _mm_setzero_ps();
+                for (uint32_t v = 0u; v < numPolyVerts; v += 4u)
+                {
+                    const __m128 px = _mm_loadu_ps(polyX + v);
+                    const __m128 py = _mm_loadu_ps(polyY + v);
+                    const __m128 pz = _mm_loadu_ps(polyZ + v);
+                    const __m128 d0v = _mm_sub_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(px, fNx), _mm_mul_ps(py, fNy)), _mm_mul_ps(pz, fNz)), fNd);
+                    const __m128 d1v = _mm_sub_ps(_mm_sub_ps(zero4, d0v), slab4);
+                    const __m128 d2v = _mm_sub_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(px, b0x), _mm_mul_ps(py, b0y)), _mm_mul_ps(pz, b0z)), b0d);
+                    const __m128 d3v = _mm_sub_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(px, b1x), _mm_mul_ps(py, b1y)), _mm_mul_ps(pz, b1z)), b1d);
+                    const __m128 d4v = _mm_sub_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(px, b2x), _mm_mul_ps(py, b2y)), _mm_mul_ps(pz, b2z)), b2d);
+
+                    alignas(16) float d0a[4], d1a[4], d2a[4], d3a[4], d4a[4];
+                    _mm_store_ps(d0a, d0v);
+                    _mm_store_ps(d1a, d1v);
+                    _mm_store_ps(d2a, d2v);
+                    _mm_store_ps(d3a, d3v);
+                    _mm_store_ps(d4a, d4v);
+                    const uint32_t laneCount = std::min(4u, numPolyVerts - v);
+                    for (uint32_t j = 0u; j < laneCount; ++j)
+                    {
+                        vertDists[v + j][0] = d0a[j];
+                        vertDists[v + j][1] = d1a[j];
+                        vertDists[v + j][2] = d2a[j];
+                        vertDists[v + j][3] = d3a[j];
+                        vertDists[v + j][4] = d4a[j];
+                    }
+                }
+#endif
+            }
+            else
+            {
+                const __m128 faceN = _mm_loadu_ps(tri.facePlane);
+                const __m128 bev0 = _mm_loadu_ps(tri.bevelPlane[0]);
+                const __m128 bev1 = _mm_loadu_ps(tri.bevelPlane[1]);
+                const __m128 bev2 = _mm_loadu_ps(tri.bevelPlane[2]);
+                for (uint32_t v = 0u; v < numPolyVerts; ++v)
+                {
+                    const __m128 pv = _mm_loadu_ps(polyVerts[v]);
+                    const float d0 = dot3Sse(pv, faceN) - tri.facePlane[3];
+                    vertDists[v][0] = d0;
+                    vertDists[v][1] = (-d0) - slabThickness;
+                    vertDists[v][2] = dot3Sse(pv, bev0) - tri.bevelPlane[0][3];
+                    vertDists[v][3] = dot3Sse(pv, bev1) - tri.bevelPlane[1][3];
+                    vertDists[v][4] = dot3Sse(pv, bev2) - tri.bevelPlane[2][3];
+                }
             }
 #else
             for (uint32_t v = 0u; v < numPolyVerts; ++v)

@@ -7,6 +7,7 @@
 #include "runtime/gs/ps2_gs_psmt4.h"
 #include "runtime/gs/ps2_gs_psmt8.h"
 #include "external/glad.h"
+#include "ps2_tracy.h"
 
 #include <algorithm>
 #include <array>
@@ -61,6 +62,12 @@ namespace
     constexpr size_t kRawGifDescRingCapacity = 131072u; // 131,072 async raw GIF descriptors
     constexpr size_t kRawGifDescRingMask = kRawGifDescRingCapacity - 1u;
     constexpr size_t kGpuVboBytes = 32u << 20u;        // 32 MiB persistent streaming VBO
+    constexpr size_t kGpuEboBytes = 8u << 20u;         // 8 MiB persistent streaming EBO (2M indices)
+    constexpr size_t kGpuVu1VboBytes = 16u << 20u;     // 16 MiB persistent VU1 raw vertex VBO
+    constexpr size_t kGpuStateUboBytes = 4u << 20u;    // 4 MiB persistent GS state UBO ring
+    constexpr size_t kGpuVu1BatchUboBytes = 8u << 20u; // 8 MiB persistent VU1 batch UBO ring
+    constexpr uint32_t kPrimRestartIdx = 0xFFFFFFFFu;
+    constexpr uint32_t kGpuVu1MaxBatches = 128u;      // 128 * 112B = 14,336B (< 16 KiB GL 3.3 UBO min)
     constexpr uint32_t kMaxCoalescedVerts = 65532u;
     constexpr GLenum kGlTextureMaxAnisotropyExt = 0x84FE;
     constexpr GLenum kGlMaxTextureMaxAnisotropyExt = 0x84FF;
@@ -94,6 +101,48 @@ namespace
         uint8_t pad2;
     };
     static_assert(sizeof(GlVertex) == 32, "GlVertex must stay tightly packed at 32 bytes");
+
+    struct GpuVu1Vertex
+    {
+        float px;
+        float py;
+        float pz;
+        float u;
+        float v;
+        uint8_t r;
+        uint8_t g;
+        uint8_t b;
+        uint8_t a;
+        uint32_t batchIndex;
+        uint32_t pad;
+    };
+    static_assert(sizeof(GpuVu1Vertex) == 32, "GpuVu1Vertex must stay tightly packed at 32 bytes");
+
+    struct alignas(16) GsStateUbo
+    {
+        float invFbSizeAndPad[4]{}; // .xy = uInvFbSize
+        float fogColorAndPad[4]{};  // .xyz = uFogColor
+        float texaParamsAndPad[4]{};// .xyz = uTexaParams
+        int32_t texSizes[4]{};      // .xy = uTexSize, .zw = uActualTexSize
+        int32_t clampBounds[4]{};   // minU, maxU, minV, maxV
+        int32_t alphaParams[4]{};   // a, b, c, d
+        int32_t wrapAndModes[4]{};  // .xy = uWrapMode, .z = uTme, .w = uFst
+        int32_t texFlags[4]{};      // .x = uIsPaletted, .y = uLinearFilter, .z = uAnisoLevel, .w = uHwSample
+        int32_t tfxFlags[4]{};      // .x = uTfx, .y = uTcc, .z = uFge, .w = uRttScale
+        int32_t ateFlags[4]{};      // .x = uAte, .y = uAtst, .z = uAref, .w = uFba
+        int32_t miscFlags[4]{};     // .x = uPabe, .y = uTexaMode, .z = uDate, .w = uDatm
+        int32_t blendFlags[4]{};    // .x = uShaderBlend, .y = uAlphaFix, .z = uFpsmisCt24, .w = uPreScaleSrcMode
+    };
+    static_assert(sizeof(GsStateUbo) == 192u, "GsStateUbo must be 192 bytes (12 x vec4/ivec4)");
+
+    struct alignas(16) Vu1BatchData
+    {
+        float mvp[16]{};
+        float uvFog[4]{};       // .xy = uvBiasXY, .z = fogScale, .w = fogBias
+        float gsOffsetZ[4]{};   // .xy = ofx/ofy, .z = invZMax, .w = isXyzf2
+        float fogFallback[4]{}; // .x = curFogNorm
+    };
+    static_assert(sizeof(Vu1BatchData) == 112u, "Vu1BatchData must be 112 bytes (std140 mat4 + 3 vec4)");
 
     struct GlDrawKey
     {
@@ -194,12 +243,15 @@ namespace
     enum class GlCmdType : uint8_t
     {
         Draw = 0,
-        LoadClut = 1,
-        BeginTransfer = 2,
-        UploadImage = 3,
-        ClearFramebuffer = 4,
-        TextureFlush = 5,
-        Reset = 6,
+        DrawGpuVbo = 1,
+        DrawGpuStrip = 2,
+        DrawGpuVu1Strip = 3,
+        LoadClut = 4,
+        BeginTransfer = 5,
+        UploadImage = 6,
+        ClearFramebuffer = 7,
+        TextureFlush = 8,
+        Reset = 9,
     };
 
     struct GlCmd
@@ -221,6 +273,7 @@ namespace
                 GSContext context;
                 uint32_t rgba;
             } clear;
+            uint64_t vu1UboOffset;
         } payload{};
 
         GlCmd() noexcept {}
@@ -451,7 +504,21 @@ layout(location = 1) in vec3 aSTQ;
 layout(location = 2) in vec4 aColor;
 layout(location = 3) in float aFog;
 
-uniform vec2 uInvFbSize;
+layout(std140) uniform GsStateBlock
+{
+    vec4 uInvFbSizeAndPad;
+    vec4 uFogColorAndPad;
+    vec4 uTexaParamsAndPad;
+    ivec4 uTexSizes;
+    ivec4 uClampBounds;
+    ivec4 uAlphaParams;
+    ivec4 uWrapAndModes;
+    ivec4 uTexFlags;
+    ivec4 uTfxFlags;
+    ivec4 uAteFlags;
+    ivec4 uMiscFlags;
+    ivec4 uBlendFlags;
+};
 
 out vec3 vSTQ;
 out vec4 vColor;
@@ -459,11 +526,89 @@ out float vFog;
 
 void main()
 {
-    vec2 ndc = aPos.xy * uInvFbSize * 2.0 - 1.0;
+    vec2 ndc = aPos.xy * uInvFbSizeAndPad.xy * 2.0 - 1.0;
     gl_Position = vec4(ndc, aPos.z * 2.0 - 1.0, 1.0);
     vSTQ = aSTQ;
     vColor = aColor;
     vFog = aFog;
+}
+)GLSL";
+
+    constexpr const char *kGsVu1VertexShader = R"GLSL(
+#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aUV;
+layout(location = 2) in vec4 aColor;
+layout(location = 3) in uint aBatchIndex;
+
+layout(std140) uniform GsStateBlock
+{
+    vec4 uInvFbSizeAndPad;
+    vec4 uFogColorAndPad;
+    vec4 uTexaParamsAndPad;
+    ivec4 uTexSizes;
+    ivec4 uClampBounds;
+    ivec4 uAlphaParams;
+    ivec4 uWrapAndModes;
+    ivec4 uTexFlags;
+    ivec4 uTfxFlags;
+    ivec4 uAteFlags;
+    ivec4 uMiscFlags;
+    ivec4 uBlendFlags;
+};
+
+struct Vu1BatchData
+{
+    mat4 mvp;
+    vec4 uvFog;       // xy = uvBiasXY, z = fogScale, w = fogBias
+    vec4 gsOffsetZ;   // xy = ofx/ofy, z = invZMax, w = isXyzf2
+    vec4 fogFallback; // x = curFogNorm
+};
+
+layout(std140) uniform Vu1BatchBlock
+{
+    Vu1BatchData uBatches[128];
+};
+
+out vec3 vSTQ;
+out vec4 vColor;
+out float vFog;
+
+void main()
+{
+    Vu1BatchData b = uBatches[aBatchIndex];
+    vec4 clip = b.mvp * vec4(aPos, 1.0);
+    float q;
+    if (clip.w == 0.0)
+    {
+        q = ((floatBitsToUint(clip.w) & 0x80000000u) != 0u) ? -3.402823466e+38 : 3.402823466e+38;
+    }
+    else
+    {
+        q = 1.0 / clip.w;
+    }
+    vec2 scFloat = clamp(clip.xy * q * 16.0, vec2(-2147483520.0), vec2(2147483520.0));
+    ivec2 sc16 = ivec2(trunc(scFloat)) & 0xFFFF;
+    vec2 posXY = vec2(sc16) * (1.0 / 16.0) - b.gsOffsetZ.xy;
+    float zFloat = clamp(clip.z * q * 16.0, -2147483520.0, 2147483520.0);
+    uint rawZ = uint(int(trunc(zFloat)));
+    uint zInt = (b.gsOffsetZ.w > 0.5) ? ((rawZ >> 4u) & 0xFFFFFFu) : rawZ;
+    float zNorm = clamp(float(zInt) * b.gsOffsetZ.z, 0.0, 1.0);
+    vec2 ndc = posXY * uInvFbSizeAndPad.xy * 2.0 - 1.0;
+    gl_Position = vec4(ndc, zNorm * 2.0 - 1.0, 1.0);
+    float qSafe = (q == 0.0) ? 1.0 : q;
+    vSTQ = vec3((aUV + b.uvFog.xy) * q, qSafe);
+    vColor = aColor;
+    if (b.gsOffsetZ.w > 0.5)
+    {
+        float fogRaw = clamp((clip.w - b.uvFog.w) * b.uvFog.z, 0.0, 0.99609375);
+        uint fog12 = uint(int(trunc(fogRaw * 4096.0)));
+        vFog = float((fog12 >> 4u) & 0xFFu) * (1.0 / 255.0);
+    }
+    else
+    {
+        vFog = b.fogFallback.x;
+    }
 }
 )GLSL";
 
@@ -477,37 +622,52 @@ uniform usampler2D uTexIdx;
 uniform sampler2D uClut;
 uniform sampler2D uTexColor;
 uniform sampler2D uDateCopy;
-
-uniform ivec2 uTexSize;
-uniform ivec2 uActualTexSize;
-uniform int uTme;
-uniform int uFst;
-uniform int uIsPaletted;
-uniform int uLinearFilter;
-uniform int uAnisoLevel;
-uniform int uHwSample;
-uniform int uTfx;
-uniform int uTcc;
-uniform ivec2 uWrapMode;
-uniform ivec4 uClampBounds; // minU, maxU, minV, maxV
-uniform int uFge;
-uniform vec3 uFogColor;
-uniform int uAte;
-uniform int uAtst;
-uniform int uAref;
 uniform int uAteDiscardMode; // 0 = off, 1 = discard on fail (normal / pass 1), 2 = discard on pass (pass 2)
-uniform int uFba;
-uniform int uPabe;
-uniform int uTexaMode; // 0 = none, 1 = CT24, 2 = CT16
-uniform vec3 uTexaParams; // ta0/255, ta1/255, aem
-uniform int uDate;
-uniform int uDatm;
-uniform int uRttScale;
-uniform int uShaderBlend;
-uniform ivec4 uAlphaParams;
-uniform int uAlphaFix;
-uniform int uFpsmisCt24;
-uniform int uPreScaleSrcMode;
+
+layout(std140) uniform GsStateBlock
+{
+    vec4 uInvFbSizeAndPad;
+    vec4 uFogColorAndPad;
+    vec4 uTexaParamsAndPad;
+    ivec4 uTexSizes;       // xy = uTexSize, zw = uActualTexSize
+    ivec4 uClampBounds;    // minU, maxU, minV, maxV
+    ivec4 uAlphaParams;    // a, b, c, d
+    ivec4 uWrapAndModes;   // xy = uWrapMode, z = uTme, w = uFst
+    ivec4 uTexFlags;       // x = uIsPaletted, y = uLinearFilter, z = uAnisoLevel, w = uHwSample
+    ivec4 uTfxFlags;       // x = uTfx, y = uTcc, z = uFge, w = uRttScale
+    ivec4 uAteFlags;       // x = uAte, y = uAtst, z = uAref, w = uFba
+    ivec4 uMiscFlags;      // x = uPabe, y = uTexaMode, z = uDate, w = uDatm
+    ivec4 uBlendFlags;     // x = uShaderBlend, y = uAlphaFix, z = uFpsmisCt24, w = uPreScaleSrcMode
+};
+
+#define uInvFbSize (uInvFbSizeAndPad.xy)
+#define uFogColor (uFogColorAndPad.rgb)
+#define uTexaParams (uTexaParamsAndPad.xyz)
+#define uTexSize (uTexSizes.xy)
+#define uActualTexSize (uTexSizes.zw)
+#define uWrapMode (uWrapAndModes.xy)
+#define uTme (uWrapAndModes.z)
+#define uFst (uWrapAndModes.w)
+#define uIsPaletted (uTexFlags.x)
+#define uLinearFilter (uTexFlags.y)
+#define uAnisoLevel (uTexFlags.z)
+#define uHwSample (uTexFlags.w)
+#define uTfx (uTfxFlags.x)
+#define uTcc (uTfxFlags.y)
+#define uFge (uTfxFlags.z)
+#define uRttScale (uTfxFlags.w)
+#define uAte (uAteFlags.x)
+#define uAtst (uAteFlags.y)
+#define uAref (uAteFlags.z)
+#define uFba (uAteFlags.w)
+#define uPabe (uMiscFlags.x)
+#define uTexaMode (uMiscFlags.y)
+#define uDate (uMiscFlags.z)
+#define uDatm (uMiscFlags.w)
+#define uShaderBlend (uBlendFlags.x)
+#define uAlphaFix (uBlendFlags.y)
+#define uFpsmisCt24 (uBlendFlags.z)
+#define uPreScaleSrcMode (uBlendFlags.w)
 
 layout(location = 0, index = 0) out vec4 fragColor;
 layout(location = 0, index = 1) out vec4 fragAlpha;
@@ -867,6 +1027,8 @@ void main()
         // exactly once.
         bool pendingMirror = false;
         uint32_t pmX0 = 0u, pmY0 = 0u, pmX1 = 0u, pmY1 = 0u;
+        uint32_t spanStartPage = 0u;
+        uint32_t spanPages = 0u;
     };
 
     struct GlFboPairKey
@@ -1046,6 +1208,8 @@ void main()
     struct RtStateCache
     {
         bool initialized = false;
+        GLuint boundProgram = 0u;
+        GLuint boundVao = 0u;
         GLuint boundFbo = 0u;
         uint32_t fbW = 0u;
         uint32_t fbH = 0u;
@@ -1065,25 +1229,17 @@ void main()
         uint8_t abe = 0xFFu;
         uint8_t pabe = 0xFFu;
         uint64_t alpha = UINT64_MAX;
+        int lastAteMode[2]{-1, -1}; // [0]=gsProgram, [1]=gsVu1Program
 
-        bool uniformsValid = false;
-        GlDrawKey lastKey{};
-        int lastTexSizeW = -1, lastTexSizeH = -1;
-        int lastActW = -1, lastActH = -1;
-        int lastIsPal = -1;
-        int lastHwSample = -1;
-        int lastTexaMode = -1;
-        int lastDate = -1, lastDatm = -1;
-        int lastRttScale = -1;
-        int lastAteMode = -1;
-        int lastShaderBlend = -1;
-        int lastAlphaA = -1, lastAlphaB = -1, lastAlphaC = -1, lastAlphaD = -1;
-        int lastAlphaFix = -1, lastFpsmisCt24 = -1;
-        int lastPreScaleSrcMode = -1;
+        bool gsUboValid = false;
+        GsStateUbo lastGsUbo{};
+        uint64_t lastVu1UboOffset = UINT64_MAX;
 
         void invalidateTarget()
         {
             initialized = false;
+            boundProgram = 0u;
+            boundVao = 0u;
             boundFbo = 0u;
             fbp = UINT32_MAX;
             colorTarget = nullptr;
@@ -1091,16 +1247,22 @@ void main()
             sx0 = sy0 = sx1 = sy1 = -1;
             ztst = colorMaskBits = depthMaskVal = abe = pabe = 0xFFu;
             alpha = UINT64_MAX;
-            uniformsValid = false;
-            lastHwSample = -1;
-            lastAteMode = -1;
-            lastShaderBlend = -1;
-            lastPreScaleSrcMode = -1;
-            lastAlphaA = lastAlphaB = lastAlphaC = lastAlphaD = -1;
-            lastAlphaFix = lastFpsmisCt24 = -1;
+            lastAteMode[0] = -1;
+            lastAteMode[1] = -1;
+            gsUboValid = false;
+            lastVu1UboOffset = UINT64_MAX;
         }
     };
 } // namespace
+
+enum class OpenDrawMode : uint8_t
+{
+    None = 0,
+    VtxRing = 1,
+    GpuVbo = 2,
+    GpuStrip = 3,
+    GpuVu1Strip = 4,
+};
 
 struct GSGlBackend::Impl
 {
@@ -1134,6 +1296,7 @@ struct GSGlBackend::Impl
     RawGifCallback rawGifCallback = nullptr;
     void *rawGifCallbackCtx = nullptr;
     msae_gs::DirectTriStripFrontendFn directTriStripFrontend;
+    msae_gs::GpuVu1ChunkFrontendFn gpuVu1ChunkFrontend;
     const GS *registeredGs = nullptr;
     std::atomic<bool> directVboAsyncTestMode{false};
     std::atomic<uint64_t> directVboSubmissions{0ull};
@@ -1142,6 +1305,8 @@ struct GSGlBackend::Impl
     std::atomic<uint64_t> directVboVertices{0ull};
     std::atomic<uint64_t> directVboTriangles{0ull};
     std::atomic<uint64_t> directVboFallbacks{0ull};
+    std::atomic<uint64_t> gpuVu1Submissions{0ull};
+    std::atomic<uint64_t> gpuVu1Vertices{0ull};
     bool inRenderThreadRawGifDrain = false;
     std::atomic<uint64_t> asyncRingWaitNs{0ull};
     std::atomic<uint64_t> asyncDrainWaitNs{0ull};
@@ -1155,11 +1320,17 @@ struct GSGlBackend::Impl
     std::atomic<bool> glInitialized{false};
     std::mutex consumerFallbackMutex;
 
-    // Producer-only coalescing state (GameThread)
+    // Producer-only coalescing state (GameThread or RenderThread during raw-GIF drain)
     bool openDrawValid = false;
+    OpenDrawMode openDrawMode = OpenDrawMode::None;
     GlDrawKey openDrawState{};
     uint64_t openDrawVtxStart = 0ull;
     uint32_t openDrawVtxCount = 0u;
+    uint64_t openDrawFirstIndex = 0ull;
+    uint32_t openDrawIndexCount = 0u;
+    uint64_t openVu1UboOffset = 0ull;
+    uint32_t openVu1BatchCount = 0u;
+    std::atomic<uint64_t> pendingVtxRingDraws{0ull};
     uint32_t packetDepth = 0u;
     std::array<uint32_t, 2> producerClutCbp{UINT32_MAX, UINT32_MAX};
     bool producerClutDirty = false;
@@ -1278,13 +1449,40 @@ struct GSGlBackend::Impl
 
     // OpenGL resources (Render Thread ONLY)
     GLuint gsProgram = 0u;
+    GLuint gsVu1Program = 0u;
     GLuint presentProgram = 0u;
     GLuint vao = 0u;
+    GLuint vu1Vao = 0u;
     GLuint vbo = 0u;
+    GLuint ebo = 0u;
+    GLuint vu1Vbo = 0u;
+    GLuint stateUbo = 0u;
+    GLuint vu1BatchUbo = 0u;
     GLuint emptyVao = 0u;
     size_t vboCursor = 0u;
+    size_t eboCursor = 0u;
+    size_t vu1VboCursor = 0u;
+    size_t stateUboCursor = 0u;
+    size_t vu1BatchUboCursor = 0u;
+    size_t stateUboStride = 256u;
+    size_t vu1BatchUboStride = 16384u;
     uint8_t *vboPersistentPtr = nullptr;
+    uint8_t *eboPersistentPtr = nullptr;
+    uint8_t *vu1VboPersistentPtr = nullptr;
+    uint8_t *stateUboPersistentPtr = nullptr;
+    uint8_t *vu1BatchUboPersistentPtr = nullptr;
     GLsync vboHalfFence[2]{nullptr, nullptr};
+    GLsync eboHalfFence[2]{nullptr, nullptr};
+    GLsync vu1VboHalfFence[2]{nullptr, nullptr};
+    GLsync stateUboHalfFence[2]{nullptr, nullptr};
+    GLsync vu1BatchUboHalfFence[2]{nullptr, nullptr};
+
+    bool uboStateEnabled = true;
+    bool multiDrawEnabled = true;
+    bool directStripEnabled = true;
+    std::vector<GLint> mdaFirst;
+    std::vector<GLsizei> mdaCount;
+    std::vector<const void *> mdeIndices;
 
     GLuint fallbackWhiteTex = 0u;
     GLuint fallbackIdxTex = 0u;
@@ -1308,46 +1506,21 @@ struct GSGlBackend::Impl
     std::vector<float> l2hDepthScratch;
     uint32_t resScale = 1u;
 
-    // Cached shader uniform locations
-    GLint locInvFbSize = -1;
+    // Cached shader uniform locations (standalone uniforms only; draw state lives in GsStateBlock UBO)
     GLint locTexIdx = -1;
     GLint locClut = -1;
     GLint locTexColor = -1;
     GLint locDateCopy = -1;
-    GLint locTexSize = -1;
-    GLint locActualTexSize = -1;
-    GLint locTme = -1;
-    GLint locFst = -1;
-    GLint locIsPaletted = -1;
-    GLint locLinearFilter = -1;
-    GLint locAnisoLevel = -1;
-    GLint locHwSample = -1;
+    GLint locAteDiscardMode = -1;
+    GLint locVu1TexIdx = -1;
+    GLint locVu1Clut = -1;
+    GLint locVu1TexColor = -1;
+    GLint locVu1DateCopy = -1;
+    GLint locVu1AteDiscardMode = -1;
     int anisoLevel = 1;
     float maxGpuAniso = 1.0f;
     bool hwTexCacheEnabled = false;
     bool asyncReadbackEnabled = false;
-    GLint locTfx = -1;
-    GLint locTcc = -1;
-    GLint locWrapMode = -1;
-    GLint locClampBounds = -1;
-    GLint locFge = -1;
-    GLint locFogColor = -1;
-    GLint locAte = -1;
-    GLint locAtst = -1;
-    GLint locAref = -1;
-    GLint locAteDiscardMode = -1;
-    GLint locFba = -1;
-    GLint locPabe = -1;
-    GLint locTexaMode = -1;
-    GLint locTexaParams = -1;
-    GLint locDate = -1;
-    GLint locDatm = -1;
-    GLint locRttScale = -1;
-    GLint locShaderBlend = -1;
-    GLint locAlphaParams = -1;
-    GLint locAlphaFix = -1;
-    GLint locFpsmisCt24 = -1;
-    GLint locPreScaleSrcMode = -1;
 
     GLint pLocCrt1 = -1;
     GLint pLocCrt2 = -1;
@@ -1363,6 +1536,44 @@ struct GSGlBackend::Impl
     GLint pLocFieldMode = -1;
     GLint pLocOddField = -1;
     GLint pLocDispHeight = -1;
+
+    static constexpr uint32_t kHwRgbaL1Size = 1024u;
+    static constexpr uint32_t kHwRgbaL1Mask = kHwRgbaL1Size - 1u;
+    struct HwRgbaL1Entry
+    {
+        uint32_t tbp0 = 0u;
+        uint32_t cbp = 0u;
+        uint16_t texW = 0u;
+        uint16_t texH = 0u;
+        uint8_t tbw = 0u;
+        uint8_t tpsm = 0u;
+        uint8_t cpsm = 0u;
+        uint8_t csm = 0u;
+        uint8_t csa = 0u;
+        uint8_t ta0 = 0u;
+        uint8_t ta1 = 0u;
+        uint8_t aem = 0u;
+        uint32_t cacheSlot = 0u;
+        GLuint glTex = 0u;
+        uint64_t pageGen = 0ull;
+        uint64_t clutEpoch = 0ull;
+        uint64_t hostCacheGen = 0ull;
+    };
+    struct PendingUploadDirty
+    {
+        bool active = false;
+        uint32_t dbp = 0u;
+        uint32_t dbw = 1u;
+        uint8_t dpsm = 0u;
+        uint16_t dsax = 0u;
+        uint16_t dsay = 0u;
+        uint16_t rrw = 0u;
+        uint16_t rrh = 0u;
+    };
+    std::array<HwRgbaL1Entry, kHwRgbaL1Size> hwRgbaL1Cache{};
+    uint64_t rtClutEpoch = 1ull;
+    uint64_t hostRgbaCacheEvictGen = 1ull;
+    PendingUploadDirty pendingUploadDirty{};
 
     std::unordered_map<FboKey, FboEntry, FboKeyHash> fboTargets;
     std::unordered_map<DepthKey, GLuint, DepthKeyHash> depthTargets;
@@ -1521,6 +1732,10 @@ struct GSGlBackend::Impl
             if (e.glTex) glDeleteTextures(1, &e.glTex);
         hostRgbaTexCache.clear();
         hostRgbaTexIndex.clear();
+        hwRgbaL1Cache.fill({});
+        ++rtClutEpoch;
+        ++hostRgbaCacheEvictGen;
+        pendingUploadDirty.active = false;
         for (auto &kv : asyncPboSlots)
         {
             for (int i = 0; i < 2; ++i)
@@ -1549,23 +1764,37 @@ struct GSGlBackend::Impl
             if (t) glDeleteTextures(1, &t);
             t = 0u;
         }
-        for (GLsync &f : vboHalfFence)
+        auto freePersistentBuf = [](GLenum target, GLuint &buf, uint8_t *&ptr, GLsync fences[2])
         {
-            if (f) glDeleteSync(f);
-            f = nullptr;
-        }
-        if (vbo && vboPersistentPtr)
-        {
-            glBindBuffer(GL_ARRAY_BUFFER, vbo);
-            glUnmapBuffer(GL_ARRAY_BUFFER);
-            vboPersistentPtr = nullptr;
-        }
-        if (vbo) glDeleteBuffers(1, &vbo);
+            for (int i = 0; i < 2; ++i)
+            {
+                if (fences[i]) glDeleteSync(fences[i]);
+                fences[i] = nullptr;
+            }
+            if (buf && ptr)
+            {
+                glBindBuffer(target, buf);
+                glUnmapBuffer(target);
+                ptr = nullptr;
+            }
+            if (buf)
+            {
+                glDeleteBuffers(1, &buf);
+                buf = 0u;
+            }
+        };
+        freePersistentBuf(GL_ARRAY_BUFFER, vbo, vboPersistentPtr, vboHalfFence);
+        freePersistentBuf(GL_ELEMENT_ARRAY_BUFFER, ebo, eboPersistentPtr, eboHalfFence);
+        freePersistentBuf(GL_ARRAY_BUFFER, vu1Vbo, vu1VboPersistentPtr, vu1VboHalfFence);
+        freePersistentBuf(GL_UNIFORM_BUFFER, stateUbo, stateUboPersistentPtr, stateUboHalfFence);
+        freePersistentBuf(GL_UNIFORM_BUFFER, vu1BatchUbo, vu1BatchUboPersistentPtr, vu1BatchUboHalfFence);
         if (vao) glDeleteVertexArrays(1, &vao);
+        if (vu1Vao) glDeleteVertexArrays(1, &vu1Vao);
         if (emptyVao) glDeleteVertexArrays(1, &emptyVao);
         if (gsProgram) glDeleteProgram(gsProgram);
+        if (gsVu1Program) glDeleteProgram(gsVu1Program);
         if (presentProgram) glDeleteProgram(presentProgram);
-        gsProgram = presentProgram = vao = vbo = emptyVao = 0u;
+        gsProgram = gsVu1Program = presentProgram = vao = vu1Vao = emptyVao = 0u;
         fallbackWhiteTex = fallbackIdxTex = fallbackClutTex = dateCopyTex = 0u;
         mirrorUploadTex = l2hReadbackTex = l2hDepthReadFbo = mirrorReadFbo = mirrorDrawFbo = 0u;
         mirrorUploadW = mirrorUploadH = 0u;
@@ -1790,6 +2019,50 @@ struct GSGlBackend::Impl
         return true;
     }
 
+    bool TryEnqueueRawGifGpuVu1Chunk(const msae_gs::GpuVu1ChunkHeader &hdr,
+                                     const msae_gs::GpuVu1RawVertex *verts)
+    {
+        if (!verts || hdr.vertexCount == 0u || !gpuVu1ChunkFrontend ||
+            !isAsyncRawGifRingReady() ||
+            shuttingDown.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        const uint64_t vtxBytes64 = static_cast<uint64_t>(hdr.vertexCount) * sizeof(msae_gs::GpuVu1RawVertex);
+        constexpr size_t hdrPadded = (sizeof(msae_gs::GpuVu1ChunkHeader) + 15u) & ~15u; // 96 bytes
+        const uint64_t payloadBytes64 = hdrPadded + vtxBytes64;
+        if (payloadBytes64 > (kRawGifByteRingCapacity / 4u))
+            return false;
+        const uint32_t totalBytes = static_cast<uint32_t>(payloadBytes64);
+
+        const uint64_t dw = rawGifDescWrite.load(std::memory_order_relaxed);
+        if (!waitRawGifDescSpace(dw))
+            return false;
+
+        const uint64_t bw = rawGifByteWrite.load(std::memory_order_relaxed);
+        const size_t off = static_cast<size_t>(bw & kRawGifByteRingMask);
+        const size_t alignPad = (off & 15u) ? (16u - (off & 15u)) : 0u;
+        const size_t alignedOff = off + alignPad;
+        const size_t wrapPad = (alignedOff + totalBytes > kRawGifByteRingCapacity)
+                                   ? (kRawGifByteRingCapacity - off)
+                                   : alignPad;
+        const uint64_t totalNeed = wrapPad + totalBytes;
+        if (!waitRawGifByteSpace(bw, totalNeed))
+            return false;
+
+        const uint64_t byteOffset = bw + wrapPad;
+        uint8_t *dst = rawGifByteRing.data() + (byteOffset & kRawGifByteRingMask);
+        std::memcpy(dst, &hdr, sizeof(hdr));
+        if (hdrPadded > sizeof(hdr))
+            std::memset(dst + sizeof(hdr), 0, hdrPadded - sizeof(hdr));
+        std::memcpy(dst + hdrPadded, verts, static_cast<size_t>(vtxBytes64));
+        rawGifByteWrite.store(byteOffset + totalBytes, std::memory_order_release);
+
+        rawGifDescRing[dw & kRawGifDescRingMask] = RawGifDesc{byteOffset, totalBytes, static_cast<uint32_t>(totalNeed), 0u, 0u, 5u};
+        rawGifDescWrite.store(dw + 1ull, std::memory_order_release);
+        return true;
+    }
+
     bool TryEnqueueRawGifNativeUpload(uint64_t bitbltbuf,
                                       uint64_t trxpos,
                                       uint64_t trxreg,
@@ -1850,7 +2123,7 @@ struct GSGlBackend::Impl
 
     void DrainRawGifOnRenderThread(uint64_t maxDescWrite = UINT64_MAX, bool flushAtTarget = true)
     {
-        if (inRenderThreadRawGifDrain || (!rawGifCallback && !directTriStripFrontend))
+        if (inRenderThreadRawGifDrain || (!rawGifCallback && !directTriStripFrontend && !gpuVu1ChunkFrontend))
             return;
 
         uint64_t r = rawGifDescRead.load(std::memory_order_relaxed);
@@ -1877,7 +2150,24 @@ struct GSGlBackend::Impl
         while (r < targetW && !shuttingDown.load(std::memory_order_relaxed))
         {
             const RawGifDesc desc = rawGifDescRing[r & kRawGifDescRingMask];
-            if (desc.kind == 4u)
+            if (desc.kind == 5u)
+            {
+                const uint8_t *ptr = rawGifByteRing.data() + (desc.byteOffset & kRawGifByteRingMask);
+                constexpr size_t hdrPadded = (sizeof(msae_gs::GpuVu1ChunkHeader) + 15u) & ~15u;
+                if (gpuVu1ChunkFrontend && desc.sizeBytes >= hdrPadded)
+                {
+                    msae_gs::GpuVu1ChunkHeader hdr{};
+                    std::memcpy(&hdr, ptr, sizeof(hdr));
+                    const uint64_t needBytes = hdrPadded + static_cast<uint64_t>(hdr.vertexCount) * sizeof(msae_gs::GpuVu1RawVertex);
+                    if (hdr.vertexCount > 0u && needBytes <= desc.sizeBytes)
+                    {
+                        const auto *verts = reinterpret_cast<const msae_gs::GpuVu1RawVertex *>(ptr + hdrPadded);
+                        (void)gpuVu1ChunkFrontend(hdr, verts, /*fromAsyncDrain=*/true);
+                    }
+                }
+                br += desc.paddedBytes;
+            }
+            else if (desc.kind == 4u)
             {
                 const uint8_t *ptr = rawGifByteRing.data() + (desc.byteOffset & kRawGifByteRingMask);
                 if (directTriStripFrontend && desc.sizeBytes >= 16u)
@@ -1976,23 +2266,143 @@ struct GSGlBackend::Impl
         cmdWrite.store(w + 1ull, std::memory_order_release);
     }
 
+    void EnsurePersistentBufSpace(size_t capacity, size_t &cursor, GLsync halfFence[2], size_t needBytes, bool drainBeforeWrap)
+    {
+        const size_t half = capacity / 2u;
+        if (cursor + needBytes > capacity)
+        {
+            if (drainBeforeWrap)
+            {
+                if (openDrawValid)
+                    FlushOpenDraw();
+                if (cmdRead.load(std::memory_order_acquire) < cmdWrite.load(std::memory_order_acquire))
+                    DrainCommands(true);
+            }
+            if (halfFence[1])
+                glDeleteSync(halfFence[1]);
+            halfFence[1] = glFenceSync ? glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0) : nullptr;
+            if (halfFence[0])
+            {
+                if (glClientWaitSync)
+                    glClientWaitSync(halfFence[0], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull);
+                glDeleteSync(halfFence[0]);
+                halfFence[0] = nullptr;
+            }
+            cursor = 0u;
+        }
+        else if (cursor < half && cursor + needBytes > half)
+        {
+            if (drainBeforeWrap)
+            {
+                if (openDrawValid)
+                    FlushOpenDraw();
+                if (cmdRead.load(std::memory_order_acquire) < cmdWrite.load(std::memory_order_acquire))
+                    DrainCommands(true);
+            }
+            if (halfFence[0])
+                glDeleteSync(halfFence[0]);
+            halfFence[0] = glFenceSync ? glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0) : nullptr;
+            if (halfFence[1])
+            {
+                if (glClientWaitSync)
+                    glClientWaitSync(halfFence[1], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull);
+                glDeleteSync(halfFence[1]);
+                halfFence[1] = nullptr;
+            }
+            if (needBytes <= half)
+                cursor = half;
+        }
+    }
+
+    void EnsurePersistentVboSpace(size_t needBytes, bool drainBeforeWrap)
+    {
+        EnsurePersistentBufSpace(kGpuVboBytes, vboCursor, vboHalfFence, needBytes, drainBeforeWrap);
+    }
+
+    void EnsurePersistentEboSpace(size_t needBytes, bool drainBeforeWrap)
+    {
+        EnsurePersistentBufSpace(kGpuEboBytes, eboCursor, eboHalfFence, needBytes, drainBeforeWrap);
+    }
+
+    void EnsurePersistentVu1VboSpace(size_t needBytes, bool drainBeforeWrap)
+    {
+        EnsurePersistentBufSpace(kGpuVu1VboBytes, vu1VboCursor, vu1VboHalfFence, needBytes, drainBeforeWrap);
+    }
+
+    void EnsurePersistentStateUboSpace(size_t needBytes, bool drainBeforeWrap)
+    {
+        EnsurePersistentBufSpace(kGpuStateUboBytes, stateUboCursor, stateUboHalfFence, needBytes, drainBeforeWrap);
+    }
+
+    void EnsurePersistentVu1BatchUboSpace(size_t needBytes, bool drainBeforeWrap)
+    {
+        EnsurePersistentBufSpace(kGpuVu1BatchUboBytes, vu1BatchUboCursor, vu1BatchUboHalfFence, needBytes, drainBeforeWrap);
+    }
+
     void FlushOpenDraw()
     {
-        if (!openDrawValid || openDrawVtxCount == 0u)
+        if (!openDrawValid)
         {
-            openDrawValid = false;
+            openDrawMode = OpenDrawMode::None;
             openDrawVtxCount = 0u;
+            openDrawIndexCount = 0u;
+            openVu1BatchCount = 0u;
             return;
         }
+        if ((openDrawMode == OpenDrawMode::GpuStrip || openDrawMode == OpenDrawMode::GpuVu1Strip) && openDrawIndexCount == 0u)
+        {
+            openDrawValid = false;
+            openDrawMode = OpenDrawMode::None;
+            openDrawVtxCount = 0u;
+            openDrawIndexCount = 0u;
+            openVu1BatchCount = 0u;
+            return;
+        }
+        if ((openDrawMode == OpenDrawMode::VtxRing || openDrawMode == OpenDrawMode::GpuVbo) && openDrawVtxCount == 0u)
+        {
+            openDrawValid = false;
+            openDrawMode = OpenDrawMode::None;
+            openDrawVtxCount = 0u;
+            openDrawIndexCount = 0u;
+            openVu1BatchCount = 0u;
+            return;
+        }
+
         const uint64_t stIdx = AllocStateSlot(openDrawState);
         GlCmd cmd{};
-        cmd.type = GlCmdType::Draw;
-        cmd.u0 = openDrawVtxCount;
         cmd.u1 = static_cast<uint32_t>(stIdx & kStateRingMask);
-        cmd.uploadOffset = openDrawVtxStart;
+        switch (openDrawMode)
+        {
+        case OpenDrawMode::GpuVu1Strip:
+            cmd.type = GlCmdType::DrawGpuVu1Strip;
+            cmd.u0 = openDrawIndexCount;
+            cmd.uploadOffset = openDrawFirstIndex;
+            cmd.payload.vu1UboOffset = openVu1UboOffset;
+            break;
+        case OpenDrawMode::GpuStrip:
+            cmd.type = GlCmdType::DrawGpuStrip;
+            cmd.u0 = openDrawIndexCount;
+            cmd.uploadOffset = openDrawFirstIndex;
+            break;
+        case OpenDrawMode::GpuVbo:
+            cmd.type = GlCmdType::DrawGpuVbo;
+            cmd.u0 = openDrawVtxCount;
+            cmd.uploadOffset = openDrawVtxStart;
+            break;
+        case OpenDrawMode::VtxRing:
+        default:
+            cmd.type = GlCmdType::Draw;
+            cmd.u0 = openDrawVtxCount;
+            cmd.uploadOffset = openDrawVtxStart;
+            pendingVtxRingDraws.fetch_add(1ull, std::memory_order_release);
+            break;
+        }
         PublishCmd(cmd);
         openDrawValid = false;
+        openDrawMode = OpenDrawMode::None;
         openDrawVtxCount = 0u;
+        openDrawIndexCount = 0u;
+        openVu1BatchCount = 0u;
     }
 
     void DrainOnProducerIfNoGl()
@@ -2127,6 +2537,10 @@ struct GSGlBackend::Impl
         pageHashGen.fill(0ull);
         writeEpoch = 1ull;
         clut.fill(0u);
+        hwRgbaL1Cache.fill({});
+        ++rtClutEpoch;
+        ++hostRgbaCacheEvictGen;
+        pendingUploadDirty.active = false;
         activeTransfer = {};
         activeTransfer.direction = 3u;
         activeTransferState = {};
@@ -2196,6 +2610,7 @@ struct GSGlBackend::Impl
                 clut[destination + 256u] = static_cast<uint16_t>(raw >> 16u);
             }
         }
+        ++rtClutEpoch;
     }
 
     bool ExecuteLocalToLocal(bool useGl)
@@ -2729,8 +3144,26 @@ struct GSGlBackend::Impl
         return didGlRead;
     }
 
+    void FlushPendingUploadTransferDirty()
+    {
+        if (!pendingUploadDirty.active)
+            return;
+        pendingUploadDirty.active = false;
+        uint32_t startPage = 0u, pages = 1u;
+        calcPageSpan(pendingUploadDirty.dbp, pendingUploadDirty.dbw, pendingUploadDirty.dpsm,
+                     static_cast<uint32_t>(pendingUploadDirty.dsax) + pendingUploadDirty.rrw,
+                     static_cast<uint32_t>(pendingUploadDirty.dsay) + pendingUploadDirty.rrh,
+                     startPage, pages);
+        MarkPagesDirty(startPage, pages);
+        MirrorVramWriteToFramebuffers(pendingUploadDirty.dbp, pendingUploadDirty.dbw, pendingUploadDirty.dpsm,
+                                      pendingUploadDirty.dsax, pendingUploadDirty.dsay,
+                                      pendingUploadDirty.rrw, pendingUploadDirty.rrh);
+    }
+
     bool ExecuteBeginTransfer(const GSTransferCommand &cmd, bool useGl)
     {
+        if (pendingUploadDirty.active)
+            FlushPendingUploadTransferDirty();
         activeTransfer = cmd;
         activeTransferState.x = cmd.trxpos.dsax;
         activeTransferState.y = cmd.trxpos.dsay;
@@ -2988,13 +3421,18 @@ struct GSGlBackend::Impl
             break;
         }
 
-        uint32_t startPage = 0u, pages = 1u;
-        calcPageSpan(dbp, dbw, dpsm, dsax + rrw, activeTransfer.trxpos.dsay + rrh, startPage, pages);
-        MarkPagesDirty(startPage, pages);
-        MirrorVramWriteToFramebuffers(dbp, dbw, dpsm, dsax, activeTransfer.trxpos.dsay, rrw, rrh);
+        pendingUploadDirty.active = true;
+        pendingUploadDirty.dbp = dbp;
+        pendingUploadDirty.dbw = dbw;
+        pendingUploadDirty.dpsm = dpsm;
+        pendingUploadDirty.dsax = activeTransfer.trxpos.dsax;
+        pendingUploadDirty.dsay = activeTransfer.trxpos.dsay;
+        pendingUploadDirty.rrw = static_cast<uint16_t>(rrw);
+        pendingUploadDirty.rrh = static_cast<uint16_t>(rrh);
 
         if (activeTransferState.copiedPixels >= activeTransferState.totalPixels)
         {
+            FlushPendingUploadTransferDirty();
             activeTransferState.direction = 3u;
             activeTransferState.totalPixels = 0u;
         }
@@ -3017,67 +3455,68 @@ struct GSGlBackend::Impl
             return false;
 
         const GLuint gsVs = compileShader(GL_VERTEX_SHADER, kGsVertexShader, "gs_vs");
+        const GLuint gsVu1Vs = compileShader(GL_VERTEX_SHADER, kGsVu1VertexShader, "gs_vu1_vs");
         const GLuint gsFs = compileShader(GL_FRAGMENT_SHADER, kGsFragmentShader, "gs_fs");
-        if (!gsVs || !gsFs)
+        if (!gsVs || !gsVu1Vs || !gsFs)
             return false;
 
-        gsProgram = glCreateProgram();
-        glAttachShader(gsProgram, gsVs);
-        glAttachShader(gsProgram, gsFs);
-        if (glBindFragDataLocationIndexed)
+        auto linkGsProgram = [&](GLuint vsShader, const char *label) -> GLuint
         {
-            glBindFragDataLocationIndexed(gsProgram, 0, 0, "fragColor");
-            glBindFragDataLocationIndexed(gsProgram, 0, 1, "fragAlpha");
-        }
-        glLinkProgram(gsProgram);
+            const GLuint prog = glCreateProgram();
+            glAttachShader(prog, vsShader);
+            glAttachShader(prog, gsFs);
+            if (glBindFragDataLocationIndexed)
+            {
+                glBindFragDataLocationIndexed(prog, 0, 0, "fragColor");
+                glBindFragDataLocationIndexed(prog, 0, 1, "fragAlpha");
+            }
+            glLinkProgram(prog);
+            GLint progLinked = 0;
+            glGetProgramiv(prog, GL_LINK_STATUS, &progLinked);
+            if (!progLinked)
+            {
+                char log[1024]{};
+                glGetProgramInfoLog(prog, sizeof(log) - 1, nullptr, log);
+                std::fprintf(stderr, "[gs_gl] %s link error: %s\n", label, log);
+                glDeleteProgram(prog);
+                return 0u;
+            }
+            return prog;
+        };
+
+        gsProgram = linkGsProgram(gsVs, "gsProgram");
+        gsVu1Program = linkGsProgram(gsVu1Vs, "gsVu1Program");
         glDeleteShader(gsVs);
+        glDeleteShader(gsVu1Vs);
         glDeleteShader(gsFs);
-
-        GLint linked = 0;
-        glGetProgramiv(gsProgram, GL_LINK_STATUS, &linked);
-        if (!linked)
-        {
-            char log[1024]{};
-            glGetProgramInfoLog(gsProgram, sizeof(log) - 1, nullptr, log);
-            std::fprintf(stderr, "[gs_gl] GS program link error: %s\n", log);
+        if (!gsProgram || !gsVu1Program)
             return false;
-        }
 
-        locInvFbSize = glGetUniformLocation(gsProgram, "uInvFbSize");
+        GLint linked = GL_TRUE;
         locTexIdx = glGetUniformLocation(gsProgram, "uTexIdx");
         locClut = glGetUniformLocation(gsProgram, "uClut");
         locTexColor = glGetUniformLocation(gsProgram, "uTexColor");
         locDateCopy = glGetUniformLocation(gsProgram, "uDateCopy");
-        locTexSize = glGetUniformLocation(gsProgram, "uTexSize");
-        locActualTexSize = glGetUniformLocation(gsProgram, "uActualTexSize");
-        locTme = glGetUniformLocation(gsProgram, "uTme");
-        locFst = glGetUniformLocation(gsProgram, "uFst");
-        locIsPaletted = glGetUniformLocation(gsProgram, "uIsPaletted");
-        locLinearFilter = glGetUniformLocation(gsProgram, "uLinearFilter");
-        locAnisoLevel = glGetUniformLocation(gsProgram, "uAnisoLevel");
-        locHwSample = glGetUniformLocation(gsProgram, "uHwSample");
-        locTfx = glGetUniformLocation(gsProgram, "uTfx");
-        locTcc = glGetUniformLocation(gsProgram, "uTcc");
-        locWrapMode = glGetUniformLocation(gsProgram, "uWrapMode");
-        locClampBounds = glGetUniformLocation(gsProgram, "uClampBounds");
-        locFge = glGetUniformLocation(gsProgram, "uFge");
-        locFogColor = glGetUniformLocation(gsProgram, "uFogColor");
-        locAte = glGetUniformLocation(gsProgram, "uAte");
-        locAtst = glGetUniformLocation(gsProgram, "uAtst");
-        locAref = glGetUniformLocation(gsProgram, "uAref");
         locAteDiscardMode = glGetUniformLocation(gsProgram, "uAteDiscardMode");
-        locFba = glGetUniformLocation(gsProgram, "uFba");
-        locPabe = glGetUniformLocation(gsProgram, "uPabe");
-        locTexaMode = glGetUniformLocation(gsProgram, "uTexaMode");
-        locTexaParams = glGetUniformLocation(gsProgram, "uTexaParams");
-        locDate = glGetUniformLocation(gsProgram, "uDate");
-        locDatm = glGetUniformLocation(gsProgram, "uDatm");
-        locRttScale = glGetUniformLocation(gsProgram, "uRttScale");
-        locShaderBlend = glGetUniformLocation(gsProgram, "uShaderBlend");
-        locAlphaParams = glGetUniformLocation(gsProgram, "uAlphaParams");
-        locAlphaFix = glGetUniformLocation(gsProgram, "uAlphaFix");
-        locFpsmisCt24 = glGetUniformLocation(gsProgram, "uFpsmisCt24");
-        locPreScaleSrcMode = glGetUniformLocation(gsProgram, "uPreScaleSrcMode");
+
+        locVu1TexIdx = glGetUniformLocation(gsVu1Program, "uTexIdx");
+        locVu1Clut = glGetUniformLocation(gsVu1Program, "uClut");
+        locVu1TexColor = glGetUniformLocation(gsVu1Program, "uTexColor");
+        locVu1DateCopy = glGetUniformLocation(gsVu1Program, "uDateCopy");
+        locVu1AteDiscardMode = glGetUniformLocation(gsVu1Program, "uAteDiscardMode");
+
+        if (glGetUniformBlockIndex && glUniformBlockBinding)
+        {
+            const GLuint gsBlock0 = glGetUniformBlockIndex(gsProgram, "GsStateBlock");
+            if (gsBlock0 != GL_INVALID_INDEX)
+                glUniformBlockBinding(gsProgram, gsBlock0, 0u);
+            const GLuint gsBlock1 = glGetUniformBlockIndex(gsVu1Program, "GsStateBlock");
+            if (gsBlock1 != GL_INVALID_INDEX)
+                glUniformBlockBinding(gsVu1Program, gsBlock1, 0u);
+            const GLuint vu1Block = glGetUniformBlockIndex(gsVu1Program, "Vu1BatchBlock");
+            if (vu1Block != GL_INVALID_INDEX)
+                glUniformBlockBinding(gsVu1Program, vu1Block, 1u);
+        }
 
         auto parseBoolEnvLocal = [](const char *name, bool defaultVal) -> bool
         {
@@ -3126,19 +3565,35 @@ struct GSGlBackend::Impl
 
         hwTexCacheEnabled = !diffActive && parseBoolEnvLocal("MSAE_HW_TEX_CACHE", gfxEnhActive || anisoLevel > 1);
         asyncReadbackEnabled = !diffActive && parseBoolEnvLocal("MSAE_ASYNC_READBACK", gfxEnhActive);
+        uboStateEnabled = parseBoolEnvLocal("MSAE_GL_UBO_STATE", glBindBufferRange != nullptr && glUniformBlockBinding != nullptr && glGetUniformBlockIndex != nullptr);
+        multiDrawEnabled = parseBoolEnvLocal("MSAE_GL_MULTIDRAW", glMultiDrawArrays != nullptr && glMultiDrawElements != nullptr);
+        directStripEnabled = parseBoolEnvLocal("MSAE_DIRECT_STRIP", glPrimitiveRestartIndex != nullptr);
+
+        GLint uboAlign = 256;
+        glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &uboAlign);
+        while (glGetError() != GL_NO_ERROR) {}
+        const size_t alignSz = std::max<size_t>(16u, static_cast<size_t>(uboAlign));
+        auto alignUpSz = [alignSz](size_t sz) -> size_t
+        {
+            return ((sz + alignSz - 1u) / alignSz) * alignSz;
+        };
+        stateUboStride = alignUpSz(sizeof(GsStateUbo));
+        vu1BatchUboStride = alignUpSz(static_cast<size_t>(kGpuVu1MaxBatches) * sizeof(Vu1BatchData));
 
         glUseProgram(gsProgram);
         glUniform1i(locTexIdx, 0);
         glUniform1i(locClut, 1);
         glUniform1i(locTexColor, 2);
         glUniform1i(locDateCopy, 3);
-        glUniform1i(locRttScale, 1);
-        glUniform1i(locShaderBlend, 0);
-        glUniform1i(locPreScaleSrcMode, 0);
-        if (locHwSample >= 0)
-            glUniform1i(locHwSample, 0);
-        if (locAnisoLevel >= 0)
-            glUniform1i(locAnisoLevel, anisoLevel);
+        glUniform1i(locAteDiscardMode, 0);
+
+        glUseProgram(gsVu1Program);
+        glUniform1i(locVu1TexIdx, 0);
+        glUniform1i(locVu1Clut, 1);
+        glUniform1i(locVu1TexColor, 2);
+        glUniform1i(locVu1DateCopy, 3);
+        glUniform1i(locVu1AteDiscardMode, 0);
+
         if (resScale > 1u || msae_perf::enabled())
             std::fprintf(stderr, "[gs_gl] resScale=%ux\n", resScale);
         if (anisoLevel > 1)
@@ -3147,6 +3602,9 @@ struct GSGlBackend::Impl
             std::fprintf(stderr, "[gs_gl] hwTexCache=on (maxAniso=%.0fx)\n", maxGpuAniso);
         if (asyncReadbackEnabled)
             std::fprintf(stderr, "[gs_gl] asyncReadback=on\n");
+        if (msae_perf::enabled())
+            std::fprintf(stderr, "[gs_gl] uboState=%d multiDraw=%d directStrip=%d uboAlign=%zu\n",
+                         uboStateEnabled ? 1 : 0, multiDrawEnabled ? 1 : 0, directStripEnabled ? 1 : 0, alignSz);
 
         const GLuint pVs = compileShader(GL_VERTEX_SHADER, kPresentVertexShader, "present_vs");
         const GLuint pFs = compileShader(GL_FRAGMENT_SHADER, kPresentFragmentShader, "present_fs");
@@ -3182,22 +3640,36 @@ struct GSGlBackend::Impl
         glUniform1i(pLocCrt1, 0);
         glUniform1i(pLocCrt2, 1);
 
+        auto allocPersistentBuf = [&](GLenum target, size_t sizeBytes, GLenum fallbackUsage, GLuint &outBuf, uint8_t *&outPtr)
+        {
+            glGenBuffers(1, &outBuf);
+            glBindBuffer(target, outBuf);
+            outPtr = nullptr;
+            if (glBufferStorage)
+            {
+                const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+                glBufferStorage(target, static_cast<GLsizeiptr>(sizeBytes), nullptr, flags);
+                outPtr = static_cast<uint8_t *>(glMapBufferRange(target, 0, static_cast<GLsizeiptr>(sizeBytes), flags));
+            }
+            if (!outPtr)
+            {
+                glBufferData(target, static_cast<GLsizeiptr>(sizeBytes), nullptr, fallbackUsage);
+            }
+        };
+
+        allocPersistentBuf(GL_ELEMENT_ARRAY_BUFFER, kGpuEboBytes, GL_STREAM_DRAW, ebo, eboPersistentPtr);
+        eboCursor = 0u;
+        allocPersistentBuf(GL_UNIFORM_BUFFER, kGpuStateUboBytes, GL_STREAM_DRAW, stateUbo, stateUboPersistentPtr);
+        stateUboCursor = 0u;
+        allocPersistentBuf(GL_UNIFORM_BUFFER, kGpuVu1BatchUboBytes, GL_STREAM_DRAW, vu1BatchUbo, vu1BatchUboPersistentPtr);
+        vu1BatchUboCursor = 0u;
+        glBindBuffer(GL_UNIFORM_BUFFER, 0);
+
         glGenVertexArrays(1, &vao);
         glBindVertexArray(vao);
-        glGenBuffers(1, &vbo);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        vboPersistentPtr = nullptr;
-        if (glBufferStorage)
-        {
-            const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-            glBufferStorage(GL_ARRAY_BUFFER, kGpuVboBytes, nullptr, flags);
-            vboPersistentPtr = static_cast<uint8_t *>(glMapBufferRange(GL_ARRAY_BUFFER, 0, kGpuVboBytes, flags));
-        }
-        if (!vboPersistentPtr)
-        {
-            glBufferData(GL_ARRAY_BUFFER, kGpuVboBytes, nullptr, GL_STREAM_DRAW);
-        }
+        allocPersistentBuf(GL_ARRAY_BUFFER, kGpuVboBytes, GL_STREAM_DRAW, vbo, vboPersistentPtr);
         vboCursor = 0u;
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
 
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlVertex), reinterpret_cast<void *>(offsetof(GlVertex, x)));
@@ -3207,6 +3679,34 @@ struct GSGlBackend::Impl
         glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GlVertex), reinterpret_cast<void *>(offsetof(GlVertex, r)));
         glEnableVertexAttribArray(3);
         glVertexAttribPointer(3, 1, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GlVertex), reinterpret_cast<void *>(offsetof(GlVertex, fog)));
+
+        glGenVertexArrays(1, &vu1Vao);
+        glBindVertexArray(vu1Vao);
+        allocPersistentBuf(GL_ARRAY_BUFFER, kGpuVu1VboBytes, GL_STREAM_DRAW, vu1Vbo, vu1VboPersistentPtr);
+        vu1VboCursor = 0u;
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GpuVu1Vertex), reinterpret_cast<void *>(offsetof(GpuVu1Vertex, px)));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GpuVu1Vertex), reinterpret_cast<void *>(offsetof(GpuVu1Vertex, u)));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GpuVu1Vertex), reinterpret_cast<void *>(offsetof(GpuVu1Vertex, r)));
+        if (glVertexAttribIPointer)
+        {
+            glEnableVertexAttribArray(3);
+            glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(GpuVu1Vertex), reinterpret_cast<void *>(offsetof(GpuVu1Vertex, batchIndex)));
+        }
+        glBindVertexArray(0);
+
+        if (glPrimitiveRestartIndex)
+        {
+            glEnable(GL_PRIMITIVE_RESTART);
+            glPrimitiveRestartIndex(kPrimRestartIdx);
+        }
+        mdaFirst.reserve(1024u);
+        mdaCount.reserve(1024u);
+        mdeIndices.reserve(1024u);
 
         glGenVertexArrays(1, &emptyVao);
 
@@ -3578,9 +4078,15 @@ struct GSGlBackend::Impl
                 kv.second.lastVramWriteGen = writeEpoch;
                 continue;
             }
-            uint32_t fStart = 0u, fPages = 1u;
-            calcPageSpan(framePageBaseToBlock(kv.first.fbp), kv.first.fbw, kv.first.psm,
-                         kv.second.width, kv.second.height, fStart, fPages);
+            uint32_t fStart = kv.second.spanStartPage;
+            uint32_t fPages = kv.second.spanPages;
+            if (fPages == 0u)
+            {
+                calcPageSpan(framePageBaseToBlock(kv.first.fbp), kv.first.fbw, kv.first.psm,
+                             kv.second.width, kv.second.height, fStart, fPages);
+                kv.second.spanStartPage = fStart;
+                kv.second.spanPages = fPages;
+            }
             if (pageSpansOverlap(wStart, wPages, fStart, fPages))
                 kv.second.needsVramResync = true;
         }
@@ -3617,6 +4123,8 @@ struct GSGlBackend::Impl
             entry.height = targetH;
             entry.scaledWidth = scaledW;
             entry.scaledHeight = scaledH;
+            calcPageSpan(framePageBaseToBlock(fbp), effBw, canonPsm, width, targetH,
+                         entry.spanStartPage, entry.spanPages);
             FboEntry seedEntry{};
             seedEntry.colorTex = newTex;
             seedEntry.width = width;
@@ -3857,12 +4365,12 @@ struct GSGlBackend::Impl
         const bool paletted = isIndexedPsm(k.tpsm);
         uint32_t startPage = 0u, pages = 1u;
         calcPageSpan(k.tbp0, k.tbw, k.tpsm, k.texW, k.texH, startPage, pages);
+        const uint64_t dirtyGen = MaxPageGen(startPage, pages);
 
         // Defer live GPU render targets to GetOrUploadTexture().
         if (!paletted && (k.tbp0 & 31u) == 0u &&
             (k.tpsm == GS_PSM_CT32 || k.tpsm == GS_PSM_CT24 || k.tpsm == GS_PSM_CT16 || k.tpsm == GS_PSM_CT16S))
         {
-            const uint64_t dirtyGen = MaxPageGen(startPage, pages);
             const uint32_t fbp = k.tbp0 >> 5u;
             const uint32_t effTbw = std::max<uint32_t>(k.tbw, 1u);
             for (auto &kv : fboTargets)
@@ -3876,6 +4384,53 @@ struct GSGlBackend::Impl
                 if (freshGen >= dirtyGen)
                     return 0u;
             }
+        }
+
+        const uint32_t effCbp = paletted ? k.cbp : 0u;
+        const uint8_t effCpsm = paletted ? k.cpsm : 0u;
+        const uint8_t effCsm = paletted ? k.csm : 0u;
+        const uint8_t effCsa = paletted ? k.csa : 0u;
+        const uint8_t wrapS = static_cast<uint8_t>(k.clamp & 0x3u);
+        const uint8_t wrapT = static_cast<uint8_t>((k.clamp >> 2u) & 0x3u);
+
+        const uint64_t l1Hash =
+            (static_cast<uint64_t>(k.tbp0) * 0x9E3779B97F4A7C15ull) ^
+            (static_cast<uint64_t>(effCbp) * 0xBF58476D1CE4E5B9ull) ^
+            ((static_cast<uint64_t>(k.texW) | (static_cast<uint64_t>(k.texH) << 16u)) * 0x94D049BB133111EBull) ^
+            ((static_cast<uint64_t>(k.tbw) |
+              (static_cast<uint64_t>(k.tpsm) << 8u) |
+              (static_cast<uint64_t>(effCpsm) << 16u) |
+              (static_cast<uint64_t>(effCsm) << 24u) |
+              (static_cast<uint64_t>(effCsa) << 32u) |
+              (static_cast<uint64_t>(k.ta0) << 40u) |
+              (static_cast<uint64_t>(k.ta1) << 48u) |
+              (static_cast<uint64_t>(k.aem) << 56u)) *
+             0xD6E8FEB86659FD93ull);
+        const uint32_t l1Idx = static_cast<uint32_t>((l1Hash ^ (l1Hash >> 32u)) & kHwRgbaL1Mask);
+        HwRgbaL1Entry &l1 = hwRgbaL1Cache[l1Idx];
+        if (l1.glTex != 0u &&
+            l1.tbp0 == k.tbp0 && l1.cbp == effCbp &&
+            l1.texW == k.texW && l1.texH == k.texH &&
+            l1.tbw == k.tbw && l1.tpsm == k.tpsm &&
+            l1.cpsm == effCpsm && l1.csm == effCsm && l1.csa == effCsa &&
+            l1.ta0 == k.ta0 && l1.ta1 == k.ta1 && l1.aem == k.aem &&
+            l1.pageGen == dirtyGen &&
+            (!paletted || l1.clutEpoch == rtClutEpoch) &&
+            l1.hostCacheGen == hostRgbaCacheEvictGen &&
+            l1.cacheSlot < hostRgbaTexCache.size())
+        {
+            HostRgbaTexEntry &entry = hostRgbaTexCache[l1.cacheSlot];
+            entry.lastUsedSeq = ++hostRgbaLruSeq;
+            if (entry.lastWrapS != wrapS || entry.lastWrapT != wrapT)
+            {
+                glActiveTexture(GL_TEXTURE4);
+                glBindTexture(GL_TEXTURE_2D, entry.glTex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (wrapS == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (wrapT == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                entry.lastWrapS = wrapS;
+                entry.lastWrapT = wrapT;
+            }
+            return entry.glTex;
         }
 
         uint64_t vramContentHash = 0xcbf29ce484222325ull;
@@ -3899,15 +4454,33 @@ struct GSGlBackend::Impl
             k.tbw,
             k.tpsm,
             static_cast<uint8_t>(k.tbp0 & 31u),
-            paletted ? k.cpsm : static_cast<uint8_t>(0u),
-            paletted ? k.csm : static_cast<uint8_t>(0u),
-            paletted ? k.csa : static_cast<uint8_t>(0u),
+            effCpsm,
+            effCsm,
+            effCsa,
             k.ta0,
             k.ta1,
             k.aem};
 
-        const uint8_t wrapS = static_cast<uint8_t>(k.clamp & 0x3u);
-        const uint8_t wrapT = static_cast<uint8_t>((k.clamp >> 2u) & 0x3u);
+        auto fillL1 = [&](uint32_t slotIdx, GLuint resolvedTex)
+        {
+            l1.tbp0 = k.tbp0;
+            l1.cbp = effCbp;
+            l1.texW = k.texW;
+            l1.texH = k.texH;
+            l1.tbw = k.tbw;
+            l1.tpsm = k.tpsm;
+            l1.cpsm = effCpsm;
+            l1.csm = effCsm;
+            l1.csa = effCsa;
+            l1.ta0 = k.ta0;
+            l1.ta1 = k.ta1;
+            l1.aem = k.aem;
+            l1.cacheSlot = slotIdx;
+            l1.glTex = resolvedTex;
+            l1.pageGen = dirtyGen;
+            l1.clutEpoch = rtClutEpoch;
+            l1.hostCacheGen = hostRgbaCacheEvictGen;
+        };
 
         auto idxIt = hostRgbaTexIndex.find(key);
         if (idxIt != hostRgbaTexIndex.end())
@@ -3923,6 +4496,7 @@ struct GSGlBackend::Impl
                 entry.lastWrapS = wrapS;
                 entry.lastWrapT = wrapT;
             }
+            fillL1(static_cast<uint32_t>(idxIt->second), entry.glTex);
             return entry.glTex;
         }
 
@@ -4040,27 +4614,29 @@ struct GSGlBackend::Impl
         }
 
         GLuint tex = 0u;
+        size_t resolvedSlotIdx = 0u;
         glActiveTexture(GL_TEXTURE4);
         if (hostRgbaTexCache.size() >= kHostRgbaTexCacheCapacity)
         {
             auto oldest = std::min_element(hostRgbaTexCache.begin(), hostRgbaTexCache.end(),
                                            [](const HostRgbaTexEntry &a, const HostRgbaTexEntry &b)
                                            { return a.lastUsedSeq < b.lastUsedSeq; });
-            const size_t slotIdx = static_cast<size_t>(oldest - hostRgbaTexCache.begin());
+            resolvedSlotIdx = static_cast<size_t>(oldest - hostRgbaTexCache.begin());
             hostRgbaTexIndex.erase(oldest->key);
+            ++hostRgbaCacheEvictGen;
             tex = oldest->glTex;
             oldest->key = key;
             oldest->lastUsedSeq = ++hostRgbaLruSeq;
             oldest->lastWrapS = wrapS;
             oldest->lastWrapT = wrapT;
-            hostRgbaTexIndex.emplace(key, slotIdx);
+            hostRgbaTexIndex.emplace(key, resolvedSlotIdx);
         }
         else
         {
             glGenTextures(1, &tex);
-            const size_t slotIdx = hostRgbaTexCache.size();
+            resolvedSlotIdx = hostRgbaTexCache.size();
             hostRgbaTexCache.push_back({key, tex, ++hostRgbaLruSeq, wrapS, wrapT});
-            hostRgbaTexIndex.emplace(key, slotIdx);
+            hostRgbaTexIndex.emplace(key, resolvedSlotIdx);
         }
 
         glBindTexture(GL_TEXTURE_2D, tex);
@@ -4075,6 +4651,7 @@ struct GSGlBackend::Impl
         if (anisoLevel > 1)
             glTexParameterf(GL_TEXTURE_2D, kGlTextureMaxAnisotropyExt, static_cast<float>(anisoLevel));
         ++dgTexUploadCalls;
+        fillL1(static_cast<uint32_t>(resolvedSlotIdx), tex);
         return tex;
     }
 
@@ -4509,22 +5086,51 @@ struct GSGlBackend::Impl
         glBlendFuncSeparate(srcFactor, dstFactor, GL_ONE, GL_ZERO);
     }
 
-    void EnsurePipelineBound(RtStateCache &sc)
+    void EnsurePipelineBound(RtStateCache &sc, GLuint wantProgram, GLuint wantVao)
     {
         if (!sc.initialized)
         {
-            glBindVertexArray(vao);
-            glBindBuffer(GL_ARRAY_BUFFER, vbo);
-            glUseProgram(gsProgram);
             glDisable(GL_CULL_FACE);
             glEnable(GL_SCISSOR_TEST);
             glEnable(GL_DEPTH_TEST);
+            if (glPrimitiveRestartIndex)
+            {
+                glEnable(GL_PRIMITIVE_RESTART);
+                glPrimitiveRestartIndex(kPrimRestartIdx);
+            }
+            sc.boundProgram = 0u;
+            sc.boundVao = 0u;
+            sc.gsUboValid = false;
+            sc.lastVu1UboOffset = UINT64_MAX;
             sc.initialized = true;
+        }
+        if (sc.boundVao != wantVao)
+        {
+            glBindVertexArray(wantVao);
+            sc.boundVao = wantVao;
+        }
+        if (sc.boundProgram != wantProgram)
+        {
+            glUseProgram(wantProgram);
+            sc.boundProgram = wantProgram;
         }
     }
 
-    void ExecuteDrawPreloaded(const GlDrawKey &k, GLint firstVtx, uint32_t vtxCount, RtStateCache &sc)
+    bool PrepareDrawState(const GlDrawKey &k,
+                          GLuint wantProgram,
+                          GLuint wantVao,
+                          RtStateCache &sc,
+                          bool &outDynamicAte,
+                          uint8_t &outAfail,
+                          bool &outWR,
+                          bool &outWG,
+                          bool &outWB,
+                          bool &outWA,
+                          bool &outZWrite,
+                          GLint &outLocAteMode,
+                          int &outProgIdx)
     {
+        PS2_TRACY_ZONE_N("gs_PrepareDrawState");
         static thread_local const bool s_blendAuditOn = msae_perf::enabled();
         const uint8_t ate = static_cast<uint8_t>(k.test & 0x1u);
         const uint8_t atst = static_cast<uint8_t>((k.test >> 1u) & 0x7u);
@@ -4534,7 +5140,7 @@ struct GSGlBackend::Impl
         if (ate && atst == 0u && afail == 0u)
         {
             ++dgSkipAte;
-            return;
+            return false;
         }
 
         const uint32_t neededH = std::max<uint32_t>(512u, static_cast<uint32_t>(k.scY1) + 1u);
@@ -4552,14 +5158,13 @@ struct GSGlBackend::Impl
             sc.fbW = colorTarget->width;
             sc.fbH = colorTarget->height;
             sc.initialized = false; // BindFbo might create a new target using temp FBO
-            EnsurePipelineBound(sc);
-            glUniform2f(locInvFbSize, 1.0f / static_cast<float>(sc.fbW), 1.0f / static_cast<float>(sc.fbH));
+            EnsurePipelineBound(sc, wantProgram, wantVao);
             if (s_blendAuditOn)
                 ++rtFboBinds;
         }
         else
         {
-            EnsurePipelineBound(sc);
+            EnsurePipelineBound(sc, wantProgram, wantVao);
         }
         if (s_blendAuditOn)
             rtFboBindNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -4624,7 +5229,7 @@ struct GSGlBackend::Impl
         if (sx1 < sx0 || sy1 < sy0)
         {
             ++dgSkipScissor;
-            return;
+            return false;
         }
         if (sc.sx0 != sx0 || sc.sy0 != sy0 || sc.sx1 != sx1 || sc.sy1 != sy1)
         {
@@ -4719,144 +5324,72 @@ struct GSGlBackend::Impl
             else if (k.tpsm == GS_PSM_CT16 || k.tpsm == GS_PSM_CT16S) texaMode = 2;
         }
 
-        const int hwSampleVal = hwSample ? 1 : 0;
-        const int rttScaleVal = isRtt ? static_cast<int>(resScale) : 1;
-        const int sbVal = useShaderBlend ? 1 : 0;
-        const int preScaleMode = getPreScaleSrcMode(k.abe, k.alpha, k.pabe);
-        const int alphaA = static_cast<int>(k.alpha & 0x3u);
-        const int alphaB = static_cast<int>((k.alpha >> 2u) & 0x3u);
-        const int alphaC = static_cast<int>((k.alpha >> 4u) & 0x3u);
-        const int alphaD = static_cast<int>((k.alpha >> 6u) & 0x3u);
-        const int alphaFix = static_cast<int>((k.alpha >> 32u) & 0xFFu);
-        const int fpsmisCt24 = (k.fpsm == GS_PSM_CT24) ? 1 : 0;
+        GsStateUbo ubo{};
+        ubo.invFbSizeAndPad[0] = 1.0f / static_cast<float>(sc.fbW);
+        ubo.invFbSizeAndPad[1] = 1.0f / static_cast<float>(sc.fbH);
+        ubo.fogColorAndPad[0] = k.fogR / 255.0f;
+        ubo.fogColorAndPad[1] = k.fogG / 255.0f;
+        ubo.fogColorAndPad[2] = k.fogB / 255.0f;
+        ubo.texaParamsAndPad[0] = k.ta0 / 255.0f;
+        ubo.texaParamsAndPad[1] = k.ta1 / 255.0f;
+        ubo.texaParamsAndPad[2] = k.aem ? 1.0f : 0.0f;
+        ubo.texSizes[0] = static_cast<int32_t>(k.texW);
+        ubo.texSizes[1] = static_cast<int32_t>(k.texH);
+        ubo.texSizes[2] = static_cast<int32_t>(actualW);
+        ubo.texSizes[3] = static_cast<int32_t>(actualH);
+        ubo.clampBounds[0] = static_cast<int32_t>((k.clamp >> 4u) & 0x3FFu);
+        ubo.clampBounds[1] = static_cast<int32_t>((k.clamp >> 14u) & 0x3FFu);
+        ubo.clampBounds[2] = static_cast<int32_t>((k.clamp >> 24u) & 0x3FFu);
+        ubo.clampBounds[3] = static_cast<int32_t>((k.clamp >> 34u) & 0x3FFu);
+        ubo.alphaParams[0] = static_cast<int32_t>(k.alpha & 0x3u);
+        ubo.alphaParams[1] = static_cast<int32_t>((k.alpha >> 2u) & 0x3u);
+        ubo.alphaParams[2] = static_cast<int32_t>((k.alpha >> 4u) & 0x3u);
+        ubo.alphaParams[3] = static_cast<int32_t>((k.alpha >> 6u) & 0x3u);
+        ubo.wrapAndModes[0] = static_cast<int32_t>(k.clamp & 0x3u);
+        ubo.wrapAndModes[1] = static_cast<int32_t>((k.clamp >> 2u) & 0x3u);
+        ubo.wrapAndModes[2] = static_cast<int32_t>(k.tme);
+        ubo.wrapAndModes[3] = static_cast<int32_t>(k.fst);
+        ubo.texFlags[0] = isPaletted ? 1 : 0;
+        ubo.texFlags[1] = static_cast<int32_t>(k.linearFilter);
+        ubo.texFlags[2] = anisoLevel;
+        ubo.texFlags[3] = hwSample ? 1 : 0;
+        ubo.tfxFlags[0] = static_cast<int32_t>(k.tfx);
+        ubo.tfxFlags[1] = static_cast<int32_t>(k.tcc);
+        ubo.tfxFlags[2] = static_cast<int32_t>(k.fge);
+        ubo.tfxFlags[3] = isRtt ? static_cast<int32_t>(resScale) : 1;
+        ubo.ateFlags[0] = static_cast<int32_t>(ate);
+        ubo.ateFlags[1] = static_cast<int32_t>(atst);
+        ubo.ateFlags[2] = static_cast<int32_t>(aref);
+        ubo.ateFlags[3] = static_cast<int32_t>(k.fba);
+        ubo.miscFlags[0] = static_cast<int32_t>(k.pabe);
+        ubo.miscFlags[1] = texaMode;
+        ubo.miscFlags[2] = needDateTex ? 1 : 0;
+        ubo.miscFlags[3] = static_cast<int32_t>(datm);
+        ubo.blendFlags[0] = useShaderBlend ? 1 : 0;
+        ubo.blendFlags[1] = static_cast<int32_t>((k.alpha >> 32u) & 0xFFu);
+        ubo.blendFlags[2] = (k.fpsm == GS_PSM_CT24) ? 1 : 0;
+        ubo.blendFlags[3] = getPreScaleSrcMode(k.abe, k.alpha, k.pabe);
 
-        const bool wasUniformsValid = sc.uniformsValid;
-        if (!sc.uniformsValid)
+        if (!sc.gsUboValid || std::memcmp(&ubo, &sc.lastGsUbo, sizeof(ubo)) != 0)
         {
-            glUniform2f(locInvFbSize, 1.0f / static_cast<float>(sc.fbW), 1.0f / static_cast<float>(sc.fbH));
-            glUniform2i(locTexSize, static_cast<int>(k.texW), static_cast<int>(k.texH));
-            glUniform2i(locActualTexSize, static_cast<int>(actualW), static_cast<int>(actualH));
-            glUniform1i(locTme, k.tme);
-            glUniform1i(locFst, k.fst);
-            glUniform1i(locIsPaletted, isPaletted ? 1 : 0);
-            glUniform1i(locLinearFilter, k.linearFilter);
-            if (locHwSample >= 0)
-                glUniform1i(locHwSample, hwSampleVal);
-            glUniform1i(locTfx, k.tfx);
-            glUniform1i(locTcc, k.tcc);
-            glUniform2i(locWrapMode, static_cast<int>(k.clamp & 0x3u), static_cast<int>((k.clamp >> 2u) & 0x3u));
-            glUniform4i(locClampBounds,
-                        static_cast<int>((k.clamp >> 4u) & 0x3FFu),
-                        static_cast<int>((k.clamp >> 14u) & 0x3FFu),
-                        static_cast<int>((k.clamp >> 24u) & 0x3FFu),
-                        static_cast<int>((k.clamp >> 34u) & 0x3FFu));
-            glUniform1i(locFge, k.fge);
-            glUniform3f(locFogColor, k.fogR / 255.0f, k.fogG / 255.0f, k.fogB / 255.0f);
-            glUniform1i(locAte, ate);
-            glUniform1i(locAtst, atst);
-            glUniform1i(locAref, aref);
-            glUniform1i(locFba, k.fba);
-            glUniform1i(locPabe, k.pabe);
-            glUniform1i(locTexaMode, texaMode);
-            glUniform3f(locTexaParams, k.ta0 / 255.0f, k.ta1 / 255.0f, k.aem ? 1.0f : 0.0f);
-            glUniform1i(locDate, needDateTex ? 1 : 0);
-            glUniform1i(locDatm, datm);
-            glUniform1i(locRttScale, rttScaleVal);
-            glUniform1i(locShaderBlend, sbVal);
-            glUniform1i(locPreScaleSrcMode, preScaleMode);
-            glUniform4i(locAlphaParams, alphaA, alphaB, alphaC, alphaD);
-            glUniform1i(locAlphaFix, alphaFix);
-            glUniform1i(locFpsmisCt24, fpsmisCt24);
-            sc.uniformsValid = true;
-        }
-        else
-        {
-            const GlDrawKey &lk = sc.lastKey;
-            if (sc.lastTexSizeW != static_cast<int>(k.texW) || sc.lastTexSizeH != static_cast<int>(k.texH))
-                glUniform2i(locTexSize, static_cast<int>(k.texW), static_cast<int>(k.texH));
-            if (sc.lastActW != static_cast<int>(actualW) || sc.lastActH != static_cast<int>(actualH))
-                glUniform2i(locActualTexSize, static_cast<int>(actualW), static_cast<int>(actualH));
-            if (lk.tme != k.tme) glUniform1i(locTme, k.tme);
-            if (lk.fst != k.fst) glUniform1i(locFst, k.fst);
-            if (sc.lastIsPal != (isPaletted ? 1 : 0)) glUniform1i(locIsPaletted, isPaletted ? 1 : 0);
-            if (lk.linearFilter != k.linearFilter) glUniform1i(locLinearFilter, k.linearFilter);
-            if (locHwSample >= 0 && sc.lastHwSample != hwSampleVal) glUniform1i(locHwSample, hwSampleVal);
-            if (lk.tfx != k.tfx) glUniform1i(locTfx, k.tfx);
-            if (lk.tcc != k.tcc) glUniform1i(locTcc, k.tcc);
-            if (lk.clamp != k.clamp)
+            if (uboStateEnabled && stateUboPersistentPtr && glBindBufferRange)
             {
-                glUniform2i(locWrapMode, static_cast<int>(k.clamp & 0x3u), static_cast<int>((k.clamp >> 2u) & 0x3u));
-                glUniform4i(locClampBounds,
-                            static_cast<int>((k.clamp >> 4u) & 0x3FFu),
-                            static_cast<int>((k.clamp >> 14u) & 0x3FFu),
-                            static_cast<int>((k.clamp >> 24u) & 0x3FFu),
-                            static_cast<int>((k.clamp >> 34u) & 0x3FFu));
+                EnsurePersistentStateUboSpace(stateUboStride, /*drainBeforeWrap=*/false);
+                std::memcpy(stateUboPersistentPtr + stateUboCursor, &ubo, sizeof(ubo));
+                glBindBufferRange(GL_UNIFORM_BUFFER, 0u, stateUbo,
+                                  static_cast<GLintptr>(stateUboCursor),
+                                  static_cast<GLsizeiptr>(sizeof(GsStateUbo)));
+                stateUboCursor += stateUboStride;
             }
-            if (lk.fge != k.fge) glUniform1i(locFge, k.fge);
-            if (lk.fogR != k.fogR || lk.fogG != k.fogG || lk.fogB != k.fogB)
-                glUniform3f(locFogColor, k.fogR / 255.0f, k.fogG / 255.0f, k.fogB / 255.0f);
-            if (lk.test != k.test)
+            else
             {
-                glUniform1i(locAte, ate);
-                glUniform1i(locAtst, atst);
-                glUniform1i(locAref, aref);
+                glBindBuffer(GL_UNIFORM_BUFFER, stateUbo);
+                glBufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(GsStateUbo)), &ubo);
+                if (glBindBufferBase)
+                    glBindBufferBase(GL_UNIFORM_BUFFER, 0u, stateUbo);
             }
-            if (lk.fba != k.fba) glUniform1i(locFba, k.fba);
-            if (lk.pabe != k.pabe) glUniform1i(locPabe, k.pabe);
-            if (sc.lastTexaMode != texaMode) glUniform1i(locTexaMode, texaMode);
-            if (lk.ta0 != k.ta0 || lk.ta1 != k.ta1 || lk.aem != k.aem)
-                glUniform3f(locTexaParams, k.ta0 / 255.0f, k.ta1 / 255.0f, k.aem ? 1.0f : 0.0f);
-            if (sc.lastDate != (needDateTex ? 1 : 0)) glUniform1i(locDate, needDateTex ? 1 : 0);
-            if (sc.lastDatm != static_cast<int>(datm)) glUniform1i(locDatm, datm);
-            if (sc.lastRttScale != rttScaleVal) glUniform1i(locRttScale, rttScaleVal);
-            if (sc.lastShaderBlend != sbVal) glUniform1i(locShaderBlend, sbVal);
-            if (sc.lastPreScaleSrcMode != preScaleMode) glUniform1i(locPreScaleSrcMode, preScaleMode);
-            if (sbVal != 0)
-            {
-                if (sc.lastAlphaA != alphaA || sc.lastAlphaB != alphaB || sc.lastAlphaC != alphaC || sc.lastAlphaD != alphaD)
-                    glUniform4i(locAlphaParams, alphaA, alphaB, alphaC, alphaD);
-                if (sc.lastAlphaFix != alphaFix) glUniform1i(locAlphaFix, alphaFix);
-                if (sc.lastFpsmisCt24 != fpsmisCt24) glUniform1i(locFpsmisCt24, fpsmisCt24);
-            }
-            else if (preScaleMode == 2 && sc.lastAlphaFix != alphaFix)
-            {
-                glUniform1i(locAlphaFix, alphaFix);
-            }
-        }
-        sc.lastKey = k;
-        sc.lastTexSizeW = static_cast<int>(k.texW);
-        sc.lastTexSizeH = static_cast<int>(k.texH);
-        sc.lastActW = static_cast<int>(actualW);
-        sc.lastActH = static_cast<int>(actualH);
-        sc.lastIsPal = isPaletted ? 1 : 0;
-        sc.lastHwSample = hwSampleVal;
-        sc.lastTexaMode = texaMode;
-        sc.lastDate = needDateTex ? 1 : 0;
-        sc.lastDatm = static_cast<int>(datm);
-        sc.lastRttScale = rttScaleVal;
-        sc.lastShaderBlend = sbVal;
-        sc.lastPreScaleSrcMode = preScaleMode;
-        if (sbVal != 0 || !wasUniformsValid)
-        {
-            sc.lastAlphaA = alphaA;
-            sc.lastAlphaB = alphaB;
-            sc.lastAlphaC = alphaC;
-            sc.lastAlphaD = alphaD;
-            sc.lastAlphaFix = alphaFix;
-            sc.lastFpsmisCt24 = fpsmisCt24;
-        }
-        else if (preScaleMode == 2)
-        {
-            sc.lastAlphaFix = alphaFix;
-        }
-        else if (sc.lastAlphaA < 0)
-        {
-            sc.lastAlphaA = alphaA;
-            sc.lastAlphaB = alphaB;
-            sc.lastAlphaC = alphaC;
-            sc.lastAlphaD = alphaD;
-            sc.lastAlphaFix = alphaFix;
-            sc.lastFpsmisCt24 = fpsmisCt24;
+            sc.lastGsUbo = ubo;
+            sc.gsUboValid = true;
         }
 
         if (useShaderBlend)
@@ -4875,6 +5408,32 @@ struct GSGlBackend::Impl
             sc.pabe = k.pabe;
         }
 
+        outDynamicAte = (ate != 0u) && (atst >= 2u);
+        outAfail = afail;
+        outWR = wR;
+        outWG = wG;
+        outWB = wB;
+        outWA = wA;
+        outZWrite = zWrite;
+        outProgIdx = (wantProgram == gsVu1Program) ? 1 : 0;
+        outLocAteMode = (outProgIdx == 1) ? locVu1AteDiscardMode : locAteDiscardMode;
+        return true;
+    }
+
+    template <typename EmitPassFn>
+    void EmitTwoPassOrSingle(const GlDrawKey &k,
+                             RtStateCache &sc,
+                             bool dynamicAte,
+                             uint8_t afail,
+                             bool wR,
+                             bool wG,
+                             bool wB,
+                             bool wA,
+                             bool zWrite,
+                             GLint locAteMode,
+                             int progIdx,
+                             EmitPassFn &&emitPass)
+    {
         auto setMasks = [&](bool mr, bool mg, bool mb, bool ma, bool mz)
         {
             const uint8_t cBits = (mr ? 1u : 0u) | (mg ? 2u : 0u) | (mb ? 4u : 0u) | (ma ? 8u : 0u);
@@ -4891,37 +5450,125 @@ struct GSGlBackend::Impl
             }
         };
 
-        const bool dynamicAte = (ate != 0u) && (atst >= 2u);
         ++dgDrawCalls;
         if (dynamicAte && afail != 0u)
             ++dgTwoPass;
         if (!dynamicAte)
         {
-            if (sc.lastAteMode != 0) { glUniform1i(locAteDiscardMode, 0); sc.lastAteMode = 0; }
+            if (sc.lastAteMode[progIdx] != 0)
+            {
+                glUniform1i(locAteMode, 0);
+                sc.lastAteMode[progIdx] = 0;
+            }
             setMasks(wR, wG, wB, wA, zWrite);
-            glDrawArrays(GL_TRIANGLES, firstVtx, static_cast<GLsizei>(vtxCount));
+            emitPass();
         }
         else if (afail == 0u)
         {
-            if (sc.lastAteMode != 1) { glUniform1i(locAteDiscardMode, 1); sc.lastAteMode = 1; }
+            if (sc.lastAteMode[progIdx] != 1)
+            {
+                glUniform1i(locAteMode, 1);
+                sc.lastAteMode[progIdx] = 1;
+            }
             setMasks(wR, wG, wB, wA, zWrite);
-            glDrawArrays(GL_TRIANGLES, firstVtx, static_cast<GLsizei>(vtxCount));
+            emitPass();
         }
         else
         {
-            if (sc.lastAteMode != 1) { glUniform1i(locAteDiscardMode, 1); sc.lastAteMode = 1; }
+            if (sc.lastAteMode[progIdx] != 1)
+            {
+                glUniform1i(locAteMode, 1);
+                sc.lastAteMode[progIdx] = 1;
+            }
             setMasks(wR, wG, wB, wA, zWrite);
-            glDrawArrays(GL_TRIANGLES, firstVtx, static_cast<GLsizei>(vtxCount));
+            emitPass();
 
-            if (sc.lastAteMode != 2) { glUniform1i(locAteDiscardMode, 2); sc.lastAteMode = 2; }
+            if (sc.lastAteMode[progIdx] != 2)
+            {
+                glUniform1i(locAteMode, 2);
+                sc.lastAteMode[progIdx] = 2;
+            }
             if (afail == 1u)
                 setMasks(wR, wG, wB, wA, false);
             else if (afail == 2u)
                 setMasks(false, false, false, false, zWrite);
             else
                 setMasks(wR, wG, wB, (k.fpsm != GS_PSM_CT32) && wA, false);
-            glDrawArrays(GL_TRIANGLES, firstVtx, static_cast<GLsizei>(vtxCount));
+            emitPass();
         }
+    }
+
+    void ExecuteDrawPreloaded(const GlDrawKey &k, GLint firstVtx, uint32_t vtxCount, RtStateCache &sc)
+    {
+        bool dynamicAte = false, wR = true, wG = true, wB = true, wA = true, zWrite = true;
+        uint8_t afail = 0u;
+        GLint locAteMode = -1;
+        int progIdx = 0;
+        if (!PrepareDrawState(k, gsProgram, vao, sc, dynamicAte, afail, wR, wG, wB, wA, zWrite, locAteMode, progIdx))
+            return;
+        EmitTwoPassOrSingle(k, sc, dynamicAte, afail, wR, wG, wB, wA, zWrite, locAteMode, progIdx, [&]()
+        {
+            glDrawArrays(GL_TRIANGLES, firstVtx, static_cast<GLsizei>(vtxCount));
+        });
+    }
+
+    void ExecuteMultiDrawArrays(const GlDrawKey &k, const GLint *firsts, const GLsizei *counts, GLsizei drawCount, RtStateCache &sc)
+    {
+        if (drawCount <= 1 || !multiDrawEnabled || !glMultiDrawArrays)
+        {
+            for (GLsizei i = 0; i < drawCount; ++i)
+                ExecuteDrawPreloaded(k, firsts[i], static_cast<uint32_t>(counts[i]), sc);
+            return;
+        }
+        bool dynamicAte = false, wR = true, wG = true, wB = true, wA = true, zWrite = true;
+        uint8_t afail = 0u;
+        GLint locAteMode = -1;
+        int progIdx = 0;
+        if (!PrepareDrawState(k, gsProgram, vao, sc, dynamicAte, afail, wR, wG, wB, wA, zWrite, locAteMode, progIdx))
+            return;
+        EmitTwoPassOrSingle(k, sc, dynamicAte, afail, wR, wG, wB, wA, zWrite, locAteMode, progIdx, [&]()
+        {
+            glMultiDrawArrays(GL_TRIANGLES, firsts, counts, drawCount);
+        });
+    }
+
+    void ExecuteMultiDrawStripElements(const GlDrawKey &k,
+                                       GLuint wantProgram,
+                                       GLuint wantVao,
+                                       uint64_t vu1UboOffset,
+                                       const GLsizei *counts,
+                                       const void *const *indices,
+                                       GLsizei drawCount,
+                                       RtStateCache &sc)
+    {
+        bool dynamicAte = false, wR = true, wG = true, wB = true, wA = true, zWrite = true;
+        uint8_t afail = 0u;
+        GLint locAteMode = -1;
+        int progIdx = 0;
+        if (!PrepareDrawState(k, wantProgram, wantVao, sc, dynamicAte, afail, wR, wG, wB, wA, zWrite, locAteMode, progIdx))
+            return;
+        if (wantProgram == gsVu1Program && vu1UboOffset != UINT64_MAX && sc.lastVu1UboOffset != vu1UboOffset)
+        {
+            if (glBindBufferRange)
+            {
+                glBindBufferRange(GL_UNIFORM_BUFFER, 1u, vu1BatchUbo,
+                                  static_cast<GLintptr>(vu1UboOffset),
+                                  static_cast<GLsizeiptr>(static_cast<size_t>(kGpuVu1MaxBatches) * sizeof(Vu1BatchData)));
+            }
+            sc.lastVu1UboOffset = vu1UboOffset;
+        }
+        EmitTwoPassOrSingle(k, sc, dynamicAte, afail, wR, wG, wB, wA, zWrite, locAteMode, progIdx, [&]()
+        {
+            if (drawCount > 1 && multiDrawEnabled && glMultiDrawElements)
+            {
+                glMultiDrawElements(GL_TRIANGLE_STRIP, counts, GL_UNSIGNED_INT, indices, drawCount);
+            }
+            else
+            {
+                for (GLsizei i = 0; i < drawCount; ++i)
+                    glDrawElements(GL_TRIANGLE_STRIP, counts[i], GL_UNSIGNED_INT, indices[i]);
+            }
+        });
     }
 
     void ExecuteClearFramebuffer(const GSContext &ctx, uint32_t rgba)
@@ -4961,12 +5608,15 @@ struct GSGlBackend::Impl
 
     void DrainCommands(bool useGl)
     {
+        PS2_TRACY_ZONE_N("gs_DrainCommands");
         const bool perfOn = msae_perf::enabled();
         uint64_t r = cmdRead.load(std::memory_order_relaxed);
         const uint64_t w = cmdWrite.load(std::memory_order_acquire);
         while (r < w)
         {
             const GlCmd &cmd = cmdRing[r & kCmdRingMask];
+            if (cmd.type != GlCmdType::UploadImage && pendingUploadDirty.active)
+                FlushPendingUploadTransferDirty();
             if (cmd.type == GlCmdType::Draw)
             {
                 // Bulk-upload all consecutive Draw vertices into the streaming VBO in one map/unmap!
@@ -4986,35 +5636,10 @@ struct GSGlBackend::Impl
                 {
                     const auto t0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     const size_t totalBytes = static_cast<size_t>(totalVerts) * sizeof(GlVertex);
-                    const size_t half = kGpuVboBytes / 2u;
                     GLint baseFirstVtx = 0;
                     if (vboPersistentPtr)
                     {
-                        if (vboCursor + totalBytes > kGpuVboBytes)
-                        {
-                            if (vboHalfFence[1]) glDeleteSync(vboHalfFence[1]);
-                            vboHalfFence[1] = glFenceSync ? glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0) : nullptr;
-                            if (vboHalfFence[0])
-                            {
-                                if (glClientWaitSync)
-                                    glClientWaitSync(vboHalfFence[0], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull);
-                                glDeleteSync(vboHalfFence[0]);
-                                vboHalfFence[0] = nullptr;
-                            }
-                            vboCursor = 0u;
-                        }
-                        else if (vboCursor < half && vboCursor + totalBytes > half)
-                        {
-                            if (vboHalfFence[0]) glDeleteSync(vboHalfFence[0]);
-                            vboHalfFence[0] = glFenceSync ? glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0) : nullptr;
-                            if (vboHalfFence[1])
-                            {
-                                if (glClientWaitSync)
-                                    glClientWaitSync(vboHalfFence[1], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull);
-                                glDeleteSync(vboHalfFence[1]);
-                                vboHalfFence[1] = nullptr;
-                            }
-                        }
+                        EnsurePersistentVboSpace(totalBytes, /*drainBeforeWrap=*/false);
                         baseFirstVtx = static_cast<GLint>(vboCursor / sizeof(GlVertex));
                         uint8_t *dst = vboPersistentPtr + vboCursor;
                         size_t copyOff = 0u;
@@ -5058,14 +5683,26 @@ struct GSGlBackend::Impl
                     }
 
                     GLint curFirstVtx = baseFirstVtx;
-                    for (uint64_t idx = r; idx < endR; ++idx)
+                    uint64_t idx = r;
+                    while (idx < endR)
                     {
-                        const GlCmd &dc = cmdRing[idx & kCmdRingMask];
-                        const GlDrawKey &dk = stateRing[dc.u1 & kStateRingMask];
-                        ExecuteDrawPreloaded(dk, curFirstVtx, dc.u0, rtStateCache);
-                        curFirstVtx += static_cast<GLint>(dc.u0);
-                        ++rtDraws;
-                        rtVerts += dc.u0;
+                        const GlDrawKey &dk = stateRing[cmdRing[idx & kCmdRingMask].u1 & kStateRingMask];
+                        mdaFirst.clear();
+                        mdaCount.clear();
+                        while (idx < endR)
+                        {
+                            const GlCmd &dc = cmdRing[idx & kCmdRingMask];
+                            const GlDrawKey &nextK = stateRing[dc.u1 & kStateRingMask];
+                            if (!(nextK == dk))
+                                break;
+                            mdaFirst.push_back(curFirstVtx);
+                            mdaCount.push_back(static_cast<GLsizei>(dc.u0));
+                            curFirstVtx += static_cast<GLint>(dc.u0);
+                            ++rtDraws;
+                            rtVerts += dc.u0;
+                            ++idx;
+                        }
+                        ExecuteMultiDrawArrays(dk, mdaFirst.data(), mdaCount.data(), static_cast<GLsizei>(mdaFirst.size()), rtStateCache);
                     }
                     if (perfOn)
                         rtDrawNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -5073,8 +5710,87 @@ struct GSGlBackend::Impl
 
                 const uint64_t runCount = endR - r;
                 const GlCmd &lastCmd = cmdRing[(endR - 1ull) & kCmdRingMask];
+                pendingVtxRingDraws.fetch_sub(runCount, std::memory_order_acq_rel);
                 stateRead.store(stateRead.load(std::memory_order_relaxed) + runCount, std::memory_order_release);
                 vtxRead.store(lastCmd.uploadOffset + lastCmd.u0, std::memory_order_release);
+                r = endR;
+                cmdRead.store(r, std::memory_order_release);
+                continue;
+            }
+            if (cmd.type == GlCmdType::DrawGpuVbo)
+            {
+                const GlDrawKey &dk = stateRing[cmd.u1 & kStateRingMask];
+                uint64_t endR = r;
+                mdaFirst.clear();
+                mdaCount.clear();
+                while (endR < w)
+                {
+                    const GlCmd &dc = cmdRing[endR & kCmdRingMask];
+                    if (dc.type != GlCmdType::DrawGpuVbo)
+                        break;
+                    if (!(stateRing[dc.u1 & kStateRingMask] == dk))
+                        break;
+                    if (useGl && dc.u0 > 0u)
+                    {
+                        mdaFirst.push_back(static_cast<GLint>(dc.uploadOffset));
+                        mdaCount.push_back(static_cast<GLsizei>(dc.u0));
+                        ++rtDraws;
+                        rtVerts += dc.u0;
+                    }
+                    ++endR;
+                }
+                if (useGl && !mdaFirst.empty())
+                {
+                    const auto t0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    ExecuteMultiDrawArrays(dk, mdaFirst.data(), mdaCount.data(), static_cast<GLsizei>(mdaFirst.size()), rtStateCache);
+                    if (perfOn)
+                        rtDrawNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                }
+                const uint64_t runCount = endR - r;
+                stateRead.store(stateRead.load(std::memory_order_relaxed) + runCount, std::memory_order_release);
+                r = endR;
+                cmdRead.store(r, std::memory_order_release);
+                continue;
+            }
+            if (cmd.type == GlCmdType::DrawGpuStrip || cmd.type == GlCmdType::DrawGpuVu1Strip)
+            {
+                const GlCmdType runType = cmd.type;
+                const GlDrawKey &dk = stateRing[cmd.u1 & kStateRingMask];
+                const uint64_t runVu1Off = (runType == GlCmdType::DrawGpuVu1Strip) ? cmd.payload.vu1UboOffset : UINT64_MAX;
+                uint64_t endR = r;
+                mdaCount.clear();
+                mdeIndices.clear();
+                while (endR < w)
+                {
+                    const GlCmd &dc = cmdRing[endR & kCmdRingMask];
+                    if (dc.type != runType)
+                        break;
+                    if (!(stateRing[dc.u1 & kStateRingMask] == dk))
+                        break;
+                    if (runType == GlCmdType::DrawGpuVu1Strip && dc.payload.vu1UboOffset != runVu1Off)
+                        break;
+                    if (useGl && dc.u0 > 0u)
+                    {
+                        mdaCount.push_back(static_cast<GLsizei>(dc.u0));
+                        mdeIndices.push_back(reinterpret_cast<const void *>(static_cast<uintptr_t>(dc.uploadOffset * sizeof(uint32_t))));
+                        ++rtDraws;
+                        rtVerts += dc.u0;
+                    }
+                    ++endR;
+                }
+                if (useGl && !mdaCount.empty())
+                {
+                    const auto t0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    const GLuint wantProg = (runType == GlCmdType::DrawGpuVu1Strip) ? gsVu1Program : gsProgram;
+                    const GLuint wantVao = (runType == GlCmdType::DrawGpuVu1Strip) ? vu1Vao : vao;
+                    ExecuteMultiDrawStripElements(dk, wantProg, wantVao, runVu1Off,
+                                                  mdaCount.data(), mdeIndices.data(),
+                                                  static_cast<GLsizei>(mdaCount.size()), rtStateCache);
+                    if (perfOn)
+                        rtDrawNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                }
+                const uint64_t runCount = endR - r;
+                stateRead.store(stateRead.load(std::memory_order_relaxed) + runCount, std::memory_order_release);
                 r = endR;
                 cmdRead.store(r, std::memory_order_release);
                 continue;
@@ -5301,6 +6017,8 @@ struct GSGlBackend::Impl
         const auto perfT0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         DrainCommands(true);
+        if (pendingUploadDirty.active)
+            FlushPendingUploadTransferDirty();
 
         const GSPmodeState pmode = decodePmode(request.pmode);
         static const bool s_allowInterlace = []() -> bool
@@ -5572,6 +6290,7 @@ struct GSGlBackend::Impl
             return;
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_PRIMITIVE_RESTART);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glUseProgram(0);
         glBindVertexArray(0);
@@ -5853,7 +6572,7 @@ void GSGlBackend::Submit(const GSPrimitiveBatch &batch)
     const GlDrawKey key = makeDrawKey(s);
     const bool allowCoalesce = (key.abe == 0u) || Impl::isHardwareBlendSupported(key.abe, key.alpha, key.pabe);
     if (m_impl->openDrawValid &&
-        !(allowCoalesce && m_impl->openDrawState == key && m_impl->openDrawVtxCount + addCount <= kMaxCoalescedVerts))
+        !(allowCoalesce && m_impl->openDrawMode == OpenDrawMode::VtxRing && m_impl->openDrawState == key && m_impl->openDrawVtxCount + addCount <= kMaxCoalescedVerts))
     {
         m_impl->FlushOpenDraw();
     }
@@ -5861,7 +6580,7 @@ void GSGlBackend::Submit(const GSPrimitiveBatch &batch)
     const uint64_t vtxStart = m_impl->AllocContiguousVertices(addCount);
     std::memcpy(m_impl->vtxRing.data() + (vtxStart & kVtxRingMask), outVerts, addCount * sizeof(GlVertex));
 
-    if (m_impl->openDrawValid &&
+    if (m_impl->openDrawValid && m_impl->openDrawMode == OpenDrawMode::VtxRing &&
         vtxStart == m_impl->openDrawVtxStart + m_impl->openDrawVtxCount)
     {
         m_impl->openDrawVtxCount += addCount;
@@ -5871,6 +6590,7 @@ void GSGlBackend::Submit(const GSPrimitiveBatch &batch)
         if (m_impl->openDrawValid)
             m_impl->FlushOpenDraw();
         m_impl->openDrawValid = true;
+        m_impl->openDrawMode = OpenDrawMode::VtxRing;
         m_impl->openDrawState = key;
         m_impl->openDrawVtxStart = vtxStart;
         m_impl->openDrawVtxCount = addCount;
@@ -6501,7 +7221,7 @@ namespace msae_gs
         while (remaining > 0u)
         {
             if (impl->openDrawValid &&
-                !(allowCoalesce && impl->openDrawState == key && impl->openDrawVtxCount < kMaxCoalescedVerts))
+                !(allowCoalesce && impl->openDrawMode == OpenDrawMode::VtxRing && impl->openDrawState == key && impl->openDrawVtxCount < kMaxCoalescedVerts))
             {
                 impl->FlushOpenDraw();
             }
@@ -6515,7 +7235,7 @@ namespace msae_gs
                         srcVerts + srcOffset,
                         static_cast<size_t>(chunk) * sizeof(GlVertex));
 
-            if (impl->openDrawValid &&
+            if (impl->openDrawValid && impl->openDrawMode == OpenDrawMode::VtxRing &&
                 vtxStart == impl->openDrawVtxStart + impl->openDrawVtxCount)
             {
                 impl->openDrawVtxCount += chunk;
@@ -6525,6 +7245,7 @@ namespace msae_gs
                 if (impl->openDrawValid)
                     impl->FlushOpenDraw();
                 impl->openDrawValid = true;
+                impl->openDrawMode = OpenDrawMode::VtxRing;
                 impl->openDrawState = key;
                 impl->openDrawVtxStart = vtxStart;
                 impl->openDrawVtxCount = chunk;
@@ -6557,6 +7278,74 @@ namespace msae_gs
         }
     } // namespace
 
+    uint32_t buildPs2TriStripIndices(uint32_t baseVtx,
+                                     const uint8_t *adcBytes,
+                                     size_t adcStride,
+                                     uint32_t vertexCount,
+                                     bool prependRestart,
+                                     uint32_t *outIndices,
+                                     uint32_t maxIndices)
+    {
+        if (!adcBytes || !outIndices || vertexCount < 3u || maxIndices < 3u)
+            return 0u;
+
+        uint32_t outPos = 0u;
+        uint32_t stripLen = 0u;
+        uint32_t stripStartOut = 0u;
+        if (prependRestart)
+        {
+            if (outPos >= maxIndices)
+                return 0u;
+            outIndices[outPos++] = kPrimRestartIdx;
+            stripStartOut = outPos;
+        }
+
+        for (uint32_t i = 0u; i < vertexCount; ++i)
+        {
+            const uint8_t adc = adcBytes[static_cast<size_t>(i) * adcStride];
+            if (i < 2u)
+            {
+                if (outPos >= maxIndices)
+                    break;
+                outIndices[outPos++] = baseVtx + i;
+                ++stripLen;
+            }
+            else if (adc != 0u)
+            {
+                if (stripLen >= 3u)
+                {
+                    if (outPos + 3u > maxIndices)
+                        break;
+                    outIndices[outPos++] = kPrimRestartIdx;
+                    stripStartOut = outPos;
+                    outIndices[outPos++] = baseVtx + (i - 1u);
+                    outIndices[outPos++] = baseVtx + i;
+                    stripLen = 2u;
+                }
+                else if (stripLen == 2u)
+                {
+                    outIndices[outPos - 2u] = baseVtx + (i - 1u);
+                    outIndices[outPos - 1u] = baseVtx + i;
+                }
+            }
+            else
+            {
+                if (outPos >= maxIndices)
+                    break;
+                outIndices[outPos++] = baseVtx + i;
+                ++stripLen;
+            }
+        }
+
+        if (stripLen < 3u)
+        {
+            outPos = stripStartOut;
+            if (outPos > 0u && outIndices[outPos - 1u] == kPrimRestartIdx)
+                --outPos;
+        }
+        return outPos;
+    }
+
     void glRegisterDirectTriStripFrontend(GSRasterBackend *backend,
                                           const GS *gs,
                                           DirectTriStripFrontendFn fn)
@@ -6567,6 +7356,19 @@ namespace msae_gs
         if (!impl)
             return;
         impl->directTriStripFrontend = std::move(fn);
+        GSGlBackend::Impl::registerGlImplForGs(gs, impl);
+    }
+
+    void glRegisterGpuVu1ChunkFrontend(GSRasterBackend *backend,
+                                       const GS *gs,
+                                       GpuVu1ChunkFrontendFn fn)
+    {
+        if (!backend || !backend->SupportsDirectHostPresent())
+            return;
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (!impl)
+            return;
+        impl->gpuVu1ChunkFrontend = std::move(fn);
         GSGlBackend::Impl::registerGlImplForGs(gs, impl);
     }
 
@@ -6609,6 +7411,45 @@ namespace msae_gs
         return false;
     }
 
+    bool glTrySubmitGpuVu1ChunkFromVu1(GS *gs,
+                                       const GpuVu1ChunkHeader &hdr,
+                                       const GpuVu1RawVertex *verts)
+    {
+        if (!gs || !verts || hdr.vertexCount == 0u)
+            return false;
+        auto *impl = GSGlBackend::Impl::lookupGlImplForGs(gs);
+        if (!impl || !impl->gpuVu1ChunkFrontend ||
+            impl->shuttingDown.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        if (!gs->isDebugHistoryPaused())
+        {
+            impl->directVboFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
+
+        const bool useAsyncRing = isAsyncGifEnabledInGl() && impl->isAsyncRawGifRingReady();
+        if (useAsyncRing && impl->TryEnqueueRawGifGpuVu1Chunk(hdr, verts))
+        {
+            impl->gpuVu1Submissions.fetch_add(1ull, std::memory_order_relaxed);
+            impl->gpuVu1Vertices.fetch_add(hdr.vertexCount, std::memory_order_relaxed);
+            impl->directVboAsyncEnqueues.fetch_add(1ull, std::memory_order_relaxed);
+            return true;
+        }
+
+        if (impl->gpuVu1ChunkFrontend(hdr, verts, /*fromAsyncDrain=*/false))
+        {
+            impl->gpuVu1Submissions.fetch_add(1ull, std::memory_order_relaxed);
+            impl->gpuVu1Vertices.fetch_add(hdr.vertexCount, std::memory_order_relaxed);
+            impl->directVboSyncSubmits.fetch_add(1ull, std::memory_order_relaxed);
+            return true;
+        }
+
+        impl->directVboFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+
     bool glSubmitDirectTriStrip(GSRasterBackend *backend,
                                 const GSDrawState &state,
                                 const DirectStripVertex *verts,
@@ -6628,6 +7469,7 @@ namespace msae_gs
                                 uint16_t curV,
                                 uint8_t curFog)
     {
+        PS2_TRACY_ZONE_N("gs_SubmitDirectTriStrip");
         if (!backend || !backend->SupportsDirectHostPresent() || !verts || !vtxQueue)
             return false;
 
@@ -6655,6 +7497,306 @@ namespace msae_gs
         const uint8_t zpsm = ctx.zbuf.psm;
         const bool fst = state.prim.fst;
         const bool iip = state.prim.iip;
+
+        auto flushPendingClut = [&]()
+        {
+            if (!(impl->producerClutDirty && state.prim.tme && isIndexedPsm(ctx.tex0.psm)))
+                return;
+            const GSTex0Reg &pt = impl->producerPendingClutTex0;
+            const GSTexClutReg &pc = impl->producerPendingTexclut;
+            const uint8_t fourBit = isFourBitIndexedPsm(pt.psm) ? 1u : 0u;
+            const uint32_t texclutPacked = static_cast<uint32_t>(pc.cbw) |
+                                           (static_cast<uint32_t>(pc.cou) << 6u) |
+                                           (static_cast<uint32_t>(pc.cov) << 12u);
+            const bool changed =
+                impl->producerLastEmittedCbp != pt.cbp ||
+                impl->producerLastEmittedCpsm != pt.cpsm ||
+                impl->producerLastEmittedCsm != pt.csm ||
+                impl->producerLastEmittedCsa != pt.csa ||
+                impl->producerLastEmittedFourBit != fourBit ||
+                impl->producerLastEmittedTexclut != texclutPacked ||
+                impl->producerLastEmittedClutEpoch != impl->producerClutVramEpoch;
+            if (changed)
+            {
+                impl->FlushOpenDraw();
+                GlCmd cmd{};
+                cmd.type = GlCmdType::LoadClut;
+                cmd.payload.clut.tex0 = pt;
+                cmd.payload.clut.texclut = pc;
+                impl->PublishCmd(cmd);
+                if (!impl->glInitialized.load(std::memory_order_acquire))
+                    impl->DrainOnProducerIfNoGl();
+                impl->producerLastEmittedCbp = pt.cbp;
+                impl->producerLastEmittedCpsm = pt.cpsm;
+                impl->producerLastEmittedCsm = pt.csm;
+                impl->producerLastEmittedCsa = pt.csa;
+                impl->producerLastEmittedFourBit = fourBit;
+                impl->producerLastEmittedTexclut = texclutPacked;
+                impl->producerLastEmittedClutEpoch = impl->producerClutVramEpoch;
+            }
+            impl->producerClutDirty = false;
+        };
+
+        auto recordDiagCounters = [&](uint64_t batches, uint64_t ztst, uint64_t fbmsk,
+                                      uint64_t scissor, uint64_t degen, uint64_t kept)
+        {
+            if (kept > 0ull)
+                impl->directVboTriangles.fetch_add(kept, std::memory_order_relaxed);
+            if (diagOn && batches > 0ull)
+            {
+                impl->dgSubmitBatches.fetch_add(batches, std::memory_order_relaxed);
+                if (ztst) impl->dgCullZtst.fetch_add(ztst, std::memory_order_relaxed);
+                if (fbmsk) impl->dgCullFbmsk.fetch_add(fbmsk, std::memory_order_relaxed);
+                if (scissor) impl->dgCullScissor.fetch_add(scissor, std::memory_order_relaxed);
+                if (degen) impl->dgCullDegen.fetch_add(degen, std::memory_order_relaxed);
+                if (kept) impl->dgKeptPrims.fetch_add(kept, std::memory_order_relaxed);
+            }
+        };
+
+        constexpr uint64_t kMaxDirectFastBytes = kGpuVboBytes / 8u;
+        const bool canDirectGpuVbo =
+            !cullAll &&
+            impl->inRenderThreadRawGifDrain &&
+            impl->glInitialized.load(std::memory_order_acquire) &&
+            impl->vboPersistentPtr != nullptr &&
+            primType == GS_PRIM_TRISTRIP &&
+            vtxCount == 0 &&
+            vertexCount >= 3u &&
+            static_cast<uint64_t>(vertexCount - 2u) * 3ull * sizeof(GlVertex) <= kMaxDirectFastBytes;
+
+        if (canDirectGpuVbo)
+        {
+            flushPendingClut();
+            const GlDrawKey key = makeDrawKey(state);
+            const bool allowCoalesce = (key.abe == 0u) || GSGlBackend::Impl::isHardwareBlendSupported(key.abe, key.alpha, key.pabe);
+            const bool useNativeStrip =
+                iip && !fst && impl->directStripEnabled &&
+                (impl->eboPersistentPtr != nullptr) && (glPrimitiveRestartIndex != nullptr);
+
+            auto fillQueueFromDirect = [&](uint32_t slot, const DirectStripVertex &dv) noexcept
+            {
+                GSVertex &qV = vtxQueue[slot];
+                qV.x = dv.x;
+                qV.y = dv.y;
+                qV.z = static_cast<float>(dv.z);
+                qV.r = dv.r;
+                qV.g = dv.g;
+                qV.b = dv.b;
+                qV.a = dv.a;
+                qV.q = (dv.q == 0.0f) ? 1.0f : dv.q;
+                qV.s = dv.s;
+                qV.t = dv.t;
+                qV.u = curU;
+                qV.v = curV;
+                qV.fog = isXyzf2 ? dv.fog : curFog;
+            };
+            fillQueueFromDirect(0u, verts[vertexCount - 2u]);
+            fillQueueFromDirect(1u, verts[vertexCount - 1u]);
+            vtxCount = 2;
+            vtxIndex += static_cast<int>(vertexCount);
+            const DirectStripVertex &lastDv = verts[vertexCount - 1u];
+            curS = lastDv.s;
+            curT = lastDv.t;
+            curQ = (lastDv.q == 0.0f) ? 1.0f : lastDv.q;
+            curR = lastDv.r;
+            curG = lastDv.g;
+            curB = lastDv.b;
+            curA = lastDv.a;
+
+            if (impl->pendingVtxRingDraws.load(std::memory_order_acquire) > 0ull)
+            {
+                if (impl->openDrawValid)
+                    impl->FlushOpenDraw();
+                impl->DrainCommands(true);
+            }
+
+            if (useNativeStrip)
+            {
+                const uint32_t maxIndices = 2u * vertexCount + 2u;
+                const size_t vtxBytes = static_cast<size_t>(vertexCount) * sizeof(GlVertex);
+                const size_t idxBytes = static_cast<size_t>(maxIndices) * sizeof(uint32_t);
+                if (impl->openDrawValid &&
+                    (impl->openDrawMode != OpenDrawMode::GpuStrip ||
+                     !(allowCoalesce && impl->openDrawState == key && impl->openDrawIndexCount + maxIndices <= kMaxCoalescedVerts)))
+                {
+                    impl->FlushOpenDraw();
+                }
+
+                impl->EnsurePersistentVboSpace(vtxBytes, /*drainBeforeWrap=*/true);
+                impl->EnsurePersistentEboSpace(idxBytes, /*drainBeforeWrap=*/true);
+                const bool prependRestart = (impl->openDrawValid && impl->openDrawMode == OpenDrawMode::GpuStrip);
+                const uint32_t firstVtx = static_cast<uint32_t>(impl->vboCursor / sizeof(GlVertex));
+                const uint64_t firstIdx = impl->eboCursor / sizeof(uint32_t);
+                GlVertex *dst = reinterpret_cast<GlVertex *>(impl->vboPersistentPtr + impl->vboCursor);
+                uint32_t *idxDst = reinterpret_cast<uint32_t *>(impl->eboPersistentPtr + impl->eboCursor);
+
+                uint32_t emittedIdx = buildPs2TriStripIndices(
+                    firstVtx, &verts[0].adc, sizeof(DirectStripVertex),
+                    vertexCount, prependRestart, idxDst, maxIndices);
+                if (emittedIdx == 0u)
+                {
+                    recordDiagCounters(static_cast<uint64_t>(vertexCount - 2u), 0ull, 0ull, 0ull, 0ull, 0ull);
+                    return true;
+                }
+
+                uint64_t keptTris = 0ull;
+                for (uint32_t i = 0u; i < vertexCount; ++i)
+                {
+                    const DirectStripVertex &src = verts[i];
+                    if (i >= 2u && src.adc == 0u)
+                        ++keptTris;
+                    GlVertex &gv = dst[i];
+                    gv.x = src.x - ofx;
+                    gv.y = src.y - ofy;
+                    gv.z = normalizeZ(static_cast<float>(src.z), zpsm);
+                    gv.s = src.s;
+                    gv.t = src.t;
+                    gv.q = (src.q == 0.0f) ? 1.0f : src.q;
+                    gv.r = src.r;
+                    gv.g = src.g;
+                    gv.b = src.b;
+                    gv.a = src.a;
+                    gv.fog = isXyzf2 ? src.fog : curFog;
+                    gv.pad0 = 0u;
+                    gv.pad1 = 0u;
+                    gv.pad2 = 0u;
+                }
+                recordDiagCounters(keptTris, 0ull, 0ull, 0ull, 0ull, keptTris);
+
+                impl->vboCursor += vtxBytes;
+                impl->eboCursor += static_cast<size_t>(emittedIdx) * sizeof(uint32_t);
+                if (prependRestart)
+                {
+                    impl->openDrawIndexCount += emittedIdx;
+                }
+                else
+                {
+                    if (impl->openDrawValid)
+                        impl->FlushOpenDraw();
+                    impl->openDrawValid = true;
+                    impl->openDrawMode = OpenDrawMode::GpuStrip;
+                    impl->openDrawState = key;
+                    impl->openDrawFirstIndex = firstIdx;
+                    impl->openDrawIndexCount = emittedIdx;
+                }
+                if (!allowCoalesce)
+                    impl->FlushOpenDraw();
+                return true;
+            }
+
+            const uint32_t maxTriVerts = (vertexCount - 2u) * 3u;
+            const size_t maxBytes = static_cast<size_t>(maxTriVerts) * sizeof(GlVertex);
+            if (impl->openDrawValid &&
+                (impl->openDrawMode != OpenDrawMode::GpuVbo ||
+                 !(allowCoalesce && impl->openDrawState == key && impl->openDrawVtxCount + maxTriVerts <= kMaxCoalescedVerts)))
+            {
+                impl->FlushOpenDraw();
+            }
+
+            impl->EnsurePersistentVboSpace(maxBytes, /*drainBeforeWrap=*/true);
+            GlVertex *dst = reinterpret_cast<GlVertex *>(impl->vboPersistentPtr + impl->vboCursor);
+            const uint64_t firstVtx = impl->vboCursor / sizeof(GlVertex);
+
+            const float fstU = static_cast<float>(curU) * (1.0f / 16.0f);
+            const float fstV = static_cast<float>(curV) * (1.0f / 16.0f);
+            auto writeDirectGlVert = [&](GlVertex &gv, const DirectStripVertex &src, const DirectStripVertex &colorSrc,
+                                         float fx, float fy) noexcept
+            {
+                gv.x = fx;
+                gv.y = fy;
+                gv.z = normalizeZ(static_cast<float>(src.z), zpsm);
+                if (fst)
+                {
+                    gv.s = fstU;
+                    gv.t = fstV;
+                    gv.q = 1.0f;
+                }
+                else
+                {
+                    gv.s = src.s;
+                    gv.t = src.t;
+                    gv.q = (src.q == 0.0f) ? 1.0f : src.q;
+                }
+                gv.r = colorSrc.r;
+                gv.g = colorSrc.g;
+                gv.b = colorSrc.b;
+                gv.a = colorSrc.a;
+                gv.fog = isXyzf2 ? src.fog : curFog;
+                gv.pad0 = 0u;
+                gv.pad1 = 0u;
+                gv.pad2 = 0u;
+            };
+
+            uint32_t emitted = 0u;
+            uint64_t localBatches = 0ull;
+            uint64_t localScissor = 0ull;
+            uint64_t localDegen = 0ull;
+            uint64_t localKept = 0ull;
+
+            for (uint32_t i = 2u; i < vertexCount; ++i)
+            {
+                const DirectStripVertex &dv2 = verts[i];
+                if (dv2.adc != 0u)
+                    continue;
+                ++localBatches;
+                const DirectStripVertex &dv0 = verts[i - 2u];
+                const DirectStripVertex &dv1 = verts[i - 1u];
+                const float fx0 = dv0.x - ofx;
+                const float fy0 = dv0.y - ofy;
+                const float fx1 = dv1.x - ofx;
+                const float fy1 = dv1.y - ofy;
+                const float fx2 = dv2.x - ofx;
+                const float fy2 = dv2.y - ofy;
+                const float minX = std::min({fx0, fx1, fx2});
+                const float maxX = std::max({fx0, fx1, fx2});
+                const float minY = std::min({fy0, fy1, fy2});
+                const float maxY = std::max({fy0, fy1, fy2});
+                if (maxX < scX0 || minX > scX1 || maxY < scY0 || minY > scY1)
+                {
+                    ++localScissor;
+                    continue;
+                }
+                const float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
+                if (std::fabs(denom) < 0.001f)
+                {
+                    ++localDegen;
+                    continue;
+                }
+                ++localKept;
+                const DirectStripVertex &cSrc = iip ? dv0 : dv2;
+                writeDirectGlVert(dst[emitted + 0u], dv0, iip ? dv0 : cSrc, fx0, fy0);
+                writeDirectGlVert(dst[emitted + 1u], dv1, iip ? dv1 : cSrc, fx1, fy1);
+                writeDirectGlVert(dst[emitted + 2u], dv2, dv2, fx2, fy2);
+                emitted += 3u;
+            }
+
+            recordDiagCounters(localBatches, 0ull, 0ull, localScissor, localDegen, localKept);
+            if (emitted == 0u)
+                return true;
+
+            impl->vboCursor += static_cast<size_t>(emitted) * sizeof(GlVertex);
+
+            if (impl->openDrawValid && impl->openDrawMode == OpenDrawMode::GpuVbo &&
+                impl->openDrawState == key && allowCoalesce &&
+                impl->openDrawVtxStart + impl->openDrawVtxCount == firstVtx &&
+                impl->openDrawVtxCount + emitted <= kMaxCoalescedVerts)
+            {
+                impl->openDrawVtxCount += emitted;
+            }
+            else
+            {
+                if (impl->openDrawValid)
+                    impl->FlushOpenDraw();
+                impl->openDrawValid = true;
+                impl->openDrawMode = OpenDrawMode::GpuVbo;
+                impl->openDrawState = key;
+                impl->openDrawVtxStart = firstVtx;
+                impl->openDrawVtxCount = emitted;
+            }
+            if (!allowCoalesce)
+                impl->FlushOpenDraw();
+            return true;
+        }
 
         thread_local std::vector<GlVertex> stripVerts;
         stripVerts.clear();
@@ -6852,7 +7994,7 @@ namespace msae_gs
         while (remaining > 0u)
         {
             if (impl->openDrawValid &&
-                !(allowCoalesce && impl->openDrawState == key && impl->openDrawVtxCount < kMaxCoalescedVerts))
+                !(allowCoalesce && impl->openDrawMode == OpenDrawMode::VtxRing && impl->openDrawState == key && impl->openDrawVtxCount < kMaxCoalescedVerts))
             {
                 impl->FlushOpenDraw();
             }
@@ -6866,7 +8008,7 @@ namespace msae_gs
                         srcVerts + srcOffset,
                         static_cast<size_t>(chunk) * sizeof(GlVertex));
 
-            if (impl->openDrawValid &&
+            if (impl->openDrawValid && impl->openDrawMode == OpenDrawMode::VtxRing &&
                 vtxStart == impl->openDrawVtxStart + impl->openDrawVtxCount)
             {
                 impl->openDrawVtxCount += chunk;
@@ -6876,6 +8018,7 @@ namespace msae_gs
                 if (impl->openDrawValid)
                     impl->FlushOpenDraw();
                 impl->openDrawValid = true;
+                impl->openDrawMode = OpenDrawMode::VtxRing;
                 impl->openDrawState = key;
                 impl->openDrawVtxStart = vtxStart;
                 impl->openDrawVtxCount = chunk;
@@ -6895,6 +8038,306 @@ namespace msae_gs
         return true;
     }
 
+    bool glSubmitGpuVu1Chunk(GSRasterBackend *backend,
+                             const GSDrawState &state,
+                             const GpuVu1ChunkHeader &hdr,
+                             const GpuVu1RawVertex *verts,
+                             GSVertex *vtxQueue,
+                             int &vtxCount,
+                             int &vtxIndex,
+                             float &curS,
+                             float &curT,
+                             float &curQ,
+                             uint8_t &curR,
+                             uint8_t &curG,
+                             uint8_t &curB,
+                             uint8_t &curA,
+                             uint16_t curU,
+                             uint16_t curV,
+                             uint8_t curFog)
+    {
+        PS2_TRACY_ZONE_N("gs_SubmitGpuVu1Chunk");
+        if (!backend || !backend->SupportsDirectHostPresent() || !verts || !vtxQueue)
+            return false;
+
+        auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
+        if (!impl || hdr.vertexCount == 0u)
+            return false;
+
+        const GSContext &ctx = state.context;
+        const uint8_t primType = state.prim.type;
+        const uint32_t vertexCount = hdr.vertexCount;
+        const bool isXyzf2 = (hdr.isXyzf2 != 0u);
+        const bool ztstZero = (((ctx.test >> 17u) & 3u) == 0u);
+        const bool zWriteActive = !ztstZero && !ctx.zbuf.zmask;
+        const bool fbmskCull = (ctx.frame.fbmsk == 0xFFFFFFFFu && !zWriteActive);
+        const bool cullAll = ztstZero || fbmskCull;
+
+        const bool canGpuVu1 =
+            !cullAll &&
+            impl->inRenderThreadRawGifDrain &&
+            impl->glInitialized.load(std::memory_order_acquire) &&
+            impl->vu1VboPersistentPtr != nullptr &&
+            impl->eboPersistentPtr != nullptr &&
+            impl->vu1BatchUboPersistentPtr != nullptr &&
+            impl->gsVu1Program != 0u &&
+            glBindBufferRange != nullptr &&
+            glPrimitiveRestartIndex != nullptr &&
+            primType == GS_PRIM_TRISTRIP &&
+            state.prim.iip &&
+            !state.prim.fst &&
+            vtxCount == 0 &&
+            vertexCount >= 3u &&
+            static_cast<uint64_t>(vertexCount) * sizeof(GpuVu1Vertex) <= (kGpuVu1VboBytes / 8u);
+
+        auto transformOneVertex = [&](const GpuVu1RawVertex &rv) noexcept -> DirectStripVertex
+        {
+            auto bitsToF32Local = [](uint32_t u) noexcept -> float
+            {
+                float f;
+                std::memcpy(&f, &u, sizeof(f));
+                return f;
+            };
+            auto f32ToBitsLocal = [](float f) noexcept -> uint32_t
+            {
+                uint32_t u;
+                std::memcpy(&u, &f, sizeof(u));
+                return u;
+            };
+            auto clampFinite = [&](float x) noexcept -> float
+            {
+                return std::min(std::max(x, bitsToF32Local(0xFF7FFFFFu)), bitsToF32Local(0x7F7FFFFFu));
+            };
+            const float px = clampFinite(rv.px);
+            const float py = clampFinite(rv.py);
+            const float pz = clampFinite(rv.pz);
+            const float cx = hdr.mvp[0] * px + hdr.mvp[4] * py + hdr.mvp[8] * pz + hdr.mvp[12];
+            const float cy = hdr.mvp[1] * px + hdr.mvp[5] * py + hdr.mvp[9] * pz + hdr.mvp[13];
+            const float cz = hdr.mvp[2] * px + hdr.mvp[6] * py + hdr.mvp[10] * pz + hdr.mvp[14];
+            const float cw = hdr.mvp[3] * px + hdr.mvp[7] * py + hdr.mvp[11] * pz + hdr.mvp[15];
+            float qVal;
+            if (cw == 0.0f)
+            {
+                const uint32_t sign = (0x3F800000u ^ f32ToBitsLocal(cw)) & 0x80000000u;
+                qVal = bitsToF32Local(sign | 0x7F7FFFFFu);
+            }
+            else
+            {
+                qVal = 1.0f / cw;
+            }
+            const int32_t ix = static_cast<int32_t>(cx * qVal * 16.0f);
+            const int32_t iy = static_cast<int32_t>(cy * qVal * 16.0f);
+            const uint32_t iz = static_cast<uint32_t>(static_cast<int32_t>(cz * qVal * 16.0f));
+            const float fogRaw = std::min(std::max((cw - hdr.fogBias) * hdr.fogScale, 0.0f), 0.99609375f);
+            const uint32_t fog12 = static_cast<uint32_t>(static_cast<int32_t>(fogRaw * 4096.0f));
+            DirectStripVertex dv{};
+            dv.x = static_cast<float>(static_cast<uint16_t>(ix & 0xFFFF)) * (1.0f / 16.0f);
+            dv.y = static_cast<float>(static_cast<uint16_t>(iy & 0xFFFF)) * (1.0f / 16.0f);
+            dv.z = isXyzf2 ? ((iz >> 4u) & 0xFFFFFFu) : iz;
+            dv.s = (rv.u + hdr.uvBiasX) * qVal;
+            dv.t = (rv.v + hdr.uvBiasY) * qVal;
+            dv.q = qVal;
+            dv.r = rv.r;
+            dv.g = rv.g;
+            dv.b = rv.b;
+            dv.a = rv.a;
+            dv.fog = static_cast<uint8_t>((fog12 >> 4u) & 0xFFu);
+            dv.adc = rv.adc;
+            dv.pad = 0u;
+            return dv;
+        };
+
+        if (!canGpuVu1)
+        {
+            thread_local std::vector<DirectStripVertex> fallbackVerts;
+            fallbackVerts.resize(vertexCount);
+            for (uint32_t i = 0u; i < vertexCount; ++i)
+                fallbackVerts[i] = transformOneVertex(verts[i]);
+            return glSubmitDirectTriStrip(backend, state, fallbackVerts.data(), vertexCount, isXyzf2,
+                                          vtxQueue, vtxCount, vtxIndex,
+                                          curS, curT, curQ, curR, curG, curB, curA, curU, curV, curFog);
+        }
+
+        // Flush pending CLUT updates first so openDrawValid state below is final.
+        if (impl->producerClutDirty && state.prim.tme && isIndexedPsm(ctx.tex0.psm))
+        {
+            const GSTex0Reg &pt = impl->producerPendingClutTex0;
+            const GSTexClutReg &pc = impl->producerPendingTexclut;
+            const uint8_t fourBit = isFourBitIndexedPsm(pt.psm) ? 1u : 0u;
+            const uint32_t texclutPacked = static_cast<uint32_t>(pc.cbw) |
+                                           (static_cast<uint32_t>(pc.cou) << 6u) |
+                                           (static_cast<uint32_t>(pc.cov) << 12u);
+            const bool changed =
+                impl->producerLastEmittedCbp != pt.cbp ||
+                impl->producerLastEmittedCpsm != pt.cpsm ||
+                impl->producerLastEmittedCsm != pt.csm ||
+                impl->producerLastEmittedCsa != pt.csa ||
+                impl->producerLastEmittedFourBit != fourBit ||
+                impl->producerLastEmittedTexclut != texclutPacked ||
+                impl->producerLastEmittedClutEpoch != impl->producerClutVramEpoch;
+            if (changed)
+            {
+                impl->FlushOpenDraw();
+                GlCmd cmd{};
+                cmd.type = GlCmdType::LoadClut;
+                cmd.payload.clut.tex0 = pt;
+                cmd.payload.clut.texclut = pc;
+                impl->PublishCmd(cmd);
+                impl->producerLastEmittedCbp = pt.cbp;
+                impl->producerLastEmittedCpsm = pt.cpsm;
+                impl->producerLastEmittedCsm = pt.csm;
+                impl->producerLastEmittedCsa = pt.csa;
+                impl->producerLastEmittedFourBit = fourBit;
+                impl->producerLastEmittedTexclut = texclutPacked;
+                impl->producerLastEmittedClutEpoch = impl->producerClutVramEpoch;
+            }
+            impl->producerClutDirty = false;
+        }
+
+        const DirectStripVertex q0Dv = transformOneVertex(verts[vertexCount - 2u]);
+        const DirectStripVertex q1Dv = transformOneVertex(verts[vertexCount - 1u]);
+        auto fillQueueFromDirect = [&](uint32_t slot, const DirectStripVertex &dv) noexcept
+        {
+            GSVertex &qV = vtxQueue[slot];
+            qV.x = dv.x;
+            qV.y = dv.y;
+            qV.z = static_cast<float>(dv.z);
+            qV.r = dv.r;
+            qV.g = dv.g;
+            qV.b = dv.b;
+            qV.a = dv.a;
+            qV.q = (dv.q == 0.0f) ? 1.0f : dv.q;
+            qV.s = dv.s;
+            qV.t = dv.t;
+            qV.u = curU;
+            qV.v = curV;
+            qV.fog = isXyzf2 ? dv.fog : curFog;
+        };
+        fillQueueFromDirect(0u, q0Dv);
+        fillQueueFromDirect(1u, q1Dv);
+        vtxCount = 2;
+        vtxIndex += static_cast<int>(vertexCount);
+        curS = q1Dv.s;
+        curT = q1Dv.t;
+        curQ = (q1Dv.q == 0.0f) ? 1.0f : q1Dv.q;
+        curR = q1Dv.r;
+        curG = q1Dv.g;
+        curB = q1Dv.b;
+        curA = q1Dv.a;
+
+        if (impl->pendingVtxRingDraws.load(std::memory_order_acquire) > 0ull)
+        {
+            if (impl->openDrawValid)
+                impl->FlushOpenDraw();
+            impl->DrainCommands(true);
+        }
+
+        const GlDrawKey key = makeDrawKey(state);
+        const bool allowCoalesce = (key.abe == 0u) || GSGlBackend::Impl::isHardwareBlendSupported(key.abe, key.alpha, key.pabe);
+        const uint32_t maxIndices = 2u * vertexCount + 2u;
+        const size_t vtxBytes = static_cast<size_t>(vertexCount) * sizeof(GpuVu1Vertex);
+        const size_t idxBytes = static_cast<size_t>(maxIndices) * sizeof(uint32_t);
+
+        if (impl->openDrawValid &&
+            (impl->openDrawMode != OpenDrawMode::GpuVu1Strip ||
+             impl->openVu1BatchCount >= kGpuVu1MaxBatches ||
+             !(allowCoalesce && impl->openDrawState == key && impl->openDrawIndexCount + maxIndices <= kMaxCoalescedVerts)))
+        {
+            impl->FlushOpenDraw();
+        }
+
+        impl->EnsurePersistentVu1VboSpace(vtxBytes, /*drainBeforeWrap=*/true);
+        impl->EnsurePersistentEboSpace(idxBytes, /*drainBeforeWrap=*/true);
+        if (!impl->openDrawValid || impl->openDrawMode != OpenDrawMode::GpuVu1Strip)
+        {
+            impl->EnsurePersistentVu1BatchUboSpace(impl->vu1BatchUboStride, /*drainBeforeWrap=*/true);
+        }
+
+        const bool coalescing = (impl->openDrawValid && impl->openDrawMode == OpenDrawMode::GpuVu1Strip);
+        uint64_t uboOffset = coalescing ? impl->openVu1UboOffset : static_cast<uint64_t>(impl->vu1BatchUboCursor);
+        uint32_t batchSlot = coalescing ? impl->openVu1BatchCount : 0u;
+        const uint32_t firstVtx = static_cast<uint32_t>(impl->vu1VboCursor / sizeof(GpuVu1Vertex));
+        const uint64_t firstIdx = impl->eboCursor / sizeof(uint32_t);
+
+        uint32_t *idxDst = reinterpret_cast<uint32_t *>(impl->eboPersistentPtr + impl->eboCursor);
+        const uint32_t emittedIdx = buildPs2TriStripIndices(
+            firstVtx, &verts[0].adc, sizeof(GpuVu1RawVertex),
+            vertexCount, /*prependRestart=*/coalescing, idxDst, maxIndices);
+        if (emittedIdx == 0u)
+            return true;
+
+        Vu1BatchData bd{};
+        std::memcpy(bd.mvp, hdr.mvp, sizeof(hdr.mvp));
+        bd.uvFog[0] = hdr.uvBiasX;
+        bd.uvFog[1] = hdr.uvBiasY;
+        bd.uvFog[2] = hdr.fogScale;
+        bd.uvFog[3] = hdr.fogBias;
+        bd.gsOffsetZ[0] = static_cast<float>(ctx.xyoffset.ofx >> 4);
+        bd.gsOffsetZ[1] = static_cast<float>(ctx.xyoffset.ofy >> 4);
+        bd.gsOffsetZ[2] = [&]() noexcept -> float
+        {
+            switch (ctx.zbuf.psm)
+            {
+            case GS_PSM_Z16:
+            case GS_PSM_Z16S:
+                return static_cast<float>(1.0 / 65535.0);
+            case GS_PSM_Z32:
+                return static_cast<float>(1.0 / 4294967295.0);
+            case GS_PSM_Z24:
+            default:
+                return static_cast<float>(1.0 / 16777215.0);
+            }
+        }();
+        bd.gsOffsetZ[3] = isXyzf2 ? 1.0f : 0.0f;
+        bd.fogFallback[0] = curFog / 255.0f;
+        std::memcpy(impl->vu1BatchUboPersistentPtr + uboOffset + static_cast<size_t>(batchSlot) * sizeof(Vu1BatchData),
+                    &bd, sizeof(bd));
+
+        GpuVu1Vertex *dst = reinterpret_cast<GpuVu1Vertex *>(impl->vu1VboPersistentPtr + impl->vu1VboCursor);
+        uint64_t keptTris = 0ull;
+        for (uint32_t i = 0u; i < vertexCount; ++i)
+        {
+            const GpuVu1RawVertex &rv = verts[i];
+            if (i >= 2u && rv.adc == 0u)
+                ++keptTris;
+            GpuVu1Vertex &gv = dst[i];
+            gv.px = rv.px;
+            gv.py = rv.py;
+            gv.pz = rv.pz;
+            gv.u = rv.u;
+            gv.v = rv.v;
+            gv.r = rv.r;
+            gv.g = rv.g;
+            gv.b = rv.b;
+            gv.a = rv.a;
+            gv.batchIndex = batchSlot;
+            gv.pad = 0u;
+        }
+
+        impl->directVboTriangles.fetch_add(keptTris, std::memory_order_relaxed);
+        impl->vu1VboCursor += vtxBytes;
+        impl->eboCursor += static_cast<size_t>(emittedIdx) * sizeof(uint32_t);
+        if (!coalescing)
+        {
+            impl->vu1BatchUboCursor += impl->vu1BatchUboStride;
+            impl->openDrawValid = true;
+            impl->openDrawMode = OpenDrawMode::GpuVu1Strip;
+            impl->openDrawState = key;
+            impl->openDrawFirstIndex = firstIdx;
+            impl->openDrawIndexCount = emittedIdx;
+            impl->openVu1UboOffset = uboOffset;
+            impl->openVu1BatchCount = 1u;
+        }
+        else
+        {
+            impl->openDrawIndexCount += emittedIdx;
+            impl->openVu1BatchCount = batchSlot + 1u;
+        }
+        if (!allowCoalesce)
+            impl->FlushOpenDraw();
+        return true;
+    }
+
     void glGetDirectVboStats(GSRasterBackend *backend, DirectVboStats &outStats)
     {
         outStats = {};
@@ -6909,6 +8352,8 @@ namespace msae_gs
         outStats.verticesSubmitted = impl->directVboVertices.load(std::memory_order_acquire);
         outStats.trianglesEmitted = impl->directVboTriangles.load(std::memory_order_acquire);
         outStats.fallbacks = impl->directVboFallbacks.load(std::memory_order_acquire);
+        outStats.gpuVu1Submissions = impl->gpuVu1Submissions.load(std::memory_order_acquire);
+        outStats.gpuVu1Vertices = impl->gpuVu1Vertices.load(std::memory_order_acquire);
     }
 
     void glResetDirectVboStats(GSRasterBackend *backend)
@@ -6924,6 +8369,8 @@ namespace msae_gs
         impl->directVboVertices.store(0ull, std::memory_order_release);
         impl->directVboTriangles.store(0ull, std::memory_order_release);
         impl->directVboFallbacks.store(0ull, std::memory_order_release);
+        impl->gpuVu1Submissions.store(0ull, std::memory_order_release);
+        impl->gpuVu1Vertices.store(0ull, std::memory_order_release);
     }
 
     void glSetDirectVboAsyncTestMode(GSRasterBackend *backend, bool enabled)

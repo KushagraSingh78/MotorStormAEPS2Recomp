@@ -3206,8 +3206,40 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
     return top - 0x10u;
 }
 
+namespace
+{
+    inline uint8_t *resolveFastScratchOrRdramPtr(PS2Memory &memory,
+                                                 uint8_t *rdram,
+                                                 uint32_t vaddr,
+                                                 uint32_t alignMask,
+                                                 bool allowLowRdram) noexcept
+    {
+        if ((vaddr & alignMask) != 0u)
+            return nullptr;
+        if ((vaddr & 0x7FFFC000u) == 0x70000000u)
+        {
+            uint8_t *sp = memory.getScratchpad();
+            return sp ? (sp + (vaddr & 0x3FFFu)) : nullptr;
+        }
+        // RDRAM & direct aliases: [0,32M), [20M,22M), [30M,32M), [80M,82M), [A0M,A2M)
+        if ((vaddr & 0x0E000000u) == 0u)
+        {
+            const uint32_t nibble = vaddr >> 28u;
+            const uint32_t nibbleMask = allowLowRdram ? 0x050Du : 0x050Cu;
+            if (((nibbleMask >> nibble) & 1u) != 0u)
+            {
+                uint8_t *base = rdram ? rdram : memory.getRDRAM();
+                return base ? (base + (vaddr & 0x01FFFFFFu)) : nullptr;
+            }
+        }
+        return nullptr;
+    }
+}
+
 uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *p = resolveFastScratchOrRdramPtr(m_memory, rdram, vaddr, 0u, true))
+        return *p;
     PS2_TRACY_ZONE_N("LoadSpecial");
     try
     {
@@ -3222,6 +3254,12 @@ uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *p = resolveFastScratchOrRdramPtr(m_memory, rdram, vaddr, 1u, true))
+    {
+        uint16_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
     PS2_TRACY_ZONE_N("LoadSpecial");
     try
     {
@@ -3236,6 +3274,12 @@ uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *p = resolveFastScratchOrRdramPtr(m_memory, rdram, vaddr, 3u, true))
+    {
+        uint32_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
     PS2_TRACY_ZONE_N("LoadSpecial");
     try
     {
@@ -3250,6 +3294,12 @@ uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *p = resolveFastScratchOrRdramPtr(m_memory, rdram, vaddr, 7u, true))
+    {
+        uint64_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
     PS2_TRACY_ZONE_N("LoadSpecial");
     try
     {
@@ -3264,6 +3314,8 @@ uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *p = resolveFastScratchOrRdramPtr(m_memory, rdram, vaddr, 15u, true))
+        return _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
     PS2_TRACY_ZONE_N("LoadSpecial");
     try
     {
@@ -3278,6 +3330,11 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value)
 {
+    if (uint8_t *p = resolveFastScratchOrRdramPtr(m_memory, rdram, vaddr, 0u, true))
+    {
+        *p = value;
+        return;
+    }
     PS2_TRACY_ZONE_N("StoreSpecial");
     ps2TraceGuestWrite(rdram, vaddr, 1u, value, 0u, "WRITE8", ctx);
     try
@@ -3292,6 +3349,11 @@ void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8
 
 void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value)
 {
+    if (uint8_t *p = resolveFastScratchOrRdramPtr(m_memory, rdram, vaddr, 1u, true))
+    {
+        std::memcpy(p, &value, sizeof(value));
+        return;
+    }
     PS2_TRACY_ZONE_N("StoreSpecial");
     ps2TraceGuestWrite(rdram, vaddr, 2u, value, 0u, "WRITE16", ctx);
     try
@@ -3306,6 +3368,11 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
+    if (uint8_t *p = resolveFastScratchOrRdramPtr(m_memory, rdram, vaddr, 3u, false))
+    {
+        std::memcpy(p, &value, sizeof(value));
+        return;
+    }
     PS2_TRACY_ZONE_N("StoreSpecial");
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
     try
@@ -3321,6 +3388,11 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
 {
+    if (uint8_t *p = resolveFastScratchOrRdramPtr(m_memory, rdram, vaddr, 7u, false))
+    {
+        std::memcpy(p, &value, sizeof(value));
+        return;
+    }
     PS2_TRACY_ZONE_N("StoreSpecial");
     ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
     try
@@ -3335,6 +3407,11 @@ void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m128i value)
 {
+    if (uint8_t *p = resolveFastScratchOrRdramPtr(m_memory, rdram, vaddr, 15u, false))
+    {
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(p), value);
+        return;
+    }
     PS2_TRACY_ZONE_N("StoreSpecial");
     alignas(16) uint64_t _parts[2];
     _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);

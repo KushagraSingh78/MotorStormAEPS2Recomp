@@ -1,5 +1,6 @@
 #include "runtime/ps2_vu1_hle.h"
 
+#include "ps2_tracy.h"
 #include "runtime/gs/gs_gl_backend.h"
 #include "runtime/ps2_vu1.h"
 
@@ -11,6 +12,9 @@
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
 #include <emmintrin.h>
 #include <xmmintrin.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #endif
 
 namespace ps2_vu1_hle
@@ -324,7 +328,43 @@ namespace ps2_vu1_hle
             // vi09 before IBNE at 0x3100, so it executes exactly count-1 iterations.
             const uint32_t loopCount = (!packedPos && unpackRgba && count > 0u) ? (count - 1u) : count;
 
-            for (uint32_t k = 0u; k < loopCount; ++k)
+            uint32_t k = 0u;
+#if defined(__AVX2__)
+            if (!kernelHleDiffEnabled() && (top + 170u + loopCount) <= 0x400u && loopCount >= 3u)
+            {
+                const __m256 scalePos256 = _mm256_set1_ps(16.0f / 4096.0f);
+                const __m256 scaleItof12_256 = _mm256_set1_ps(1.0f / 4096.0f);
+                const __m256 inv127_256 = _mm256_set1_ps(bitsToF32(0x3C010204u));
+                const __m256 inv128_256 = _mm256_set1_ps(bitsToF32(0x3C000000u));
+                const __m256 g66Plus67_256 = _mm256_set_m128(_mm_add_ps(g66, g67), _mm_add_ps(g66, g67));
+                for (; k + 2u < loopCount; k += 2u)
+                {
+                    if (packedPos)
+                    {
+                        float *posPtr = reinterpret_cast<float *>(vuData + (top + 2u + k) * 16u);
+                        const __m256 rawPos = _mm256_loadu_ps(posPtr);
+                        const __m256 posF = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_castps_si256(rawPos)), scalePos256);
+                        _mm256_storeu_ps(posPtr, _mm256_blend_ps(rawPos, posF, 0x77));
+                    }
+
+                    float *normPtr = reinterpret_cast<float *>(vuData + (top + 114u + k) * 16u);
+                    const __m256 normF = _mm256_cvtepi32_ps(_mm256_castps_si256(_mm256_loadu_ps(normPtr)));
+                    _mm256_storeu_ps(normPtr, _mm256_blend_ps(normF, _mm256_mul_ps(normF, inv127_256), 0x77));
+
+                    float *uvPtr = reinterpret_cast<float *>(vuData + (top + 170u + k) * 16u);
+                    const __m256 uvF = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_castps_si256(_mm256_loadu_ps(uvPtr))), scaleItof12_256);
+                    _mm256_storeu_ps(uvPtr, _mm256_blend_ps(uvF, _mm256_mul_ps(uvF, g66Plus67_256), 0x33));
+
+                    if (unpackRgba)
+                    {
+                        float *colPtr = reinterpret_cast<float *>(vuData + (top + 58u + k) * 16u);
+                        const __m256 colF = _mm256_cvtepi32_ps(_mm256_castps_si256(_mm256_loadu_ps(colPtr)));
+                        _mm256_storeu_ps(colPtr, _mm256_mul_ps(colF, inv128_256));
+                    }
+                }
+            }
+#endif
+            for (; k < loopCount; ++k)
             {
                 if (packedPos)
                 {
@@ -401,22 +441,74 @@ namespace ps2_vu1_hle
             const __m128 amb = _mm_mul_ps(loadQ(vuData, 60u), inv128);
 
             const uint32_t groups = (count + 3u) / 4u;
-            for (uint32_t g = 0u; g < groups; ++g)
+            if (!kernelHleDiffEnabled() && (top + 114u + groups * 4u) <= 0x400u)
             {
-                const uint32_t base = g * 4u;
-                for (uint32_t j = 0u; j < 4u; ++j)
+                alignas(16) float l0a[4], l1a[4], l2a[4], c0a[4], c1a[4], c2a[4], c3a[4], amba[4];
+                _mm_store_ps(l0a, l0);
+                _mm_store_ps(l1a, l1);
+                _mm_store_ps(l2a, l2);
+                _mm_store_ps(c0a, c0);
+                _mm_store_ps(c1a, c1);
+                _mm_store_ps(c2a, c2);
+                _mm_store_ps(c3a, c3);
+                _mm_store_ps(amba, amb);
+                const __m128 l0x = _mm_set1_ps(l0a[0]), l0y = _mm_set1_ps(l0a[1]), l0z = _mm_set1_ps(l0a[2]), l0w = _mm_set1_ps(l0a[3]);
+                const __m128 l1x = _mm_set1_ps(l1a[0]), l1y = _mm_set1_ps(l1a[1]), l1z = _mm_set1_ps(l1a[2]), l1w = _mm_set1_ps(l1a[3]);
+                const __m128 l2x = _mm_set1_ps(l2a[0]), l2y = _mm_set1_ps(l2a[1]), l2z = _mm_set1_ps(l2a[2]), l2w = _mm_set1_ps(l2a[3]);
+
+                for (uint32_t g = 0u; g < groups; ++g)
                 {
-                    const uint32_t idx = base + j;
-                    const __m128 n = loadQ(vuData, top + 114u + idx);
-                    const __m128 dots = _mm_max_ps(mat3Mul3(l0, l1, l2, n), zero);
-                    const __m128 diff = mat4Mul4(c0, c1, c2, c3, dots);
-                    __m128 lit = _mm_add_ps(diff, amb);
-                    if (mulVertexColor)
+                    const uint32_t base = g * 4u;
+                    __m128 nx = loadQ(vuData, top + 114u + base + 0u);
+                    __m128 ny = loadQ(vuData, top + 114u + base + 1u);
+                    __m128 nz = loadQ(vuData, top + 114u + base + 2u);
+                    __m128 nw = loadQ(vuData, top + 114u + base + 3u);
+                    _MM_TRANSPOSE4_PS(nx, ny, nz, nw);
+
+                    const __m128 d0v = _mm_max_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, l0x), _mm_mul_ps(ny, l1x)), _mm_mul_ps(nz, l2x)), zero);
+                    const __m128 d1v = _mm_max_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, l0y), _mm_mul_ps(ny, l1y)), _mm_mul_ps(nz, l2y)), zero);
+                    const __m128 d2v = _mm_max_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, l0z), _mm_mul_ps(ny, l1z)), _mm_mul_ps(nz, l2z)), zero);
+                    const __m128 d3v = _mm_max_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, l0w), _mm_mul_ps(ny, l1w)), _mm_mul_ps(nz, l2w)), zero);
+
+                    __m128 litR = _mm_add_ps(_mm_add_ps(_mm_mul_ps(d0v, _mm_set1_ps(c0a[0])), _mm_mul_ps(d1v, _mm_set1_ps(c1a[0]))),
+                                             _mm_add_ps(_mm_mul_ps(d2v, _mm_set1_ps(c2a[0])), _mm_add_ps(_mm_mul_ps(d3v, _mm_set1_ps(c3a[0])), _mm_set1_ps(amba[0]))));
+                    __m128 litG = _mm_add_ps(_mm_add_ps(_mm_mul_ps(d0v, _mm_set1_ps(c0a[1])), _mm_mul_ps(d1v, _mm_set1_ps(c1a[1]))),
+                                             _mm_add_ps(_mm_mul_ps(d2v, _mm_set1_ps(c2a[1])), _mm_add_ps(_mm_mul_ps(d3v, _mm_set1_ps(c3a[1])), _mm_set1_ps(amba[1]))));
+                    __m128 litB = _mm_add_ps(_mm_add_ps(_mm_mul_ps(d0v, _mm_set1_ps(c0a[2])), _mm_mul_ps(d1v, _mm_set1_ps(c1a[2]))),
+                                             _mm_add_ps(_mm_mul_ps(d2v, _mm_set1_ps(c2a[2])), _mm_add_ps(_mm_mul_ps(d3v, _mm_set1_ps(c3a[2])), _mm_set1_ps(amba[2]))));
+                    __m128 litA = _mm_add_ps(_mm_add_ps(_mm_mul_ps(d0v, _mm_set1_ps(c0a[3])), _mm_mul_ps(d1v, _mm_set1_ps(c1a[3]))),
+                                             _mm_add_ps(_mm_mul_ps(d2v, _mm_set1_ps(c2a[3])), _mm_add_ps(_mm_mul_ps(d3v, _mm_set1_ps(c3a[3])), _mm_set1_ps(amba[3]))));
+                    _MM_TRANSPOSE4_PS(litR, litG, litB, litA);
+
+                    __m128 outCols[4] = {litR, litG, litB, litA};
+                    for (uint32_t j = 0u; j < 4u; ++j)
                     {
-                        const __m128 vcol = loadQ(vuData, top + 58u + idx);
-                        lit = _mm_mul_ps(vcol, lit);
+                        const uint32_t idx = base + j;
+                        if (mulVertexColor)
+                            outCols[j] = _mm_mul_ps(loadQ(vuData, top + 58u + idx), outCols[j]);
+                        storeQ(vuData, top + 58u + idx, outCols[j]);
                     }
-                    storeQ(vuData, top + 58u + idx, lit);
+                }
+            }
+            else
+            {
+                for (uint32_t g = 0u; g < groups; ++g)
+                {
+                    const uint32_t base = g * 4u;
+                    for (uint32_t j = 0u; j < 4u; ++j)
+                    {
+                        const uint32_t idx = base + j;
+                        const __m128 n = loadQ(vuData, top + 114u + idx);
+                        const __m128 dots = _mm_max_ps(mat3Mul3(l0, l1, l2, n), zero);
+                        const __m128 diff = mat4Mul4(c0, c1, c2, c3, dots);
+                        __m128 lit = _mm_add_ps(diff, amb);
+                        if (mulVertexColor)
+                        {
+                            const __m128 vcol = loadQ(vuData, top + 58u + idx);
+                            lit = _mm_mul_ps(vcol, lit);
+                        }
+                        storeQ(vuData, top + 58u + idx, lit);
+                    }
                 }
             }
             ls.vf[5] = l0;
@@ -583,12 +675,15 @@ namespace ps2_vu1_hle
         {
             static constexpr uint32_t kMaxVerts = 64u;
             bool active = false;
+            bool gpuMode = false;
             uint32_t ringA = 0u;
             uint32_t top = 0u;
             uint32_t count = 0u;
             bool modulateColor = false;
             msae_gs::DirectTriStripHeader hdr{};
             msae_gs::DirectStripVertex verts[kMaxVerts];
+            msae_gs::GpuVu1ChunkHeader gpuHdr{};
+            msae_gs::GpuVu1RawVertex gpuVerts[kMaxVerts];
             uint32_t adcWords[kMaxVerts];
         };
 
@@ -673,7 +768,236 @@ namespace ps2_vu1_hle
 
             int32_t lastPosW = 0;
             int32_t lastAdcWord = 0;
-            for (uint32_t k = 0u; k < count; ++k)
+            uint32_t k = 0u;
+            if (!kernelHleDiffEnabled() && writeDirect && !materializeFallback && (top + 170u + count) <= 0x400u && count >= 9u)
+            {
+                alignas(16) float c0a[4], c1a[4], c2a[4], c3a[4], g98a[4], g28a[4];
+                _mm_store_ps(c0a, c0);
+                _mm_store_ps(c1a, c1);
+                _mm_store_ps(c2a, c2);
+                _mm_store_ps(c3a, c3);
+                _mm_store_ps(g98a, g98);
+                _mm_store_ps(g28a, g28);
+                const __m128 fltHi4 = _mm_castsi128_ps(_mm_set1_epi32(0x7F7FFFFFu));
+                const __m128 fltLo4 = _mm_castsi128_ps(_mm_set1_epi32(static_cast<int>(0xFF7FFFFFu)));
+#if defined(__AVX2__)
+                const __m256 c0x = _mm256_set1_ps(c0a[0]), c0y = _mm256_set1_ps(c0a[1]), c0z = _mm256_set1_ps(c0a[2]), c0w = _mm256_set1_ps(c0a[3]);
+                const __m256 c1x = _mm256_set1_ps(c1a[0]), c1y = _mm256_set1_ps(c1a[1]), c1z = _mm256_set1_ps(c1a[2]), c1w = _mm256_set1_ps(c1a[3]);
+                const __m256 c2x = _mm256_set1_ps(c2a[0]), c2y = _mm256_set1_ps(c2a[1]), c2z = _mm256_set1_ps(c2a[2]), c2w = _mm256_set1_ps(c2a[3]);
+                const __m256 c3x = _mm256_set1_ps(c3a[0]), c3y = _mm256_set1_ps(c3a[1]), c3z = _mm256_set1_ps(c3a[2]), c3w = _mm256_set1_ps(c3a[3]);
+                const __m256 fltHi8 = _mm256_set_m128(fltHi4, fltHi4);
+                const __m256 fltLo8 = _mm256_set_m128(fltLo4, fltLo4);
+                const __m256 ones8 = _mm256_set1_ps(1.0f);
+                const __m256 zero8 = _mm256_setzero_ps();
+                const __m256 imm16_8 = _mm256_set1_ps(16.0f);
+                const __m256 imm4096_8 = _mm256_set1_ps(4096.0f);
+                const __m256 fogMax8 = _mm256_set1_ps(0.99609375f);
+                const __m256 colMax8 = _mm256_set1_ps(255.0f);
+                const __m256 g97_8 = _mm256_set_m128(g97, g97);
+                const __m256 g98x8 = _mm256_set1_ps(g98a[0]);
+                const __m256 g98y8 = _mm256_set1_ps(g98a[1]);
+                const __m256 g28z8 = _mm256_set1_ps(g28a[2]);
+                const __m256 g28w8 = _mm256_set1_ps(g28a[3]);
+                const __m256i signMask8 = _mm256_set1_epi32(static_cast<int>(0x80000000u));
+                const __m256i fltMaxBits8 = _mm256_set1_epi32(0x7F7FFFFFu);
+                const __m256i mask16_8 = _mm256_set1_epi32(0xFFFF);
+
+                for (; k + 8u < count; k += 8u)
+                {
+                    __m128 p0 = loadQ(vuData, top + 2u + k + 0u);
+                    __m128 p1 = loadQ(vuData, top + 2u + k + 1u);
+                    __m128 p2 = loadQ(vuData, top + 2u + k + 2u);
+                    __m128 p3 = loadQ(vuData, top + 2u + k + 3u);
+                    _MM_TRANSPOSE4_PS(p0, p1, p2, p3);
+                    __m128 p4 = loadQ(vuData, top + 2u + k + 4u);
+                    __m128 p5 = loadQ(vuData, top + 2u + k + 5u);
+                    __m128 p6 = loadQ(vuData, top + 2u + k + 6u);
+                    __m128 p7 = loadQ(vuData, top + 2u + k + 7u);
+                    _MM_TRANSPOSE4_PS(p4, p5, p6, p7);
+
+                    const __m256 px = _mm256_min_ps(_mm256_max_ps(_mm256_set_m128(p4, p0), fltLo8), fltHi8);
+                    const __m256 py = _mm256_min_ps(_mm256_max_ps(_mm256_set_m128(p5, p1), fltLo8), fltHi8);
+                    const __m256 pz = _mm256_min_ps(_mm256_max_ps(_mm256_set_m128(p6, p2), fltLo8), fltHi8);
+                    const __m256i pwRaw = _mm256_castps_si256(_mm256_set_m128(p7, p3));
+
+                    const __m256 clipX = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(c0x, px), _mm256_mul_ps(c1x, py)),
+                                                       _mm256_add_ps(_mm256_mul_ps(c2x, pz), c3x));
+                    const __m256 clipY = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(c0y, px), _mm256_mul_ps(c1y, py)),
+                                                       _mm256_add_ps(_mm256_mul_ps(c2y, pz), c3y));
+                    const __m256 clipZ = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(c0z, px), _mm256_mul_ps(c1z, py)),
+                                                       _mm256_add_ps(_mm256_mul_ps(c2z, pz), c3z));
+                    const __m256 clipW = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(c0w, px), _mm256_mul_ps(c1w, py)),
+                                                       _mm256_add_ps(_mm256_mul_ps(c2w, pz), c3w));
+
+                    const __m256 wZero = _mm256_cmp_ps(clipW, zero8, _CMP_EQ_OQ);
+                    const __m256i fallbackQ = _mm256_or_si256(_mm256_and_si256(_mm256_castps_si256(clipW), signMask8), fltMaxBits8);
+                    const __m256 q8 = _mm256_blendv_ps(_mm256_div_ps(ones8, clipW), _mm256_castsi256_ps(fallbackQ), wZero);
+
+                    const __m256i ix8 = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_mul_ps(clipX, q8), imm16_8));
+                    const __m256i iy8 = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_mul_ps(clipY, q8), imm16_8));
+                    const __m256i iz8 = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_mul_ps(clipZ, q8), imm16_8));
+
+                    const __m128 uv0 = loadQ(vuData, top + 170u + k + 0u);
+                    const __m128 uv1 = loadQ(vuData, top + 170u + k + 1u);
+                    const __m128 uv2 = loadQ(vuData, top + 170u + k + 2u);
+                    const __m128 uv3 = loadQ(vuData, top + 170u + k + 3u);
+                    const __m128 uv4 = loadQ(vuData, top + 170u + k + 4u);
+                    const __m128 uv5 = loadQ(vuData, top + 170u + k + 5u);
+                    const __m128 uv6 = loadQ(vuData, top + 170u + k + 6u);
+                    const __m128 uv7 = loadQ(vuData, top + 170u + k + 7u);
+                    const __m128 uv01 = _mm_movelh_ps(uv0, uv1);
+                    const __m128 uv23 = _mm_movelh_ps(uv2, uv3);
+                    const __m128 uv45 = _mm_movelh_ps(uv4, uv5);
+                    const __m128 uv67 = _mm_movelh_ps(uv6, uv7);
+                    const __m256 u8 = _mm256_set_m128(_mm_shuffle_ps(uv45, uv67, 0x88), _mm_shuffle_ps(uv01, uv23, 0x88));
+                    const __m256 v8 = _mm256_set_m128(_mm_shuffle_ps(uv45, uv67, 0xDD), _mm_shuffle_ps(uv01, uv23, 0xDD));
+                    const __m256 s8 = _mm256_mul_ps(_mm256_add_ps(u8, g98x8), q8);
+                    const __m256 t8 = _mm256_mul_ps(_mm256_add_ps(v8, g98y8), q8);
+
+                    const __m256 wf8 = _mm256_sub_ps(clipW, g28w8);
+                    const __m256 fogScaled8 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(wf8, g28z8), zero8), fogMax8);
+                    const __m256i fog12_8 = _mm256_cvttps_epi32(_mm256_mul_ps(fogScaled8, imm4096_8));
+                    const __m256i posW16 = _mm256_srai_epi32(_mm256_slli_epi32(pwRaw, 16), 16);
+                    __m256i adcWords8 = _mm256_srai_epi32(_mm256_slli_epi32(_mm256_or_si256(fog12_8, posW16), 16), 16);
+                    if (modulateColor)
+                        adcWords8 = _mm256_and_si256(adcWords8, mask16_8);
+
+                    alignas(32) int32_t ixArr[8], iyArr[8];
+                    alignas(32) uint32_t izArr[8], adcArr[8];
+                    alignas(32) float sArr[8], tArr[8], qArr[8];
+                    alignas(32) uint32_t rgbaOutArr[8][4];
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(ixArr), _mm256_and_si256(ix8, mask16_8));
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(iyArr), _mm256_and_si256(iy8, mask16_8));
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(izArr), iz8);
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(adcArr), adcWords8);
+                    _mm256_store_ps(sArr, s8);
+                    _mm256_store_ps(tArr, t8);
+                    _mm256_store_ps(qArr, q8);
+
+                    if (modulateColor)
+                    {
+                        for (uint32_t p = 0u; p < 4u; ++p)
+                        {
+                            const __m256 cIn = _mm256_loadu_ps(reinterpret_cast<const float *>(vuData + (top + 58u + k + p * 2u) * 16u));
+                            const __m256 scaled = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(cIn, g97_8), zero8), colMax8);
+                            _mm256_storeu_si256(reinterpret_cast<__m256i *>(rgbaOutArr[p * 2u]), _mm256_cvttps_epi32(scaled));
+                        }
+                    }
+
+                    for (uint32_t j = 0u; j < 8u; ++j)
+                    {
+                        uint32_t *colSrc = rgbaOutArr[j];
+                        alignas(16) uint32_t rawCol[4];
+                        if (!modulateColor)
+                        {
+                            _mm_store_si128(reinterpret_cast<__m128i *>(rawCol),
+                                            _mm_castps_si128(loadQ(vuData, top + 58u + k + j)));
+                            colSrc = rawCol;
+                        }
+                        msae_gs::DirectStripVertex &dv = directBuf->verts[k + j];
+                        dv.x = static_cast<float>(static_cast<uint16_t>(ixArr[j])) * (1.0f / 16.0f);
+                        dv.y = static_cast<float>(static_cast<uint16_t>(iyArr[j])) * (1.0f / 16.0f);
+                        dv.z = (directBuf->hdr.isXyzf2 != 0u) ? ((izArr[j] >> 4u) & 0xFFFFFFu) : izArr[j];
+                        dv.s = sArr[j];
+                        dv.t = tArr[j];
+                        dv.q = qArr[j];
+                        dv.r = static_cast<uint8_t>(colSrc[0] & 0xFFu);
+                        dv.g = static_cast<uint8_t>(colSrc[1] & 0xFFu);
+                        dv.b = static_cast<uint8_t>(colSrc[2] & 0xFFu);
+                        dv.a = static_cast<uint8_t>(colSrc[3] & 0xFFu);
+                        const uint32_t wBits = adcArr[j];
+                        dv.fog = static_cast<uint8_t>((wBits >> 4u) & 0xFFu);
+                        dv.adc = static_cast<uint8_t>((wBits >> 15u) & 1u);
+                        dv.pad = 0u;
+                        directBuf->adcWords[k + j] = wBits;
+                    }
+                }
+#else
+                const __m128 c0x = _mm_set1_ps(c0a[0]), c0y = _mm_set1_ps(c0a[1]), c0z = _mm_set1_ps(c0a[2]), c0w = _mm_set1_ps(c0a[3]);
+                const __m128 c1x = _mm_set1_ps(c1a[0]), c1y = _mm_set1_ps(c1a[1]), c1z = _mm_set1_ps(c1a[2]), c1w = _mm_set1_ps(c1a[3]);
+                const __m128 c2x = _mm_set1_ps(c2a[0]), c2y = _mm_set1_ps(c2a[1]), c2z = _mm_set1_ps(c2a[2]), c2w = _mm_set1_ps(c2a[3]);
+                const __m128 c3x = _mm_set1_ps(c3a[0]), c3y = _mm_set1_ps(c3a[1]), c3z = _mm_set1_ps(c3a[2]), c3w = _mm_set1_ps(c3a[3]);
+                const __m128 g98x4 = _mm_set1_ps(g98a[0]);
+                const __m128 g98y4 = _mm_set1_ps(g98a[1]);
+                const __m128 g28z4 = _mm_set1_ps(g28a[2]);
+                const __m128 g28w4 = _mm_set1_ps(g28a[3]);
+                for (; k + 4u < count; k += 4u)
+                {
+                    __m128 p0 = loadQ(vuData, top + 2u + k + 0u);
+                    __m128 p1 = loadQ(vuData, top + 2u + k + 1u);
+                    __m128 p2 = loadQ(vuData, top + 2u + k + 2u);
+                    __m128 p3 = loadQ(vuData, top + 2u + k + 3u);
+                    _MM_TRANSPOSE4_PS(p0, p1, p2, p3);
+                    const __m128 px = _mm_min_ps(_mm_max_ps(p0, fltLo4), fltHi4);
+                    const __m128 py = _mm_min_ps(_mm_max_ps(p1, fltLo4), fltHi4);
+                    const __m128 pz = _mm_min_ps(_mm_max_ps(p2, fltLo4), fltHi4);
+
+                    const __m128 clipX = _mm_add_ps(_mm_add_ps(_mm_mul_ps(c0x, px), _mm_mul_ps(c1x, py)), _mm_add_ps(_mm_mul_ps(c2x, pz), c3x));
+                    const __m128 clipY = _mm_add_ps(_mm_add_ps(_mm_mul_ps(c0y, px), _mm_mul_ps(c1y, py)), _mm_add_ps(_mm_mul_ps(c2y, pz), c3y));
+                    const __m128 clipZ = _mm_add_ps(_mm_add_ps(_mm_mul_ps(c0z, px), _mm_mul_ps(c1z, py)), _mm_add_ps(_mm_mul_ps(c2z, pz), c3z));
+                    const __m128 clipW = _mm_add_ps(_mm_add_ps(_mm_mul_ps(c0w, px), _mm_mul_ps(c1w, py)), _mm_add_ps(_mm_mul_ps(c2w, pz), c3w));
+                    const __m128 q4 = _mm_div_ps(ones, clipW);
+
+                    const __m128i ix4 = _mm_cvttps_epi32(_mm_mul_ps(_mm_mul_ps(clipX, q4), immFtoi4));
+                    const __m128i iy4 = _mm_cvttps_epi32(_mm_mul_ps(_mm_mul_ps(clipY, q4), immFtoi4));
+                    const __m128i iz4 = _mm_cvttps_epi32(_mm_mul_ps(_mm_mul_ps(clipZ, q4), immFtoi4));
+
+                    const __m128 uv01 = _mm_movelh_ps(loadQ(vuData, top + 170u + k + 0u), loadQ(vuData, top + 170u + k + 1u));
+                    const __m128 uv23 = _mm_movelh_ps(loadQ(vuData, top + 170u + k + 2u), loadQ(vuData, top + 170u + k + 3u));
+                    const __m128 s4 = _mm_mul_ps(_mm_add_ps(_mm_shuffle_ps(uv01, uv23, 0x88), g98x4), q4);
+                    const __m128 t4 = _mm_mul_ps(_mm_add_ps(_mm_shuffle_ps(uv01, uv23, 0xDD), g98y4), q4);
+                    const __m128 wf4 = _mm_sub_ps(clipW, g28w4);
+                    const __m128i fog4 = _mm_cvttps_epi32(_mm_mul_ps(_mm_min_ps(_mm_max_ps(_mm_mul_ps(wf4, g28z4), zero), fogMax), immFtoi12));
+
+                    alignas(16) int32_t ixArr[4], iyArr[4];
+                    alignas(16) uint32_t izArr[4], fogArr[4];
+                    alignas(16) float sArr[4], tArr[4], qArr[4], wArr[4];
+                    _mm_store_si128(reinterpret_cast<__m128i *>(ixArr), ix4);
+                    _mm_store_si128(reinterpret_cast<__m128i *>(iyArr), iy4);
+                    _mm_store_si128(reinterpret_cast<__m128i *>(izArr), iz4);
+                    _mm_store_si128(reinterpret_cast<__m128i *>(fogArr), fog4);
+                    _mm_store_ps(sArr, s4);
+                    _mm_store_ps(tArr, t4);
+                    _mm_store_ps(qArr, q4);
+                    _mm_store_ps(wArr, clipW);
+
+                    for (uint32_t j = 0u; j < 4u; ++j)
+                    {
+                        const float qv = (wArr[j] == 0.0f) ? vuDiv1Over(wArr[j]) : qArr[j];
+                        const __m128 colIn = loadQ(vuData, top + 58u + k + j);
+                        __m128 rgbaOut = colIn;
+                        if (modulateColor)
+                        {
+                            const __m128 scaled = _mm_min_ps(_mm_max_ps(_mm_mul_ps(colIn, g97), zero), colMax);
+                            rgbaOut = _mm_castsi128_ps(_mm_cvttps_epi32(scaled));
+                        }
+                        alignas(16) uint32_t rgbaArr[4];
+                        _mm_store_si128(reinterpret_cast<__m128i *>(rgbaArr), _mm_castps_si128(rgbaOut));
+                        const int32_t posW = s16(readU16(vuData, top + 2u + k + j, 3u));
+                        uint32_t wBits = static_cast<uint32_t>(s16(fogArr[j] | static_cast<uint32_t>(posW)));
+                        if (modulateColor)
+                            wBits &= 0xFFFFu;
+
+                        msae_gs::DirectStripVertex &dv = directBuf->verts[k + j];
+                        dv.x = static_cast<float>(static_cast<uint16_t>(ixArr[j] & 0xFFFF)) * (1.0f / 16.0f);
+                        dv.y = static_cast<float>(static_cast<uint16_t>(iyArr[j] & 0xFFFF)) * (1.0f / 16.0f);
+                        dv.z = (directBuf->hdr.isXyzf2 != 0u) ? ((izArr[j] >> 4u) & 0xFFFFFFu) : izArr[j];
+                        dv.s = sArr[j];
+                        dv.t = tArr[j];
+                        dv.q = qv;
+                        dv.r = static_cast<uint8_t>(rgbaArr[0] & 0xFFu);
+                        dv.g = static_cast<uint8_t>(rgbaArr[1] & 0xFFu);
+                        dv.b = static_cast<uint8_t>(rgbaArr[2] & 0xFFu);
+                        dv.a = static_cast<uint8_t>(rgbaArr[3] & 0xFFu);
+                        dv.fog = static_cast<uint8_t>((wBits >> 4u) & 0xFFu);
+                        dv.adc = static_cast<uint8_t>((wBits >> 15u) & 1u);
+                        dv.pad = 0u;
+                        directBuf->adcWords[k + j] = wBits;
+                    }
+                }
+#endif
+            }
+            for (; k < count; ++k)
             {
                 const __m128 pos = loadQ(vuData, top + 2u + k);
                 const __m128 uv = loadQ(vuData, top + 170u + k);
@@ -718,7 +1042,7 @@ namespace ps2_vu1_hle
                 const __m128i xyzI = _mm_cvttps_epi32(_mm_mul_ps(ndc, immFtoi4));
 
                 uint32_t wLaneBits = 0u;
-                if (materializeFallback && directBuf != nullptr)
+                if (materializeFallback && directBuf != nullptr && !directBuf->gpuMode)
                 {
                     wLaneBits = directBuf->adcWords[k];
                 }
@@ -729,7 +1053,10 @@ namespace ps2_vu1_hle
                     const int32_t fog12 = _mm_cvtsi128_si32(_mm_cvttps_epi32(_mm_mul_ss(fogScaled, immFtoi12)));
 
                     const int32_t posW = s16(readU16(vuData, top + 2u + k, 3u));
-                    const int32_t adcWord = s16(static_cast<uint32_t>(fog12 | posW));
+                    const uint32_t overrideAdc15 = (materializeFallback && directBuf != nullptr)
+                                                       ? (directBuf->adcWords[k] & 0x8000u)
+                                                       : 0u;
+                    const int32_t adcWord = s16(static_cast<uint32_t>(fog12 | posW) | overrideAdc15);
                     lastPosW = posW;
                     lastAdcWord = adcWord;
 
@@ -842,7 +1169,11 @@ namespace ps2_vu1_hle
                         if (idx < directCount)
                         {
                             directBuf->adcWords[idx] = (directBuf->adcWords[idx] & ~0xFFFFu) | static_cast<uint32_t>(val);
-                            directBuf->verts[idx].adc = static_cast<uint8_t>((val >> 15u) & 1u);
+                            const uint8_t adcBit = static_cast<uint8_t>((val >> 15u) & 1u);
+                            if (directBuf->gpuMode)
+                                directBuf->gpuVerts[idx].adc = adcBit;
+                            else
+                                directBuf->verts[idx].adc = adcBit;
                             return;
                         }
                     }
@@ -1027,14 +1358,20 @@ namespace ps2_vu1_hle
             writeU16(vuData, 32u, 1u, rawRingA);
             writeU16(vuData, 32u, 0u, rawRingB);
 
-            const bool directMode = (directBuf != nullptr && directBuf->active && ctx.directTriStrip != nullptr);
-            if (!directMode || !ctx.directTriStrip(ctx.xgkickUser, &directBuf->hdr, directBuf->verts))
+            const bool directMode = (directBuf != nullptr && directBuf->active);
+            const bool submitted =
+                (directMode && directBuf->gpuMode && ctx.gpuVu1Chunk != nullptr)
+                    ? ctx.gpuVu1Chunk(ctx.xgkickUser, &directBuf->gpuHdr, directBuf->gpuVerts)
+                    : (directMode && !directBuf->gpuMode && ctx.directTriStrip != nullptr &&
+                       ctx.directTriStrip(ctx.xgkickUser, &directBuf->hdr, directBuf->verts));
+            if (!submitted)
             {
                 if (directBuf != nullptr && directBuf->active)
                 {
                     runVertexKernel(ls, vuData, directBuf->top, directBuf->count,
                                     directBuf->modulateColor, directBuf, /*materializeFallback=*/true);
                     directBuf->active = false;
+                    directBuf->gpuMode = false;
                 }
                 ctx.xgkick(ctx.xgkickUser, rawRingA & 0x3FFu);
             }
@@ -1043,6 +1380,103 @@ namespace ps2_vu1_hle
             ls.vi[2] = s16(rawRingA);
             ls.vi[3] = s16(rawRingB);
             ls.vi[15] = returnVi15;
+        }
+
+        void prepareGpuVu1VehiclePass(LocalState &ls,
+                                      Vu1HleLegContext &ctx,
+                                      uint32_t top,
+                                      uint32_t count,
+                                      bool modulateColor,
+                                      DirectRingBuffer &directBuf)
+        {
+            uint8_t *vuData = ctx.vuData;
+            const uint32_t ringA = readU16(vuData, 32u, 0u) & 0x3FFu;
+            directBuf.gpuMode = true;
+            directBuf.ringA = ringA;
+            directBuf.top = top;
+            directBuf.count = count;
+            directBuf.modulateColor = modulateColor;
+
+            const __m128 c0 = clampFltMax(ls.vf[1]);
+            const __m128 c1 = clampFltMax(ls.vf[2]);
+            const __m128 c2 = clampFltMax(ls.vf[3]);
+            const __m128 c3 = clampFltMax(ls.vf[4]);
+            const __m128 g28 = loadQ(vuData, 28u);
+            const __m128 g97 = loadQ(vuData, 97u);
+            const __m128 g98 = loadQ(vuData, 98u);
+
+            alignas(16) float g98a[4], g28a[4];
+            _mm_store_ps(g98a, g98);
+            _mm_store_ps(g28a, g28);
+
+            directBuf.gpuHdr.vertexCount = count;
+            directBuf.gpuHdr.primReg = directBuf.hdr.primReg;
+            directBuf.gpuHdr.pre = directBuf.hdr.pre;
+            directBuf.gpuHdr.isXyzf2 = directBuf.hdr.isXyzf2;
+            _mm_storeu_ps(&directBuf.gpuHdr.mvp[0], c0);
+            _mm_storeu_ps(&directBuf.gpuHdr.mvp[4], c1);
+            _mm_storeu_ps(&directBuf.gpuHdr.mvp[8], c2);
+            _mm_storeu_ps(&directBuf.gpuHdr.mvp[12], c3);
+            directBuf.gpuHdr.uvBiasX = g98a[0];
+            directBuf.gpuHdr.uvBiasY = g98a[1];
+            directBuf.gpuHdr.fogScale = g28a[2];
+            directBuf.gpuHdr.fogBias = g28a[3];
+
+            const __m128 colMax = _mm_set1_ps(255.0f);
+            const __m128 zero = _mm_setzero_ps();
+            for (uint32_t k = 0u; k < count; ++k)
+            {
+                alignas(16) float posArr[4], uvArr[4];
+                alignas(16) uint32_t rgbaArr[4];
+                _mm_store_ps(posArr, clampFltMax(loadQ(vuData, top + 2u + k)));
+                _mm_store_ps(uvArr, loadQ(vuData, top + 170u + k));
+                __m128 colIn = loadQ(vuData, top + 58u + k);
+                if (modulateColor)
+                {
+                    const __m128 scaled = _mm_min_ps(_mm_max_ps(_mm_mul_ps(colIn, g97), zero), colMax);
+                    colIn = _mm_castsi128_ps(_mm_cvttps_epi32(scaled));
+                }
+                _mm_store_si128(reinterpret_cast<__m128i *>(rgbaArr), _mm_castps_si128(colIn));
+
+                const uint16_t rawPosW = readU16(vuData, top + 2u + k, 3u);
+                directBuf.adcWords[k] = static_cast<uint32_t>(rawPosW);
+                msae_gs::GpuVu1RawVertex &gv = directBuf.gpuVerts[k];
+                gv.px = posArr[0];
+                gv.py = posArr[1];
+                gv.pz = posArr[2];
+                gv.u = uvArr[0];
+                gv.v = uvArr[1];
+                gv.r = static_cast<uint8_t>(rgbaArr[0] & 0xFFu);
+                gv.g = static_cast<uint8_t>(rgbaArr[1] & 0xFFu);
+                gv.b = static_cast<uint8_t>(rgbaArr[2] & 0xFFu);
+                gv.a = static_cast<uint8_t>(rgbaArr[3] & 0xFFu);
+                gv.adc = static_cast<uint8_t>((rawPosW >> 15u) & 1u);
+                gv.pad0 = 0u;
+                gv.pad1 = 0u;
+                gv.pad2 = 0u;
+            }
+
+            // Compute trailing registers from last vertex (k = count - 1) so Pass 2 / exit match 1:1.
+            const __m128 lastPos = clampFltMax(loadQ(vuData, top + 2u + (count - 1u)));
+            const __m128 lastClipV = mat4Mul3PlusW(c0, c1, c2, c3, lastPos);
+            const __m128 lastWVec = _mm_shuffle_ps(lastClipV, lastClipV, 0xFF);
+            const float lastW = _mm_cvtss_f32(lastWVec);
+            const __m128 g28z = _mm_shuffle_ps(g28, g28, 0xAA);
+            const __m128 g28w = _mm_shuffle_ps(g28, g28, 0xFF);
+            const __m128 wf = _mm_sub_ss(lastWVec, g28w);
+            const __m128 fogScaled = _mm_min_ss(_mm_max_ss(_mm_mul_ss(wf, g28z), zero), _mm_set1_ps(0.99609375f));
+            const int32_t fog12 = _mm_cvtsi128_si32(_mm_cvttps_epi32(_mm_mul_ss(fogScaled, _mm_set1_ps(4096.0f))));
+            const int32_t lastPw = s16(readU16(vuData, top + 2u + (count - 1u), 3u));
+            const int32_t lastAdc = s16(static_cast<uint32_t>(fog12 | lastPw));
+
+            ls.q = vuDiv1Over(lastW);
+            ls.i = modulateColor ? 255.0f : 0.99609375f;
+            ls.vi[8] = s16(top + 4u + count);
+            ls.vi[9] = s16(top + 4u + count);
+            ls.vi[10] = s16(ringA + 1u + 3u * count);
+            ls.vi[11] = lastPw;
+            ls.vi[12] = lastAdc;
+            ls.vi[13] = s16(ringA);
         }
 
         void setupPass1Globals(LocalState &ls, uint8_t *vuData)
@@ -1367,10 +1801,23 @@ namespace ps2_vu1_hle
                 runUnpacker(ls, vuData, top, count, !floatPos, false);
             }
 
-            // ---- Pass 1: Vertex kernel -> optional 0x1368 clip -> 0x3120 XGKICK (or Direct VBO) ----
+            // ---- Pass 1: Vertex kernel -> optional 0x1368 clip -> 0x3120 XGKICK (or GPU VU1 HLE / Direct VBO) ----
             DirectRingBuffer directBuf;
             directBuf.active = checkDirectEligibleTag(ctx, vuData, top, count, directBuf.hdr);
-            runVertexKernel(ls, vuData, top, count, modulateColor, &directBuf);
+            const bool canGpuVu1Pass =
+                directBuf.active && !kernelHleDiffEnabled() &&
+                ctx.gpuVu1Chunk != nullptr &&
+                (directBuf.hdr.pre == 0u || (directBuf.hdr.primReg & 0x7u) == 4u) &&
+                count >= 3u && count <= DirectRingBuffer::kMaxVerts;
+            if (canGpuVu1Pass)
+            {
+                prepareGpuVu1VehiclePass(ls, ctx, top, count, modulateColor, directBuf);
+            }
+            else
+            {
+                directBuf.gpuMode = false;
+                runVertexKernel(ls, vuData, top, count, modulateColor, &directBuf);
+            }
 
             const int32_t pass1ClipRet =
                 (entryPc == 0x2860u) ? 0x519 :
@@ -1405,7 +1852,20 @@ namespace ps2_vu1_hle
                     runEnvMap2270(ls, vuData, top, count);
                 }
                 directBuf.active = checkDirectEligibleTag(ctx, vuData, top, count, directBuf.hdr);
-                runVertexKernel(ls, vuData, top, count, modulateColor, &directBuf);
+                const bool canGpuVu1Pass2 =
+                    directBuf.active && !kernelHleDiffEnabled() &&
+                    ctx.gpuVu1Chunk != nullptr &&
+                    (directBuf.hdr.pre == 0u || (directBuf.hdr.primReg & 0x7u) == 4u) &&
+                    count >= 3u && count <= DirectRingBuffer::kMaxVerts;
+                if (canGpuVu1Pass2)
+                {
+                    prepareGpuVu1VehiclePass(ls, ctx, top, count, modulateColor, directBuf);
+                }
+                else
+                {
+                    directBuf.gpuMode = false;
+                    runVertexKernel(ls, vuData, top, count, modulateColor, &directBuf);
+                }
 
                 // Reload vi04 from 65.z in delay slot of Pass 2 kernel call
                 const int32_t vi04Pass2 = s16(readU16(vuData, 65u, 2u));
@@ -1489,6 +1949,7 @@ namespace ps2_vu1_hle
         {
             return false;
         }
+        PS2_TRACY_ZONE_N("vu1_hle_overlayB");
         if (pc == 0x24c0u)
         {
             return runLoaderLeg24c0(ctx);

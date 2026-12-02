@@ -22,6 +22,8 @@ namespace msae_gs
 {
     struct DirectTriStripHeader;
     struct DirectStripVertex;
+    struct GpuVu1ChunkHeader;
+    struct GpuVu1RawVertex;
 }
 
 namespace ps2_vu1_hle
@@ -106,12 +108,16 @@ namespace ps2_vu1_hle
         bool (*directTriStrip)(void *user,
                                const msae_gs::DirectTriStripHeader *hdr,
                                const msae_gs::DirectStripVertex *verts) = nullptr;
+        bool (*gpuVu1Chunk)(void *user,
+                            const msae_gs::GpuVu1ChunkHeader *hdr,
+                            const msae_gs::GpuVu1RawVertex *verts) = nullptr;
         uint64_t cyclesExecuted = 0ull;
     };
 
     bool kernelHleEnabled();
     bool kernelHleDiffEnabled();
     bool directVboEnabled();
+    bool gpuVu1HleEnabled();
     // Test helper: -1 = follow MSAE_DIRECT_VBO env (default 0), 0 = force off, 1 = force on.
     void setDirectVboOverrideForTests(int mode);
     bool tryRunOverlayALeg(Vu1HleLegContext &ctx);

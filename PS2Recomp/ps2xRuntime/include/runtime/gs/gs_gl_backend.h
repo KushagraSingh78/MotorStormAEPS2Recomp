@@ -92,18 +92,75 @@ namespace msae_gs
         uint64_t verticesSubmitted = 0ull;
         uint64_t trianglesEmitted = 0ull;
         uint64_t fallbacks = 0ull;
+        uint64_t gpuVu1Submissions = 0ull;
+        uint64_t gpuVu1Vertices = 0ull;
     };
+
+    // Raw pre-clip/untransformed VU1 vertex & chunk header for True GPU Vertex-Shader HLE
+    // (MSAE_GPU_VU1_HLE=1). Moves 4x4 MVP transform, 1/W perspective divide, screen-space FTOI4,
+    // STQ perspective multiply, and clipW fog evaluation from EE/VU1 CPU into gsVu1Program VS.
+    struct GpuVu1RawVertex
+    {
+        float px = 0.0f;
+        float py = 0.0f;
+        float pz = 0.0f;
+        float u = 0.0f;
+        float v = 0.0f;
+        uint8_t r = 0u;
+        uint8_t g = 0u;
+        uint8_t b = 0u;
+        uint8_t a = 0u;
+        uint8_t adc = 0u;
+        uint8_t pad0 = 0u;
+        uint16_t pad1 = 0u;
+        uint32_t pad2 = 0u;
+    };
+    static_assert(sizeof(GpuVu1RawVertex) == 32u, "GpuVu1RawVertex must be 32 bytes");
+
+    struct GpuVu1ChunkHeader
+    {
+        uint32_t vertexCount = 0u;
+        uint16_t primReg = 0u;
+        uint8_t pre = 0u;
+        uint8_t isXyzf2 = 1u;
+        float mvp[16]{};
+        float uvBiasX = 0.0f;
+        float uvBiasY = 0.0f;
+        float fogScale = 0.0f;
+        float fogBias = 0.0f;
+    };
+    static_assert(sizeof(GpuVu1ChunkHeader) == 88u, "GpuVu1ChunkHeader must be 88 bytes");
+
+    // Exact PS2 3-vertex shift-register ADC-to-GL_TRIANGLE_STRIP index builder with
+    // primitive restart (0xFFFFFFFFu). Returns the number of indices written.
+    // Caller must ensure outIndices has room for at least (2u * vertexCount + 2u) entries.
+    uint32_t buildPs2TriStripIndices(uint32_t baseVtx,
+                                     const uint8_t *adcBytes,
+                                     size_t adcStride,
+                                     uint32_t vertexCount,
+                                     bool prependRestart,
+                                     uint32_t *outIndices,
+                                     uint32_t maxIndices);
 
     using DirectTriStripFrontendFn = std::function<bool(const DirectTriStripHeader &,
                                                         const DirectStripVertex *,
                                                         bool /*fromAsyncDrain*/)>;
+    using GpuVu1ChunkFrontendFn = std::function<bool(const GpuVu1ChunkHeader &,
+                                                     const GpuVu1RawVertex *,
+                                                     bool /*fromAsyncDrain*/)>;
 
     void glRegisterDirectTriStripFrontend(GSRasterBackend *backend,
                                           const GS *gs,
                                           DirectTriStripFrontendFn fn);
+    void glRegisterGpuVu1ChunkFrontend(GSRasterBackend *backend,
+                                       const GS *gs,
+                                       GpuVu1ChunkFrontendFn fn);
     bool glTrySubmitDirectTriStripFromVu1(GS *gs,
                                           const DirectTriStripHeader &hdr,
                                           const DirectStripVertex *verts);
+    bool glTrySubmitGpuVu1ChunkFromVu1(GS *gs,
+                                       const GpuVu1ChunkHeader &hdr,
+                                       const GpuVu1RawVertex *verts);
     bool glSubmitDirectTriStrip(GSRasterBackend *backend,
                                 const GSDrawState &state,
                                 const DirectStripVertex *verts,
@@ -122,6 +179,23 @@ namespace msae_gs
                                 uint16_t curU,
                                 uint16_t curV,
                                 uint8_t curFog);
+    bool glSubmitGpuVu1Chunk(GSRasterBackend *backend,
+                             const GSDrawState &state,
+                             const GpuVu1ChunkHeader &hdr,
+                             const GpuVu1RawVertex *verts,
+                             GSVertex *vtxQueue,
+                             int &vtxCount,
+                             int &vtxIndex,
+                             float &curS,
+                             float &curT,
+                             float &curQ,
+                             uint8_t &curR,
+                             uint8_t &curG,
+                             uint8_t &curB,
+                             uint8_t &curA,
+                             uint16_t curU,
+                             uint16_t curV,
+                             uint8_t curFog);
     void glGetDirectVboStats(GSRasterBackend *backend, DirectVboStats &outStats);
     void glResetDirectVboStats(GSRasterBackend *backend);
     void glSetDirectVboAsyncTestMode(GSRasterBackend *backend, bool enabled);

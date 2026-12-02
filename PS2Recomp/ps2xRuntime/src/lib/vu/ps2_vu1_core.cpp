@@ -2767,6 +2767,30 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                             }
                             return false;
                         };
+                        if (ps2_vu1_hle::gpuVu1HleEnabled())
+                        {
+                            hleCtx.gpuVu1Chunk = [](void *u,
+                                                    const msae_gs::GpuVu1ChunkHeader *hdr,
+                                                    const msae_gs::GpuVu1RawVertex *verts) -> bool
+                            {
+                                auto *self = static_cast<VU1Interpreter *>(u);
+                                if (!self || !hdr || !verts || !t_vu1FastMode || self->m_xgkick.active ||
+                                    t_hleDiffJitRec.active || !self->m_activeGs)
+                                {
+                                    return false;
+                                }
+                                if (!self->m_activeGs->supportsDirectHostPresentation())
+                                {
+                                    return false;
+                                }
+                                if (msae_gs::glTrySubmitGpuVu1ChunkFromVu1(self->m_activeGs, *hdr, verts))
+                                {
+                                    ++g_xgkickThisRun;
+                                    return true;
+                                }
+                                return false;
+                            };
+                        }
                     }
                     if (runOverlayHle(hleCtx))
                     {

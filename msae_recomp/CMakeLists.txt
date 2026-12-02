@@ -197,6 +197,9 @@ target_link_libraries(msae_recomp PRIVATE
     ps2x_ffmpeg
 )
 
+set(MSAE_PGO_MODE "OFF" CACHE STRING "MSVC PGO mode: OFF, GEN, USE")
+set_property(CACHE MSAE_PGO_MODE PROPERTY STRINGS "OFF" "GEN" "USE")
+
 if(MSVC)
     # Strict warnings for the hand-written layer only.
     target_compile_options(msae_recomp PRIVATE /W4 /permissive- /Zc:preprocessor)
@@ -207,11 +210,17 @@ if(MSVC)
     target_compile_options(msae_recomp PRIVATE
         $<$<CONFIG:Release>:/O2 /Ob2 /Oi /GL /Gy /Gw /GF /Zc:inline /arch:AVX2 /GS- /Qspectre->
     )
+    set(_msae_pgo_link_flags "/LTCG")
+    if(MSAE_PGO_MODE STREQUAL "GEN")
+        set(_msae_pgo_link_flags "/LTCG:PGI" "/PGD:$<TARGET_FILE_DIR:msae_recomp>/msae_recomp.pgd")
+    elseif(MSAE_PGO_MODE STREQUAL "USE")
+        set(_msae_pgo_link_flags "/LTCG:PGO" "/PGD:$<TARGET_FILE_DIR:msae_recomp>/msae_recomp.pgd")
+    endif()
     if(MSAE_ENABLE_PDB)
         target_compile_options(msae_recomp PRIVATE $<$<CONFIG:Release>:/Zi>)
-        target_link_options(msae_recomp PRIVATE $<$<CONFIG:Release>:/DEBUG /LTCG /OPT:REF /OPT:ICF>)
+        target_link_options(msae_recomp PRIVATE $<$<CONFIG:Release>:/DEBUG ${_msae_pgo_link_flags} /OPT:REF /OPT:ICF>)
     else()
-        target_link_options(msae_recomp PRIVATE $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>)
+        target_link_options(msae_recomp PRIVATE $<$<CONFIG:Release>:${_msae_pgo_link_flags} /OPT:REF /OPT:ICF>)
     endif()
     # raylib's CloseWindow() collides with winuser's CloseWindow(HWND) on x64.
     target_link_options(msae_recomp PRIVATE /FORCE:MULTIPLE)

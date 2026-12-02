@@ -2070,5 +2070,132 @@ void register_ps2_vu1_tests()
             t.IsTrue(msae_gs::glTrySubmitDirectTriStripFromVu1(&gs, hdr, tri),
                      "re-pausing debug history re-enables Direct VBO");
         });
+
+        tc.Run("Native PS2 triangle strip index builder matches all ADC kick/skip patterns", [](TestCase &t)
+        {
+            constexpr uint32_t kRestart = 0xFFFFFFFFu;
+            uint32_t out[32]{};
+
+            // Normal 4-vertex strip (adc: 1,1,0,0 -> base+0, base+1, base+2, base+3)
+            {
+                const uint8_t adc[4]{1u, 1u, 0u, 0u};
+                const uint32_t n = msae_gs::buildPs2TriStripIndices(100u, adc, 1u, 4u, false, out, 32u);
+                t.Equals(n, 4u, "normal 4-vtx strip count");
+                t.Equals(out[0], 100u, "normal[0]");
+                t.Equals(out[1], 101u, "normal[1]");
+                t.Equals(out[2], 102u, "normal[2]");
+                t.Equals(out[3], 103u, "normal[3]");
+            }
+
+            // Two disconnected sub-strips: 1,1,0,0,1,1,0,0
+            {
+                const uint8_t adc[8]{1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u};
+                const uint32_t n = msae_gs::buildPs2TriStripIndices(10u, adc, 1u, 8u, false, out, 32u);
+                t.Equals(n, 9u, "two sub-strips emit restart + second seed");
+                const uint32_t expected[9]{10u, 11u, 12u, 13u, kRestart, 14u, 15u, 16u, 17u};
+                for (uint32_t i = 0u; i < 9u; ++i)
+                    t.Equals(out[i], expected[i], "sub-strip restart index");
+            }
+
+            // Single isolated ADC skip: 1,1,0,0,1,0,0 -> second strip seeds with (3,4) and kicks (3,4,5) and (4,5,6)
+            {
+                const uint8_t adc[7]{1u, 1u, 0u, 0u, 1u, 0u, 0u};
+                const uint32_t n = msae_gs::buildPs2TriStripIndices(0u, adc, 1u, 7u, false, out, 32u);
+                t.Equals(n, 9u, "isolated ADC restarts cleanly with (i-1,i) seed");
+                const uint32_t expected[9]{0u, 1u, 2u, 3u, kRestart, 3u, 4u, 5u, 6u};
+                for (uint32_t i = 0u; i < 9u; ++i)
+                    t.Equals(out[i], expected[i], "isolated ADC index");
+            }
+
+            // Triple ADC: 1,1,1,0 -> no draw until vertex 3 kicks (1,2,3)
+            {
+                const uint8_t adc[4]{1u, 1u, 1u, 0u};
+                const uint32_t n = msae_gs::buildPs2TriStripIndices(50u, adc, 1u, 4u, false, out, 32u);
+                t.Equals(n, 3u, "triple ADC rolls seed forward cleanly");
+                t.Equals(out[0], 51u, "triple[0]");
+                t.Equals(out[1], 52u, "triple[1]");
+                t.Equals(out[2], 53u, "triple[2]");
+            }
+
+            // Trailing incomplete stub rollback + prependRestart
+            {
+                const uint8_t adc[6]{1u, 1u, 0u, 0u, 1u, 1u};
+                const uint32_t n = msae_gs::buildPs2TriStripIndices(20u, adc, 1u, 6u, true, out, 32u);
+                t.Equals(n, 5u, "prependRestart + trailing stub rollback");
+                const uint32_t expected[5]{kRestart, 20u, 21u, 22u, 23u};
+                for (uint32_t i = 0u; i < 5u; ++i)
+                    t.Equals(out[i], expected[i], "rollback+prepend index");
+            }
+        });
+
+        tc.Run("GPU VU1 chunk async SPSC ring and CPU/debug fallback behavior", [](TestCase &t)
+        {
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GS gs;
+            gs.setRasterBackend(std::make_unique<GSCpuBackend>());
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()));
+
+            msae_gs::GpuVu1RawVertex rv[3]{};
+            rv[0].px = -1.0f; rv[0].py = -1.0f; rv[0].pz = 0.0f; rv[0].r = 255u; rv[0].a = 128u; rv[0].adc = 1u;
+            rv[1].px = 1.0f;  rv[1].py = -1.0f; rv[1].pz = 0.0f; rv[1].g = 255u; rv[1].a = 128u; rv[1].adc = 1u;
+            rv[2].px = 0.0f;  rv[2].py = 1.0f;  rv[2].pz = 0.0f; rv[2].b = 255u; rv[2].a = 128u; rv[2].adc = 0u;
+
+            msae_gs::GpuVu1ChunkHeader hdr{};
+            hdr.vertexCount = 3u;
+            hdr.primReg = GS_PRIM_TRISTRIP;
+            hdr.pre = 1u;
+            hdr.isXyzf2 = 1u;
+            hdr.mvp[0] = 320.0f; hdr.mvp[5] = 224.0f; hdr.mvp[10] = 1000.0f; hdr.mvp[15] = 1.0f;
+            hdr.mvp[12] = 2048.0f; hdr.mvp[13] = 2048.0f;
+
+            // CPU backend must decline GPU VU1 chunk
+            t.IsFalse(msae_gs::glTrySubmitGpuVu1ChunkFromVu1(&gs, hdr, rv),
+                      "CPU backend must fall back from GPU VU1 chunk");
+
+            auto glBackend = std::make_unique<GSGlBackend>();
+            GSGlBackend *glRaw = glBackend.get();
+            gs.setRasterBackend(std::move(glBackend));
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()));
+
+            // Unpaused debug history must fall back
+            gs.setDebugHistoryPaused(false);
+            msae_gs::glResetDirectVboStats(glRaw);
+            t.IsFalse(msae_gs::glTrySubmitGpuVu1ChunkFromVu1(&gs, hdr, rv),
+                      "unpaused GS debug history must fall back from GPU VU1 chunk");
+
+            // Async ring enqueue & drain test (initialize FRAME/XYOFFSET/SCISSOR/TEST first)
+            gs.setDebugHistoryPaused(true);
+            {
+                std::vector<uint8_t> initPkt(16u * 5u, 0u);
+                const uint64_t tagLo = 4ull | (1ull << 15u) | (1ull << 60u);
+                const uint64_t tagHi = 0x0Eull;
+                std::memcpy(initPkt.data(), &tagLo, 8u);
+                std::memcpy(initPkt.data() + 8u, &tagHi, 8u);
+                auto putAd = [&](size_t idx, uint8_t reg, uint64_t val)
+                {
+                    const size_t off = (1u + idx) * 16u;
+                    const uint64_t r64 = reg;
+                    std::memcpy(initPkt.data() + off, &val, 8u);
+                    std::memcpy(initPkt.data() + off + 8u, &r64, 8u);
+                };
+                putAd(0u, GS_REG_FRAME_1, (10ull << 16u));
+                putAd(1u, GS_REG_XYOFFSET_1, (2048ull << 4u) | ((2048ull << 4u) << 32u));
+                putAd(2u, GS_REG_SCISSOR_1, (0ull) | (639ull << 16u) | (0ull << 32u) | (447ull << 48u));
+                putAd(3u, GS_REG_TEST_1, (1ull << 16u) | (1ull << 17u));
+                gs.processGIFPacket(initPkt.data(), static_cast<uint32_t>(initPkt.size()));
+            }
+            msae_gs::glResetDirectVboStats(glRaw);
+            msae_gs::glSetDirectVboAsyncTestMode(glRaw, true);
+            const bool enqueued = msae_gs::glTrySubmitGpuVu1ChunkFromVu1(&gs, hdr, rv);
+            t.IsTrue(enqueued, "paused GL backend enqueues GPU VU1 chunk into async ring");
+            msae_gs::glDrainDirectVboAsyncTest(glRaw);
+            msae_gs::glSetDirectVboAsyncTestMode(glRaw, false);
+
+            msae_gs::DirectVboStats stats{};
+            msae_gs::glGetDirectVboStats(glRaw, stats);
+            t.Equals(stats.gpuVu1Submissions, static_cast<uint64_t>(1u), "gpuVu1Submissions counted");
+            t.Equals(stats.gpuVu1Vertices, static_cast<uint64_t>(3u), "gpuVu1Vertices counted");
+            t.Equals(stats.trianglesEmitted, static_cast<uint64_t>(1u), "fallback triangle emitted on headless GL");
+        });
     });
 }

@@ -53,6 +53,12 @@ set "MSAE_ANISO=16"
 REM Set to 0 to disable high-speed radial motion blur / ghosting
 set "MSAE_MOTION_BLUR=0"
 
+REM VU1 HLE, Direct VBO, and Card 5 native collision fast paths
+set "MSAE_VU1_HLE_KERNEL=1"
+set "MSAE_VU1_HLE_CARD2=1"
+set "MSAE_DIRECT_VBO=1"
+set "MSAE_DECOMP_COLLISION=1"
+
 REM Universal controller (SDL2 + XInput + Raylib fallback) and DualShock 2 rumble
 set "MSAE_RUMBLE=1"
 set "MSAE_RUMBLE_GAIN=1.0"
@@ -72,6 +78,7 @@ echo  Display     : %MSAE_WINDOW_MODE% (F11 cycles, Alt+Enter toggles)
 echo  Aspect      : 16:9 Hor+ Widescreen
 echo  Target FPS  : 120 FPS (MSAE_MAX_FPS=120, host pacer + 120 Hz VBlank)
 echo  Enhancements: FOV=1.1x, DrawDist=1.5x, Exposure=0.95, Bloom=0.95, Aniso=16x, MotionBlur=%MSAE_MOTION_BLUR%
+echo  Fast Paths  : VU1 HLE (A+B) + Direct VBO + Native Collision
 echo  Rumble      : Enabled (gain=1.0, deadzone=0.12)
 echo  Full Log    : %LOG_FILE%
 echo  Input Log   : %INPUT_LOG_FILE%
