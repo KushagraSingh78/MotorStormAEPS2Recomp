@@ -581,6 +581,21 @@ public partial class MainWindow : Window
                 UpdateNowButton.Visibility = Visibility.Collapsed;
                 PlayStatusMessage.Text = applyResult.Detail ?? "Update completed cleanly.";
                 PlayStatusMessage.Foreground = new SolidColorBrush(Color.FromRgb(0x86, 0xEF, 0xAC));
+
+                if (applyResult.LauncherRestartPending &&
+                    !string.IsNullOrWhiteSpace(applyResult.LauncherRestartScriptPath))
+                {
+                    PlayStatusMessage.Text = "Restarting launcher to apply launcher update…";
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = $"/c \"\"{applyResult.LauncherRestartScriptPath}\"\"",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WindowStyle = ProcessWindowStyle.Hidden
+                    });
+                    Application.Current.Shutdown();
+                }
             }
             else if (applyResult.BlockedByDirtyTree || applyResult.BlockedByRunningGame)
             {

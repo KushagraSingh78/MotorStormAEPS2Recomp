@@ -41,7 +41,9 @@ public sealed record UpdateApplyResult(
     string StatusSummary,
     string? Detail,
     string? NewBuiltSha,
-    TimeSpan Elapsed);
+    TimeSpan Elapsed,
+    bool LauncherRestartPending = false,
+    string? LauncherRestartScriptPath = null);
 
 public sealed class AutoUpdaterService
 {
@@ -636,16 +638,31 @@ public sealed class AutoUpdaterService
                 log($"[updater] Saved build_state.json -> {ShortSha(newHeadSha)} (Tier {(int)cls.Tier}).");
             }
 
-            progress.Report((100, "Update complete."));
+            // 8. If launcher source changed, rebuild & stage launcher self-update
+            bool launcherRestartPending = false;
+            string? launcherSwapScriptPath = null;
+            if (cls.LauncherChanged)
+            {
+                (launcherRestartPending, launcherSwapScriptPath) =
+                    await TryStageLauncherSelfUpdateAsync(repoRoot, progress, log, ct);
+            }
+
+            progress.Report((100, launcherRestartPending
+                ? "Update complete. Restarting launcher…"
+                : "Update complete."));
             return new UpdateApplyResult(
                 Succeeded: true,
                 Cancelled: false,
                 BlockedByDirtyTree: false,
                 BlockedByRunningGame: false,
                 StatusSummary: $"Up to date ({ShortSha(newHeadSha)})",
-                Detail: $"Updated via Tier {(int)cls.Tier} ({cls.TierDescription}) in {sw.Elapsed:mm\\:ss}.",
+                Detail: launcherRestartPending
+                    ? $"Updated via Tier {(int)cls.Tier} ({cls.TierDescription}) in {sw.Elapsed:mm\\:ss}. Restarting launcher to apply launcher update…"
+                    : $"Updated via Tier {(int)cls.Tier} ({cls.TierDescription}) in {sw.Elapsed:mm\\:ss}.",
                 NewBuiltSha: newHeadSha,
-                Elapsed: sw.Elapsed);
+                Elapsed: sw.Elapsed,
+                LauncherRestartPending: launcherRestartPending,
+                LauncherRestartScriptPath: launcherSwapScriptPath);
         }
         catch (OperationCanceledException)
         {
@@ -673,6 +690,91 @@ public sealed class AutoUpdaterService
                 NewBuiltSha: null,
                 Elapsed: sw.Elapsed);
         }
+    }
+
+    private static async Task<(bool Staged, string? SwapScriptPath)> TryStageLauncherSelfUpdateAsync(
+        string repoRoot,
+        IProgress<(double? Percent, string Status)> progress,
+        Action<string> log,
+        CancellationToken ct)
+    {
+        string launcherProj = Path.Combine(repoRoot, "launcher", "MotorStormLauncher.csproj");
+        if (!File.Exists(launcherProj))
+            return (false, null);
+
+        string? dotnetExe = FindDotnetExecutable();
+        if (string.IsNullOrWhiteSpace(dotnetExe))
+        {
+            log("[updater] [WARN] Launcher files changed, but dotnet SDK was not found; skipping launcher self-rebuild.");
+            return (false, null);
+        }
+
+        string? currentExePath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(currentExePath))
+            currentExePath = Path.Combine(AppContext.BaseDirectory, "MotorStormLauncher.exe");
+
+        if (!currentExePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            return (false, null);
+
+        string? currentExeDir = Path.GetDirectoryName(currentExePath);
+        if (string.IsNullOrWhiteSpace(currentExeDir))
+            return (false, null);
+
+        progress.Report((95, "Rebuilding launcher (dotnet publish)…"));
+        string stageDir = Path.Combine(Path.GetTempPath(), $"msae_launcher_update_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stageDir);
+
+        bool isSingleFile = !File.Exists(Path.Combine(currentExeDir, "MotorStormLauncher.dll"));
+        string publishArgs = isSingleFile
+            ? $"publish \"{launcherProj}\" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o \"{stageDir}\" --nologo"
+            : $"publish \"{launcherProj}\" -c Release -o \"{stageDir}\" --nologo";
+
+        log($"[updater] Launcher files changed; running: dotnet {publishArgs}");
+        int publishExit = await RunStreamingAsync(dotnetExe, publishArgs, repoRoot, log, ct);
+        string stagedExe = Path.Combine(stageDir, "MotorStormLauncher.exe");
+        if (publishExit != 0 || !File.Exists(stagedExe))
+        {
+            log($"[updater] [WARN] Launcher self-rebuild failed (exit {publishExit}); keeping existing launcher binary.");
+            try { Directory.Delete(stageDir, recursive: true); } catch { }
+            return (false, null);
+        }
+
+        string swapScriptPath = Path.Combine(Path.GetTempPath(), $"msae_launcher_swap_{Guid.NewGuid():N}.cmd");
+        int pid = Environment.ProcessId;
+        string script =
+            "@echo off\r\n" +
+            "setlocal\r\n" +
+            "for /L %%i in (1,1,30) do (\r\n" +
+            $"  tasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\n" +
+            "  if errorlevel 1 goto copy_files\r\n" +
+            "  ping 127.0.0.1 -n 2 >nul\r\n" +
+            ")\r\n" +
+            ":copy_files\r\n" +
+            $"xcopy /E /Y /I /Q \"{stageDir}\\*\" \"{currentExeDir}\\\" >nul\r\n" +
+            $"start \"\" \"{currentExePath}\"\r\n" +
+            $"rmdir /S /Q \"{stageDir}\" >nul 2>&1\r\n" +
+            "del /F /Q \"%~f0\" >nul 2>&1\r\n";
+
+        await File.WriteAllTextAsync(swapScriptPath, script, ct);
+        log($"[updater] Staged updated launcher in {stageDir}; swap script ready.");
+        return (true, swapScriptPath);
+    }
+
+    private static string? FindDotnetExecutable()
+    {
+        string? pathVar = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrWhiteSpace(pathVar))
+        {
+            foreach (string dir in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                string candidate = Path.Combine(dir, "dotnet.exe");
+                if (File.Exists(candidate))
+                    return candidate;
+            }
+        }
+
+        string defaultDotnet = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet", "dotnet.exe");
+        return File.Exists(defaultDotnet) ? defaultDotnet : null;
     }
 
     private static async Task EnsureGameClosedBeforeLinkAsync(

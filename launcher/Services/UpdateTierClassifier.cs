@@ -18,7 +18,8 @@ public sealed record UpdateClassificationResult(
     bool Ps2RecompCMakeChanged,
     bool Ps2RecompToolChanged,
     bool Ps2RuntimeOrIopChanged,
-    bool RecompTomlChanged)
+    bool RecompTomlChanged,
+    bool LauncherChanged = false)
 {
     public string TierDescription => Tier switch
     {
@@ -126,6 +127,7 @@ public static class UpdateTierClassifier
         bool ps2RecompToolChanged = false;
         bool ps2RuntimeOrIopChanged = false;
         bool recompTomlChanged = false;
+        bool launcherChanged = false;
 
         foreach (string raw in changedPaths)
         {
@@ -159,6 +161,12 @@ public static class UpdateTierClassifier
 
             if (string.Equals(normalized, "msae_recomp/recomp.toml", StringComparison.OrdinalIgnoreCase))
                 recompTomlChanged = true;
+
+            if (normalized.StartsWith("launcher/", StringComparison.OrdinalIgnoreCase) &&
+                !normalized.StartsWith("launcher/tests/", StringComparison.OrdinalIgnoreCase))
+            {
+                launcherChanged = true;
+            }
         }
 
         return new UpdateClassificationResult(
@@ -168,6 +176,7 @@ public static class UpdateTierClassifier
             Ps2RecompCMakeChanged: ps2RecompCMakeChanged,
             Ps2RecompToolChanged: ps2RecompToolChanged,
             Ps2RuntimeOrIopChanged: ps2RuntimeOrIopChanged,
-            RecompTomlChanged: recompTomlChanged);
+            RecompTomlChanged: recompTomlChanged,
+            LauncherChanged: launcherChanged);
     }
 }

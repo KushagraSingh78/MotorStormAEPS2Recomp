@@ -179,4 +179,23 @@ public sealed class UpdateTierClassifierTests
                 Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Test]
+    public void ClassifyChanges_TracksLauncherChangedFlag()
+    {
+        UpdateClassificationResult launcherSource = UpdateTierClassifier.ClassifyChanges([
+            "launcher/Models/LauncherConfig.cs",
+            "launcher/MainWindow.xaml.cs"
+        ]);
+        Assert.That(launcherSource.Tier, Is.EqualTo(UpdateTier.Tier0NoRebuild));
+        Assert.That(launcherSource.LauncherChanged, Is.True);
+
+        UpdateClassificationResult docsAndTestsOnly = UpdateTierClassifier.ClassifyChanges([
+            "launcher/README.md",
+            "launcher/tests/MotorStormLauncher.Tests/UpdateTierClassifierTests.cs",
+            "msae_recomp/src/runtime/main.cpp"
+        ]);
+        Assert.That(docsAndTestsOnly.Tier, Is.EqualTo(UpdateTier.Tier1GameRuntime));
+        Assert.That(docsAndTestsOnly.LauncherChanged, Is.False);
+    }
 }
