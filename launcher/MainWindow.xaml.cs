@@ -20,6 +20,7 @@ public partial class MainWindow : Window
     private readonly BuildPipelineService _buildService = new();
     private readonly AutoUpdaterService _updaterService = new();
     private readonly SaveManagerService _saveManager = SaveManagerService.CreateDefault();
+    private readonly TexturePackService _texturePackService = TexturePackService.CreateDefault();
 
     private readonly StringBuilder _logBuffer = new();
     private readonly object _logLock = new();
@@ -38,6 +39,7 @@ public partial class MainWindow : Window
     private bool _isBuilding;
     private bool _isCheckingUpdates;
     private bool _isUpdating;
+    private bool _isDumpingTextures;
     private bool _isIsoValid;
 
     private CancellationTokenSource? _buildCts;
@@ -116,6 +118,7 @@ public partial class MainWindow : Window
         PlayView.Visibility = Visibility.Visible;
         ApplyConfigToUi();
         RefreshSavesList();
+        RefreshTexturesUi();
         RefreshPlayButtonsState();
     }
 
@@ -141,6 +144,7 @@ public partial class MainWindow : Window
 
             GfxEnhanceToggle.IsChecked = _config.GfxEnhance;
             HqReflectionsToggle.IsChecked = _config.HqReflections;
+            TextureReplacementsToggle.IsChecked = _config.TextureReplacementsEnabled;
             AsyncVif1Toggle.IsChecked = _config.AsyncVif1;
             RumbleToggle.IsChecked = _config.Rumble;
             ShowFpsToggle.IsChecked = _config.ShowFpsMeter;
@@ -235,6 +239,7 @@ public partial class MainWindow : Window
 
         _config.GfxEnhance = GfxEnhanceToggle.IsChecked == true;
         _config.HqReflections = HqReflectionsToggle.IsChecked == true;
+        _config.TextureReplacementsEnabled = TextureReplacementsToggle.IsChecked == true;
         _config.AsyncVif1 = AsyncVif1Toggle.IsChecked == true;
         _config.Rumble = RumbleToggle.IsChecked == true;
         _config.ShowFpsMeter = ShowFpsToggle.IsChecked == true;
@@ -698,6 +703,7 @@ public partial class MainWindow : Window
             RebuildSetupButton.IsEnabled = false;
             InstallStatusBadgeText.Text = "UPDATING";
             UpdateSaveActionButtonsState();
+            UpdateTextureActionButtonsState();
             return;
         }
 
@@ -708,6 +714,7 @@ public partial class MainWindow : Window
             RebuildSetupButton.IsEnabled = false;
             InstallStatusBadgeText.Text = "GAME RUNNING";
             UpdateSaveActionButtonsState();
+            UpdateTextureActionButtonsState();
             return;
         }
 
@@ -831,6 +838,7 @@ public partial class MainWindow : Window
             _runningGameProcess?.Dispose();
             _runningGameProcess = null;
             RefreshSavesList();
+        RefreshTexturesUi();
             RefreshPlayButtonsState();
         }
     }
@@ -894,6 +902,192 @@ public partial class MainWindow : Window
         SaveStatusMessage.Visibility = string.IsNullOrWhiteSpace(message)
             ? Visibility.Collapsed
             : Visibility.Visible;
+    }
+
+    private void RefreshTexturesUi()
+    {
+        _texturePackService.EnsureDirectories();
+        int dumpCount = _texturePackService.CountDumpPngs();
+        int repCount = _texturePackService.CountReplacementPngs();
+        TexturesSummaryText.Text =
+            $"Dump: {dumpCount} PNG{(dumpCount == 1 ? "" : "s")}  •  Replacements: {repCount} PNG{(repCount == 1 ? "" : "s")}";
+        TexturesDirPathText.Text = _texturePackService.TexturesRootDir;
+
+        var packs = _texturePackService.DetectZipPacks();
+        DetectedTexturePacksListBox.ItemsSource = packs;
+        TexturePacksEmptyText.Visibility = packs.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (DetectedTexturePacksListBox.SelectedItem is null && packs.Count > 0)
+            DetectedTexturePacksListBox.SelectedIndex = 0;
+
+        UpdateTextureActionButtonsState();
+    }
+
+    private void UpdateTextureActionButtonsState()
+    {
+        bool isGameRunning = IsAnyGameInstanceRunning();
+        bool busy = _isDumpingTextures || isGameRunning;
+        bool hasPackSelection = DetectedTexturePacksListBox.SelectedItem is DetectedTexturePackInfo;
+        bool hasReplacements = _texturePackService.CountReplacementPngs() > 0;
+
+        DumpTexturesButton.IsEnabled = !busy;
+        InstallTexturePackZipButton.IsEnabled = !busy;
+        InstallDetectedPackButton.IsEnabled = !busy && hasPackSelection;
+        ClearReplacementsButton.IsEnabled = !busy && hasReplacements;
+        RefreshTexturesButton.IsEnabled = !_isDumpingTextures;
+        TextureReplacementsToggle.IsEnabled = !isGameRunning;
+    }
+
+    private void SetTextureStatus(string message, bool isError = false, bool isWarning = false)
+    {
+        TextureStatusMessage.Text = message;
+        TextureStatusMessage.Foreground = isError
+            ? new SolidColorBrush(Color.FromRgb(0xFD, 0xA4, 0xAF))
+            : isWarning
+                ? new SolidColorBrush(Color.FromRgb(0xFD, 0xBA, 0x74))
+                : new SolidColorBrush(Color.FromRgb(0x86, 0xEF, 0xAC));
+        TextureStatusMessage.Visibility = string.IsNullOrWhiteSpace(message)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+    }
+
+    private void DetectedTexturePacksListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        UpdateTextureActionButtonsState();
+    }
+
+    private void RefreshTexturesButton_Click(object sender, RoutedEventArgs e)
+    {
+        RefreshTexturesUi();
+        SetTextureStatus("Refreshed texture dump, replacements, and detected packs.");
+    }
+
+    private void OpenDumpFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        _texturePackService.EnsureDirectories();
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = _texturePackService.DumpDir,
+            UseShellExecute = true
+        });
+    }
+
+    private void OpenReplacementFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        _texturePackService.EnsureDirectories();
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = _texturePackService.ReplacementDir,
+            UseShellExecute = true
+        });
+    }
+
+    private async void DumpTexturesButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isDumpingTextures)
+            return;
+        if (IsAnyGameInstanceRunning())
+        {
+            SetTextureStatus("Close MotorStorm: Arctic Edge before dumping textures.", isWarning: true);
+            return;
+        }
+
+        string? exePath = WorkspaceLocator.ResolvePlayableExePath();
+        string? gameDataDir = WorkspaceLocator.ResolvePlayableGameDataDir();
+        if (string.IsNullOrEmpty(exePath) || string.IsNullOrEmpty(gameDataDir))
+        {
+            SetTextureStatus("Game executable or game_data (FE.PAK / MAIN.PAK) not found.", isError: true);
+            return;
+        }
+
+        _isDumpingTextures = true;
+        TextureDumpProgressBar.Visibility = Visibility.Visible;
+        TextureDumpProgressBar.Value = 0;
+        UpdateTextureActionButtonsState();
+        SetTextureStatus("Starting automatic offline PAK texture dump...", isWarning: true);
+
+        var progress = new Progress<TextureDumpProgress>(p =>
+        {
+            if (p.Total > 0)
+                TextureDumpProgressBar.Value = Math.Clamp(p.Processed * 100.0 / p.Total, 0.0, 100.0);
+            SetTextureStatus(p.Message, isWarning: true);
+        });
+
+        try
+        {
+            TexturePackResult result = await _texturePackService.DumpAllTexturesAsync(exePath, gameDataDir, progress);
+            RefreshTexturesUi();
+            SetTextureStatus(result.Message, isError: !result.Succeeded);
+        }
+        finally
+        {
+            _isDumpingTextures = false;
+            TextureDumpProgressBar.Visibility = Visibility.Collapsed;
+            UpdateTextureActionButtonsState();
+        }
+    }
+
+    private void InstallTexturePackZipButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (IsAnyGameInstanceRunning())
+        {
+            SetTextureStatus("Close MotorStorm: Arctic Edge before installing texture packs.", isWarning: true);
+            return;
+        }
+
+        _texturePackService.EnsureDirectories();
+        var dialog = new OpenFileDialog
+        {
+            Title = "Install Texture Pack (.zip)",
+            Filter = "Texture Pack Archives (*.zip)|*.zip",
+            InitialDirectory = _texturePackService.TexturesRootDir,
+            CheckFileExists = true
+        };
+
+        if (dialog.ShowDialog(this) != true)
+            return;
+
+        TexturePackResult result = _texturePackService.InstallTexturePackZip(dialog.FileName);
+        RefreshTexturesUi();
+        SetTextureStatus(result.Message, isError: !result.Succeeded);
+    }
+
+    private void InstallDetectedPackButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (IsAnyGameInstanceRunning())
+        {
+            SetTextureStatus("Close MotorStorm: Arctic Edge before installing texture packs.", isWarning: true);
+            return;
+        }
+
+        if (DetectedTexturePacksListBox.SelectedItem is not DetectedTexturePackInfo pack)
+            return;
+
+        TexturePackResult result = _texturePackService.InstallTexturePackZip(pack.ZipPath);
+        RefreshTexturesUi();
+        SetTextureStatus(result.Message, isError: !result.Succeeded);
+    }
+
+    private void ClearReplacementsButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (IsAnyGameInstanceRunning())
+        {
+            SetTextureStatus("Close MotorStorm: Arctic Edge before clearing replacements.", isWarning: true);
+            return;
+        }
+
+        MessageBoxResult confirm = MessageBox.Show(
+            this,
+            "Delete all PNG files from Textures/replacement?\n\nYour original dumped textures in Textures/dump will not be affected.",
+            "Confirm Clear Replacements",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+
+        if (confirm != MessageBoxResult.Yes)
+            return;
+
+        TexturePackResult result = _texturePackService.ClearReplacements();
+        RefreshTexturesUi();
+        SetTextureStatus(result.Message, isError: !result.Succeeded);
     }
 
     private void SaveSlotsListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -977,6 +1171,7 @@ public partial class MainWindow : Window
 
         SaveOperationResult result = _saveManager.ImportSaveArchive(dialog.FileName, backupExisting: true);
         RefreshSavesList();
+        RefreshTexturesUi();
         SetSaveStatus(result.Message, isError: !result.Succeeded);
     }
 
@@ -998,6 +1193,7 @@ public partial class MainWindow : Window
 
         SaveOperationResult result = _saveManager.ImportSaveFolder(dialog.FolderName, backupExisting: true);
         RefreshSavesList();
+        RefreshTexturesUi();
         SetSaveStatus(result.Message, isError: !result.Succeeded);
     }
 
@@ -1031,6 +1227,7 @@ public partial class MainWindow : Window
 
         SaveOperationResult result = _saveManager.RestoreBackup(dialog.FileName);
         RefreshSavesList();
+        RefreshTexturesUi();
         SetSaveStatus(result.Message, isError: !result.Succeeded);
     }
 
@@ -1058,6 +1255,7 @@ public partial class MainWindow : Window
 
         SaveOperationResult result = _saveManager.DeleteSave(slot.FolderName, backupBeforeDelete: true);
         RefreshSavesList();
+        RefreshTexturesUi();
         SetSaveStatus(result.Message, isError: !result.Succeeded);
     }
 

@@ -40,6 +40,7 @@ public sealed class LauncherConfig
     public int AnisoLevel { get; set; } = 16;
     public bool GfxEnhance { get; set; } = true;
     public bool HqReflections { get; set; } = true;
+    public bool TextureReplacementsEnabled { get; set; } = true;
     public bool AsyncVif1 { get; set; } = true;
     public bool Rumble { get; set; } = true;
     public bool ShowFpsMeter { get; set; } = false;
@@ -64,6 +65,7 @@ public sealed class LauncherConfig
         AnisoLevel = 16,
         GfxEnhance = true,
         HqReflections = true,
+        TextureReplacementsEnabled = true,
         AsyncVif1 = true,
         Rumble = true,
         ShowFpsMeter = false,
@@ -155,6 +157,13 @@ public sealed class LauncherConfig
             ? mcDirPath
             : WorkspaceLocator.ResolveMc0Dir();
         env["MSAE_MC_DIR"] = resolvedMcDir;
+
+        // Texture replacements (Textures/replacement)
+        env["MSAE_TEX_REPLACE"] = TextureReplacementsEnabled ? "1" : "0";
+        if (TextureReplacementsEnabled)
+            env["MSAE_TEX_REPLACE_DIR"] = WorkspaceLocator.ResolveTexturesReplacementDir();
+        else
+            env.Remove("MSAE_TEX_REPLACE_DIR");
 
         // Graphics & display pacing
         env["MSAE_GS_BACKEND"] = GsBackend;

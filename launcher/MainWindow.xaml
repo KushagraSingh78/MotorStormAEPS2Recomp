@@ -827,6 +827,134 @@
                                         </StackPanel>
                                     </Border>
 
+                                    <!-- Textures (Dump & Replacements) Card -->
+                                    <Border Background="{StaticResource GlassPanelBrush}"
+                                            BorderBrush="#337DD3FC"
+                                            BorderThickness="1"
+                                            CornerRadius="8"
+                                            Padding="16,14"
+                                            Margin="0,0,0,12">
+                                        <StackPanel>
+                                            <Grid Margin="0,0,0,6">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0"
+                                                           Text="TEXTURES (DUMP &amp; REPLACEMENTS)"
+                                                           Style="{StaticResource SectionLabelStyle}"
+                                                           Margin="0"
+                                                           VerticalAlignment="Center" />
+                                                <CheckBox x:Name="TextureReplacementsToggle"
+                                                          Grid.Column="1"
+                                                          Content="Enable Replacements"
+                                                          Style="{StaticResource ArcticCheckBoxStyle}"
+                                                          Margin="0,0,10,0"
+                                                          VerticalAlignment="Center"
+                                                          Checked="SettingControl_Changed"
+                                                          Unchecked="SettingControl_Changed" />
+                                                <Button x:Name="RefreshTexturesButton"
+                                                        Grid.Column="2"
+                                                        Content="Refresh"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Click="RefreshTexturesButton_Click" />
+                                            </Grid>
+
+                                            <TextBlock x:Name="TexturesSummaryText"
+                                                       Text="Dump: 0 PNGs  •  Replacements: 0 PNGs"
+                                                       FontFamily="{StaticResource MonoFont}"
+                                                       FontSize="10.5"
+                                                       Foreground="{StaticResource IceLightBrush}"
+                                                       Margin="0,0,0,4" />
+
+                                            <TextBlock x:Name="TexturesDirPathText"
+                                                       Text=""
+                                                       FontFamily="{StaticResource MonoFont}"
+                                                       FontSize="10.5"
+                                                       Foreground="{StaticResource MutedIceBrush}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       Margin="0,0,0,8" />
+
+                                            <ProgressBar x:Name="TextureDumpProgressBar"
+                                                         Height="6"
+                                                         Minimum="0"
+                                                         Maximum="100"
+                                                         Value="0"
+                                                         Margin="0,0,0,8"
+                                                         Visibility="Collapsed" />
+
+                                            <Grid MinHeight="64" MaxHeight="110" Margin="0,0,0,10">
+                                                <ListBox x:Name="DetectedTexturePacksListBox"
+                                                         Style="{StaticResource ArcticListBoxStyle}"
+                                                         SelectionMode="Single"
+                                                         SelectionChanged="DetectedTexturePacksListBox_SelectionChanged">
+                                                    <ListBox.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding SummaryLine}"
+                                                                       FontSize="11.5"
+                                                                       Foreground="{StaticResource IceWhiteBrush}"
+                                                                       TextTrimming="CharacterEllipsis" />
+                                                        </DataTemplate>
+                                                    </ListBox.ItemTemplate>
+                                                </ListBox>
+
+                                                <TextBlock x:Name="TexturePacksEmptyText"
+                                                           Text="No .zip texture packs detected in Textures/. Drop a pack containing replacements/*.png or click Install Pack (.zip)."
+                                                           FontSize="11"
+                                                           Foreground="{StaticResource MutedIceBrush}"
+                                                           HorizontalAlignment="Center"
+                                                           VerticalAlignment="Center"
+                                                           TextAlignment="Center"
+                                                           TextWrapping="Wrap"
+                                                           Margin="12"
+                                                           IsHitTestVisible="False"
+                                                           Visibility="Collapsed" />
+                                            </Grid>
+
+                                            <WrapPanel Orientation="Horizontal">
+                                                <Button x:Name="DumpTexturesButton"
+                                                        Content="Dump All Textures"
+                                                        Style="{StaticResource CompactAmberButtonStyle}"
+                                                        Margin="0,0,6,6"
+                                                        Click="DumpTexturesButton_Click" />
+                                                <Button x:Name="InstallTexturePackZipButton"
+                                                        Content="Install Pack (.zip)"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Margin="0,0,6,6"
+                                                        Click="InstallTexturePackZipButton_Click" />
+                                                <Button x:Name="InstallDetectedPackButton"
+                                                        Content="Install Detected"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Margin="0,0,6,6"
+                                                        Click="InstallDetectedPackButton_Click" />
+                                                <Button x:Name="OpenDumpFolderButton"
+                                                        Content="Open Dump"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Margin="0,0,6,6"
+                                                        Click="OpenDumpFolderButton_Click" />
+                                                <Button x:Name="OpenReplacementFolderButton"
+                                                        Content="Open Replacement"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Margin="0,0,6,6"
+                                                        Click="OpenReplacementFolderButton_Click" />
+                                                <Button x:Name="ClearReplacementsButton"
+                                                        Content="Clear Replacements"
+                                                        Style="{StaticResource CompactDangerButtonStyle}"
+                                                        Margin="0,0,0,6"
+                                                        Click="ClearReplacementsButton_Click" />
+                                            </WrapPanel>
+
+                                            <TextBlock x:Name="TextureStatusMessage"
+                                                       Text=""
+                                                       FontSize="11.5"
+                                                       Foreground="{StaticResource MutedIceBrush}"
+                                                       TextWrapping="Wrap"
+                                                       Margin="0,2,0,0"
+                                                       Visibility="Collapsed" />
+                                        </StackPanel>
+                                    </Border>
+
                                     <!-- ISO Image Card -->
                                     <Border Background="{StaticResource GlassPanelBrush}"
                                             BorderBrush="#337DD3FC"

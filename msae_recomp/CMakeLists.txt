@@ -193,6 +193,7 @@ add_executable(msae_recomp ${MSAE_RUNTIME_SOURCES} ${MSAE_DECOMP_SOURCES})
 
 target_include_directories(msae_recomp PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp"
+    "${PS2X_BUILD_DIR}/_deps/raylib-src/src"
 )
 
 target_link_libraries(msae_recomp PRIVATE

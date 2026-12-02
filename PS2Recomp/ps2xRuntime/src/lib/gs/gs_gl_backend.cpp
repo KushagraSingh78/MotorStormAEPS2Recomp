@@ -1,5 +1,6 @@
 #include "runtime/gs/gs_gl_backend.h"
 #include "runtime/gs/gs_shadow_bridge.h"
+#include "runtime/gs/gs_tex_replace.h"
 #include "gs_gl_postprocess.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_common.h"
@@ -11,6 +12,8 @@
 #include "external/glad.h"
 #include "ps2_tracy.h"
 
+#include <raylib.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -21,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -887,8 +891,17 @@ vec4 sampleGsTexture()
 {
     if (uHwSample != 0)
     {
-        float q = (abs(vSTQ.z) > 1.0e-8) ? vSTQ.z : 1.0;
-        return texture(uTexColor, vSTQ.xy / q);
+        vec2 uv;
+        if (uFst != 0)
+        {
+            uv = vSTQ.xy / max(vec2(uTexSize), vec2(1.0));
+        }
+        else
+        {
+            float q = (abs(vSTQ.z) > 1.0e-8) ? vSTQ.z : 1.0;
+            uv = vSTQ.xy / q;
+        }
+        return texture(uTexColor, uv);
     }
 
     vec2 tc;
@@ -1302,8 +1315,17 @@ vec4 sampleGsTexture()
 {
     if (uHwSample != 0)
     {
-        float q = (abs(vSTQ.z) > 1.0e-8) ? vSTQ.z : 1.0;
-        return texture(uTexColor, vSTQ.xy / q);
+        vec2 uv;
+        if (uFst != 0)
+        {
+            uv = vSTQ.xy / max(vec2(uTexSize), vec2(1.0));
+        }
+        else
+        {
+            float q = (abs(vSTQ.z) > 1.0e-8) ? vSTQ.z : 1.0;
+            uv = vSTQ.xy / q;
+        }
+        return texture(uTexColor, uv);
     }
 
     vec2 tc;
@@ -2169,6 +2191,52 @@ struct GSGlBackend::Impl
     float maxGpuAniso = 1.0f;
     bool hwTexCacheEnabled = false;
     bool asyncReadbackEnabled = false;
+    bool texReplaceEnabled = false;
+    std::unordered_map<uint64_t, std::string> texReplacementPaths;
+    uint32_t texReplaceLoadedCount = 0u;
+
+    void initTextureReplacements(bool enabled)
+    {
+        texReplacementPaths.clear();
+        texReplaceLoadedCount = 0u;
+
+        const char *dirEnv = std::getenv("MSAE_TEX_REPLACE_DIR");
+        const bool hasDir = (dirEnv && dirEnv[0] != '\0');
+        texReplaceEnabled = enabled && hasDir;
+        if (!texReplaceEnabled)
+            return;
+
+        std::error_code ec;
+        const std::filesystem::path baseDir(dirEnv);
+        if (!std::filesystem::exists(baseDir, ec) || !std::filesystem::is_directory(baseDir, ec))
+            return;
+
+        auto scanDir = [&](const std::filesystem::path &dir)
+        {
+            if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec))
+                return;
+            for (const auto &entry : std::filesystem::recursive_directory_iterator(dir, ec))
+            {
+                if (ec || !entry.is_regular_file(ec))
+                    continue;
+                std::string ext = entry.path().extension().string();
+                for (char &c : ext)
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (ext != ".png")
+                    continue;
+                uint64_t texHash = 0ull;
+                if (gs_tex_replace::parseReplacementTexHash(entry.path().stem().string(), texHash))
+                    texReplacementPaths[texHash] = entry.path().string();
+            }
+        };
+
+        scanDir(baseDir);
+        if (!texReplacementPaths.empty())
+        {
+            std::fprintf(stderr, "[gs_gl] texReplace: indexed %zu replacement texture(s) from %s\n",
+                         texReplacementPaths.size(), dirEnv);
+        }
+    }
 
     GLint pLocCrt1 = -1;
     GLint pLocCrt2 = -1;
@@ -4543,6 +4611,7 @@ struct GSGlBackend::Impl
             std::fprintf(stderr, "[gs_gl] aniso=%dx\n", anisoLevel);
         if (hwTexCacheEnabled)
             std::fprintf(stderr, "[gs_gl] hwTexCache=on (maxAniso=%.0fx)\n", maxGpuAniso);
+        initTextureReplacements(parseBoolEnvLocal("MSAE_TEX_REPLACE", true));
         if (asyncReadbackEnabled)
             std::fprintf(stderr, "[gs_gl] asyncReadback=on\n");
         if (msae_perf::enabled())
@@ -5604,17 +5673,65 @@ struct GSGlBackend::Impl
             hostRgbaTexIndex.emplace(key, resolvedSlotIdx);
         }
 
+        const uint32_t *uploadPixels = dst;
+        uint32_t uploadW = w;
+        uint32_t uploadH = h;
+        bool replaced = false;
+        Image replImg{};
+        if (!texReplacementPaths.empty())
+        {
+            const uint64_t contentHash = gs_tex_replace::hashPs2RgbaPixels(w, h, dst);
+            auto repIt = texReplacementPaths.find(contentHash);
+            if (repIt != texReplacementPaths.end())
+            {
+                replImg = LoadImage(repIt->second.c_str());
+                if (replImg.data != nullptr && replImg.width > 0 && replImg.height > 0)
+                {
+                    ImageFormat(&replImg, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+                    uint8_t *rgbaBytes = static_cast<uint8_t *>(replImg.data);
+                    const size_t pxCount = static_cast<size_t>(replImg.width) * static_cast<size_t>(replImg.height);
+                    for (size_t i = 0u; i < pxCount; ++i)
+                        rgbaBytes[i * 4u + 3u] = gs_tex_replace::pngAlphaToPs2Alpha(rgbaBytes[i * 4u + 3u]);
+                    uploadPixels = static_cast<const uint32_t *>(replImg.data);
+                    uploadW = static_cast<uint32_t>(replImg.width);
+                    uploadH = static_cast<uint32_t>(replImg.height);
+                    replaced = true;
+                    ++texReplaceLoadedCount;
+                    if (texReplaceLoadedCount <= 8u)
+                    {
+                        std::fprintf(stderr, "[gs_gl] texReplace: loaded %s (%ux%u -> %ux%u)\n",
+                                     repIt->second.c_str(), w, h, uploadW, uploadH);
+                    }
+                }
+                else if (replImg.data != nullptr)
+                {
+                    UnloadImage(replImg);
+                    replImg.data = nullptr;
+                }
+            }
+        }
+
         glBindTexture(GL_TEXTURE_2D, tex);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, dst);
-        glGenerateMipmap(GL_TEXTURE_2D);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(uploadW), static_cast<GLsizei>(uploadH), 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, uploadPixels);
+        if (replaced)
+            UnloadImage(replImg);
+        if (replaced || k.linearFilter != 0)
+        {
+            glGenerateMipmap(GL_TEXTURE_2D);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            if (anisoLevel > 1)
+                glTexParameterf(GL_TEXTURE_2D, kGlTextureMaxAnisotropyExt, static_cast<float>(anisoLevel));
+        }
+        else
+        {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        }
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (wrapS == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (wrapT == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
-        if (anisoLevel > 1)
-            glTexParameterf(GL_TEXTURE_2D, kGlTextureMaxAnisotropyExt, static_cast<float>(anisoLevel));
         ++dgTexUploadCalls;
         fillL1(static_cast<uint32_t>(resolvedSlotIdx), tex);
         return tex;
@@ -6249,7 +6366,9 @@ struct GSGlBackend::Impl
         {
             const uint32_t wrapS = static_cast<uint32_t>(k.clamp & 0x3u);
             const uint32_t wrapT = static_cast<uint32_t>((k.clamp >> 2u) & 0x3u);
-            if (hwTexCacheEnabled && k.fst == 0 && k.linearFilter != 0 && wrapS <= 1u && wrapT <= 1u)
+            const bool allowHwSample = (hwTexCacheEnabled && k.fst == 0 && k.linearFilter != 0) ||
+                                       !texReplacementPaths.empty();
+            if (allowHwSample && wrapS <= 1u && wrapT <= 1u)
             {
                 const GLuint hwTex = GetOrUploadHwRgbaTexture(k);
                 if (hwTex != 0u)

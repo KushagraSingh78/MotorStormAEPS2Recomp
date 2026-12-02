@@ -84,6 +84,40 @@ public static class WorkspaceLocator
 
     public static string ResolveSaveBackupsDir() => Path.Combine(ResolveSavesRootDir(), "backups");
 
+    public static string ResolveTexturesRootDir()
+    {
+        if (File.Exists(LocalExePath))
+            return Path.Combine(LauncherDir, "Textures");
+
+        return Path.Combine(FindRepoRoot() ?? LauncherDir, "Textures");
+    }
+
+    public static string ResolveTexturesDumpDir() => Path.Combine(ResolveTexturesRootDir(), "dump");
+
+    public static string ResolveTexturesReplacementDir() => Path.Combine(ResolveTexturesRootDir(), "replacement");
+
+    public static string? ResolvePlayableGameDataDir()
+    {
+        if (File.Exists(Path.Combine(LocalGameDataDir, "FE.PAK")) ||
+            File.Exists(Path.Combine(LocalGameDataDir, "MAIN.PAK")))
+        {
+            return LocalGameDataDir;
+        }
+
+        string? repoRoot = FindRepoRoot();
+        if (!string.IsNullOrEmpty(repoRoot))
+        {
+            string repoGameData = Path.Combine(repoRoot, "game_data");
+            if (File.Exists(Path.Combine(repoGameData, "FE.PAK")) ||
+                File.Exists(Path.Combine(repoGameData, "MAIN.PAK")))
+            {
+                return repoGameData;
+            }
+        }
+
+        return null;
+    }
+
     public static bool IsInstalled() =>
         !string.IsNullOrEmpty(ResolvePlayableExePath()) && !string.IsNullOrEmpty(ResolvePlayableElfPath());
 

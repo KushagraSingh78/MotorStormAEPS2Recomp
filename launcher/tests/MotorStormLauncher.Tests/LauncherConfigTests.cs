@@ -65,5 +65,23 @@ public sealed class LauncherConfigTests
             "{\"fpsCap\":\"60\",\"resScale\":2}", JsonOpts);
         Assert.That(legacy, Is.Not.Null);
         Assert.That(legacy!.HqReflections, Is.True);
+        Assert.That(legacy.TextureReplacementsEnabled, Is.True);
+    }
+
+    [Test]
+    public void ApplyEnvironmentVariables_SetsTextureReplacementVars()
+    {
+        LauncherConfig cfg = LauncherConfig.CreateDefaults();
+        var env = new Dictionary<string, string?>();
+
+        cfg.TextureReplacementsEnabled = true;
+        cfg.ApplyEnvironmentVariables(env);
+        Assert.That(env["MSAE_TEX_REPLACE"], Is.EqualTo("1"));
+        Assert.That(env.ContainsKey("MSAE_TEX_REPLACE_DIR"), Is.True);
+
+        cfg.TextureReplacementsEnabled = false;
+        cfg.ApplyEnvironmentVariables(env);
+        Assert.That(env["MSAE_TEX_REPLACE"], Is.EqualTo("0"));
+        Assert.That(env.ContainsKey("MSAE_TEX_REPLACE_DIR"), Is.False);
     }
 }

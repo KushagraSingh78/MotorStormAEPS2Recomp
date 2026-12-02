@@ -15,6 +15,7 @@
 
 #include "app_info.h"
 #include "host_heap.h"
+#include "texture_dumper.h"
 #include "decomp/msae_decomp_common.h"
 #include "decomp/msae_decomp_init.h"
 
@@ -2007,6 +2008,16 @@ void joinEeSampler();
 
 int main(int argc, char *argv[])
 {
+    if (argc >= 2 && argv[1] && std::strcmp(argv[1], "--dump-textures") == 0)
+    {
+        if (argc < 4 || !argv[2] || !argv[3])
+        {
+            std::cerr << "Usage: msae_recomp --dump-textures <game_data_dir> <out_dir>" << std::endl;
+            return 2;
+        }
+        return msaeDumpAllTexturesFromPaks(std::filesystem::path(argv[2]), std::filesystem::path(argv[3]));
+    }
+
     installTerminateLogger();
 
     try
