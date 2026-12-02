@@ -1563,5 +1563,90 @@ void register_ps2_runtime_kernel_tests()
                      kExpectedHandler,
                      "GetEntryAddress should read and return the handler address from the table");
         });
+
+        tc.Run("EeScheduler::runNestedCall handles blocking WaitSema, cooperative yield, and cross-thread nesting guard", [](TestCase &t)
+        {
+            TestEnv env;
+            static int s_semaId = -1;
+            static bool s_nestedDone = false;
+            static bool s_peerSawOtherNest = false;
+            static int s_calleeEntries = 0;
+
+            s_semaId = -1;
+            s_nestedDone = false;
+            s_peerSawOtherNest = false;
+            s_calleeEntries = 0;
+
+            constexpr uint32_t kMainPc = 0x00308000u;
+            constexpr uint32_t kCalleePc = 0x00308100u;
+            constexpr uint32_t kCalleeResumePc = 0x00308104u;
+            constexpr uint32_t kPeerPc = 0x00308200u;
+
+            env.runtime.registerFunction(kCalleePc, [](uint8_t *, R5900Context *ctx, PS2Runtime *rt)
+            {
+                ++s_calleeEntries;
+                if (s_semaId >= 0)
+                {
+                    const int sema = s_semaId;
+                    s_semaId = -1;
+                    ctx->pc = kCalleeResumePc;
+                    rt->eeScheduler().waitSemaphore(sema);
+                    return;
+                }
+                setReturnU32(ctx, 0x13572468u);
+                ctx->pc = ::getRegU32(ctx, 31);
+            });
+
+            env.runtime.registerFunction(kCalleeResumePc, [](uint8_t *, R5900Context *ctx, PS2Runtime *)
+            {
+                // Verify WaitSema returned semaId (1) in $v0, then return our sentinel value.
+                const uint32_t waitRet = ::getRegU32(ctx, 2);
+                setReturnU32(ctx, (waitRet == 1u) ? 0x13572468u : 0xBAD00000u);
+                ctx->pc = ::getRegU32(ctx, 31);
+            });
+
+            env.runtime.registerFunction(kPeerPc, [](uint8_t *, R5900Context *, PS2Runtime *rt)
+            {
+                s_peerSawOtherNest = rt->eeScheduler().isNestedOnOtherThread();
+                rt->eeScheduler().signalSemaphore(1, false);
+                rt->eeScheduler().transferIfRequested(false);
+                rt->eeScheduler().exitCurrent(false);
+            });
+
+            env.runtime.registerFunction(kMainPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *rt)
+            {
+                R5900Context sub = *ctx;
+                auto fn = rt->lookupFunction(kCalleePc);
+                const bool ok = rt->eeScheduler().runNestedCall(fn, kCalleePc, sub);
+                rt->eeScheduler().pollCooperativeYield();
+                s_nestedDone = ok && (::getRegU32(&sub, 2) == 0x13572468u);
+                ctx->pc = 0u;
+                rt->eeScheduler().requestStop();
+            });
+
+            R5900Context mainCtx{};
+            mainCtx.pc = kMainPc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainCtx);
+            int oldPrio = 0;
+            env.runtime.eeScheduler().changePriority(EeScheduler::kMainThreadId, 16, false, oldPrio);
+            s_semaId = env.runtime.eeScheduler().createSemaphore(0, 1, 0u, 0u);
+            t.Equals(s_semaId, 1, "created semaphore id should be 1");
+
+            EeThreadCreateParams peer{};
+            peer.entry = kPeerPc;
+            peer.stack = 0x01E80000u;
+            peer.stackSize = 0x10000u;
+            peer.priority = 32;
+            const int peerId = env.runtime.eeScheduler().createThread(peer);
+            t.IsTrue(peerId > 0, "peer thread should be created");
+            env.runtime.eeScheduler().startThread(peerId, 0u, mainCtx, false);
+
+            env.runtime.eeScheduler().run();
+
+            t.IsTrue(s_nestedDone, "runNestedCall should resume after WaitSema and propagate $v0");
+            t.IsTrue(s_peerSawOtherNest, "peer thread should observe isNestedOnOtherThread() == true while main is nested");
+            t.Equals(s_calleeEntries, 1, "nested callee should execute exactly once without re-entry on wakeup");
+            t.IsTrue(!env.runtime.eeScheduler().isNestedOnOtherThread(), "nested ownership must clear on exit");
+        });
     });
 }

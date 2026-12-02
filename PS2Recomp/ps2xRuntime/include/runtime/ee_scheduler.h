@@ -122,7 +122,8 @@ struct GuestThread
     uint32_t tlsBase = 0;
     EeWaitState wait{};
     std::function<void(R5900Context &)> resumeCompletion;
-    std::vector<GuestInvocation> invocations;
+    // Deque guarantees reference/pointer stability for activeContext() across nested push_back/pop_back.
+    std::deque<GuestInvocation> invocations;
 
     [[nodiscard]] R5900Context &activeContext()
     {
@@ -321,6 +322,11 @@ public:
     [[noreturn]] void invokeCurrentSequence(std::vector<GuestInvocation> invocations);
     [[nodiscard]] bool hasInvocation(GuestInvocationKind kind, uint64_t tag) const;
     [[nodiscard]] uint32_t invocationStackTop();
+    [[nodiscard]] bool isNestedOnOtherThread() const noexcept;
+    bool runNestedCall(PS2Runtime::RecompiledFunction entryFn,
+                       uint32_t entryPc,
+                       R5900Context &subCtx);
+    void pollCooperativeYield();
 
     int addIrqHandler(bool dmac,
                       uint32_t cause,
@@ -428,6 +434,8 @@ private:
     uint32_t m_enabledIntcMask = 0xFFFFFFFFu;
     uint32_t m_enabledDmacMask = 0xFFFFFFFFu;
     int m_currentThreadId = 0;
+    int m_nestedOwnerThreadId = 0;
+    uint32_t m_nestedCallDepth = 0u;
     bool m_rescheduleRequested = false;
     bool m_timeSliceExpired = false;
     bool m_insideInterrupt = false;

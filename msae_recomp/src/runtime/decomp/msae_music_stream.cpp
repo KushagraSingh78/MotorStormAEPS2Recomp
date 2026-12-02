@@ -14,11 +14,19 @@ namespace msae::decomp::music
         PS2Runtime::RecompiledFunction g_orig1083F0 = nullptr;
 
         StreamWaitBoundState g_waitTracker{};
+        bool g_hook241EA8Active = false;
 
         void callNoArg(uint32_t addr, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             R5900Context sub = *ctx;
             callGuestAddress(addr, rdram, &sub, runtime);
+        }
+
+        uint32_t callNoArgRet(uint32_t addr, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            R5900Context sub = *ctx;
+            callGuestAddress(addr, rdram, &sub, runtime);
+            return getRegU32(&sub, 2);
         }
 
         uint32_t call1ArgRet(uint32_t addr, uint32_t a0, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -42,11 +50,22 @@ namespace msae::decomp::music
         // preserving main.cpp's 8-poll safety bound against IOP stall.
         uint32_t run241EA8Body(uint8_t *rdram, uint32_t streamObj)
         {
+            if (streamObj == 0u)
+                return 0u;
             const uint32_t normObj = streamObj & kRdramMask;
             uint32_t state = readU32(rdram, normObj + 0x14u);
             const uint32_t ret = checkPrebufferingBounded(normObj, state, g_waitTracker);
             writeU32(rdram, normObj + 0x14u, state);
             return ret;
+        }
+
+        uint32_t checkStreamPrebuffering(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t streamObj)
+        {
+            if (g_hook241EA8Active)
+                return run241EA8Body(rdram, streamObj);
+            // Delegate through 0x241EA8 so main.cpp::boundedStreamWaitCheck stays authoritative
+            // when MSAE_DECOMP_MUSIC_WAIT=0.
+            return call1ArgRet(0x241EA8u, streamObj, rdram, ctx, runtime);
         }
 
         void hook241EA8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -59,6 +78,8 @@ namespace msae::decomp::music
         // 0x241848: MultiStream stereo stream command pump.
         void run241848Body(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t streamObj)
         {
+            if (streamObj == 0u)
+                return;
             const int32_t leftId = readS32(rdram, streamObj + 0x0Cu);
             if (leftId < 0)
                 return;
@@ -67,9 +88,9 @@ namespace msae::decomp::music
                 return;
 
             const uint32_t savedSp = getRegU32(ctx, 29);
-            const uint32_t frameBase = savedSp - 0xC0u;
-            const uint32_t infoL = frameBase + 0x10u; // 0x50 bytes
-            const uint32_t infoR = frameBase + 0x60u; // 0x50 bytes
+            const uint32_t frameBase = savedSp - 0xD0u; // 208 bytes, matching MIPS 0x241848
+            const uint32_t infoL = frameBase + 0x10u;   // 0x50 bytes
+            const uint32_t infoR = frameBase + 0x60u;   // 0x50 bytes
 
             auto callSub = [&](uint32_t addr, uint32_t a0, uint32_t a1 = 0u, uint32_t a2 = 0u,
                                uint32_t a3 = 0u, uint32_t t0 = 0u, uint32_t t1 = 0u,
@@ -192,6 +213,11 @@ namespace msae::decomp::music
 
         void hook241848(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            if (shouldFallbackToGuestOnCrossThreadNest(runtime) && g_orig241848)
+            {
+                g_orig241848(rdram, ctx, runtime);
+                return;
+            }
             run241848Body(rdram, ctx, runtime, getRegU32(ctx, 4));
             finishHookReturn(ctx);
         }
@@ -199,33 +225,60 @@ namespace msae::decomp::music
         // 0x241778: Blocking MultiStream pre-buffer wait pump.
         void hook241778(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            const uint32_t streamObj = getRegU32(ctx, 4);
-            callNoArg(0x258410u, rdram, ctx, runtime);
-            run241848Body(rdram, ctx, runtime, streamObj);
-            call1ArgRet(0x256F70u, 0u, rdram, ctx, runtime);
-            callNoArg(0x2583B8u, rdram, ctx, runtime);
-
-            for (;;)
+            if (shouldFallbackToGuestOnCrossThreadNest(runtime) && g_orig241778)
             {
-                while (call1ArgRet(0x2583D8u, 0u, rdram, ctx, runtime) == 0u)
-                {
-                }
-                if (run241EA8Body(rdram, streamObj) == 0u)
-                    break;
-                run241848Body(rdram, ctx, runtime, streamObj);
-                call1ArgRet(0x256F70u, 0u, rdram, ctx, runtime);
+                g_orig241778(rdram, ctx, runtime);
+                return;
             }
 
-            callNoArg(0x258450u, rdram, ctx, runtime);
-            call1ArgRet(0x256F70u, 0u, rdram, ctx, runtime);
+            const uint32_t streamObj = getRegU32(ctx, 4);
+            R5900Context frameCtx = *ctx;
+            setRegU32(&frameCtx, 29, getRegU32(ctx, 29) - 0x10u);
+
+            callNoArg(0x258410u, rdram, &frameCtx, runtime);
+            run241848Body(rdram, &frameCtx, runtime, streamObj);
+            call1ArgRet(0x256F70u, 0u, rdram, &frameCtx, runtime);
+            callNoArg(0x2583B8u, rdram, &frameCtx, runtime);
+
+            while (!runtime || !runtime->isStopRequested())
+            {
+                while (callNoArgRet(0x2583D8u, rdram, &frameCtx, runtime) == 0u)
+                {
+                    if (runtime && runtime->isStopRequested())
+                        break;
+                    // Cooperatively yield to EeScheduler on every poll so IOP/DMA/VBlank
+                    // events and peer EE threads can advance the MultiStream tick at 0x336080.
+                    yieldGuestPoll(runtime);
+                }
+                if (runtime && runtime->isStopRequested())
+                    break;
+                if (checkStreamPrebuffering(rdram, &frameCtx, runtime, streamObj) == 0u)
+                    break;
+                run241848Body(rdram, &frameCtx, runtime, streamObj);
+                call1ArgRet(0x256F70u, 0u, rdram, &frameCtx, runtime);
+            }
+
+            callNoArg(0x258450u, rdram, &frameCtx, runtime);
+            call1ArgRet(0x256F70u, 0u, rdram, &frameCtx, runtime);
             finishHookReturn(ctx);
         }
 
         // 0x12FDB8: 6-state MultiStream music playback state machine.
         void hook12FDB8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            if (shouldFallbackToGuestOnCrossThreadNest(runtime) && g_orig12FDB8)
+            {
+                g_orig12FDB8(rdram, ctx, runtime);
+                return;
+            }
+
+            const uint32_t savedSp = getRegU32(ctx, 29);
+            const uint32_t frame = savedSp - 0x120u; // 288 bytes, matching MIPS 0x12FDB8
+            R5900Context frameCtx = *ctx;
+            setRegU32(&frameCtx, 29, frame);
+
             // Step fade envelope first (0x1301B8).
-            callNoArg(0x1301B8u, rdram, ctx, runtime);
+            callNoArg(0x1301B8u, rdram, &frameCtx, runtime);
 
             const uint32_t state = readU32(rdram, 0x327CA0u);
             switch (state)
@@ -236,16 +289,19 @@ namespace msae::decomp::music
                 if (active < 0)
                     break;
                 const uint32_t pool = readU32(rdram, 0x330648u);
+                if (pool == 0u)
+                    break;
                 const uint32_t streamAddr = pool + (static_cast<uint32_t>(active) << 5);
-                if (call1ArgRet(0x241EB8u, streamAddr, rdram, ctx, runtime) != 0u)
+                if (call1ArgRet(0x241EB8u, streamAddr, rdram, &frameCtx, runtime) != 0u)
                 {
                     writeU32(rdram, 0x327CA0u, 3u);
                 }
                 else
                 {
                     const uint32_t curActive = readU32(rdram, 0x327CA4u);
-                    const uint32_t curStream = readU32(rdram, 0x330648u) + (curActive << 5);
-                    if (call1ArgRet(0x241EC8u, curStream, rdram, ctx, runtime) != 0u)
+                    const uint32_t curPool = readU32(rdram, 0x330648u);
+                    const uint32_t curStream = curPool + (curActive << 5);
+                    if (curPool != 0u && call1ArgRet(0x241EC8u, curStream, rdram, &frameCtx, runtime) != 0u)
                     {
                         writeU32(rdram, 0x327CA0u, 3u);
                     }
@@ -268,7 +324,8 @@ namespace msae::decomp::music
                 if (active >= 0)
                 {
                     const uint32_t pool = readU32(rdram, 0x330648u);
-                    call2ArgRet(0x241D58u, pool + (static_cast<uint32_t>(active) << 5), 0u, rdram, ctx, runtime);
+                    if (pool != 0u)
+                        call2ArgRet(0x241D58u, pool + (static_cast<uint32_t>(active) << 5), 0u, rdram, &frameCtx, runtime);
                 }
                 writeU32(rdram, 0x327CA0u, 3u);
                 break;
@@ -278,7 +335,7 @@ namespace msae::decomp::music
                 const int32_t active = readS32(rdram, 0x327CA4u);
                 if (active >= 0)
                 {
-                    call1ArgRet(0x241CF8u, static_cast<uint32_t>(active), rdram, ctx, runtime);
+                    call1ArgRet(0x241CF8u, static_cast<uint32_t>(active), rdram, &frameCtx, runtime);
                     writeS32(rdram, 0x327CA4u, -1);
                 }
                 if (readU32(rdram, 0x32D588u) != 0u)
@@ -295,8 +352,6 @@ namespace msae::decomp::music
                     break;
                 }
 
-                const uint32_t savedSp = getRegU32(ctx, 29);
-                const uint32_t frame = savedSp - 0x120u;
                 const uint32_t pathBuf = frame + 0x00u;
                 const uint32_t trackNameSlot = frame + 0x100u;
                 const uint32_t isCustomSlot = frame + 0x104u;
@@ -305,8 +360,7 @@ namespace msae::decomp::music
                 const int32_t reqIdx = readS32(rdram, 0x327CACu);
                 if (reqIdx >= 0)
                 {
-                    R5900Context sub = *ctx;
-                    setRegU32(&sub, 29, frame);
+                    R5900Context sub = frameCtx;
                     setRegU32(&sub, 4, static_cast<uint32_t>(reqIdx));
                     setRegU32(&sub, 5, trackNameSlot);
                     setRegU32(&sub, 6, isCustomSlot);
@@ -315,8 +369,7 @@ namespace msae::decomp::music
                 }
                 else
                 {
-                    R5900Context sub = *ctx;
-                    setRegU32(&sub, 29, frame);
+                    R5900Context sub = frameCtx;
                     setRegU32(&sub, 4, trackNameSlot);
                     setRegU32(&sub, 5, isCustomSlot);
                     callGuestAddress(0x109068u, rdram, &sub, runtime);
@@ -334,8 +387,7 @@ namespace msae::decomp::music
                 if (readU32(rdram, isCustomSlot) != 0u)
                 {
                     std::memcpy(rdram + (pathBuf & kRdramMask), rdram + 0x327CB0u, 7u); // "MUSIC\"
-                    R5900Context sub = *ctx;
-                    setRegU32(&sub, 29, frame);
+                    R5900Context sub = frameCtx;
                     setRegU32(&sub, 4, pathBuf);
                     setRegU32(&sub, 5, trackNamePtr);
                     callGuestAddress(0x297C04u, rdram, &sub, runtime); // strcat
@@ -345,8 +397,7 @@ namespace msae::decomp::music
                 else
                 {
                     std::memcpy(rdram + (pathBuf & kRdramMask), rdram + 0x2EBD18u, 13u); // "Audio\Music\"
-                    R5900Context sub = *ctx;
-                    setRegU32(&sub, 29, frame);
+                    R5900Context sub = frameCtx;
                     setRegU32(&sub, 4, pathBuf);
                     setRegU32(&sub, 5, trackNamePtr);
                     callGuestAddress(0x297C04u, rdram, &sub, runtime); // strcat
@@ -356,8 +407,7 @@ namespace msae::decomp::music
 
                 int32_t newHandle = -1;
                 {
-                    R5900Context sub = *ctx;
-                    setRegU32(&sub, 29, frame);
+                    R5900Context sub = frameCtx;
                     setRegU32(&sub, 4, pathBuf);
                     setRegU32(&sub, 5, openMode);
                     setRegU32(&sub, 6, pakPtr);
@@ -376,8 +426,13 @@ namespace msae::decomp::music
             {
                 const uint32_t pending = readU32(rdram, 0x327CA8u);
                 const uint32_t pool = readU32(rdram, 0x330648u);
+                if (pool == 0u)
+                {
+                    writeU32(rdram, 0x327CA0u, 0u);
+                    break;
+                }
                 const uint32_t streamAddr = pool + (pending << 5);
-                if (run241EA8Body(rdram, streamAddr) != 0u)
+                if (checkStreamPrebuffering(rdram, &frameCtx, runtime, streamAddr) != 0u)
                     break;
 
                 const uint32_t promoted = readU32(rdram, 0x327CA8u);
@@ -387,17 +442,22 @@ namespace msae::decomp::music
                 if (readU32(rdram, 0x32D588u) == 0u)
                 {
                     const uint32_t profile = readU32(rdram, 0x32692Cu);
-                    const uint32_t volInt = readU32(rdram, profile + 0x28A4u);
-                    const float volF = u32ToF32Exact(volInt) * bitsToF32(0x3DCCCCCDu); // 0.1f
-
+                    if (profile != 0u)
                     {
-                        R5900Context sub = *ctx;
+                        const uint32_t volInt = readU32(rdram, profile + 0x28A4u);
+                        const float volF = u32ToF32Exact(volInt) * bitsToF32(0x3DCCCCCDu); // 0.1f
+
+                        R5900Context sub = frameCtx;
                         sub.f[12] = volF;
                         callGuestAddress(0x12DEC8u, rdram, &sub, runtime);
                     }
                     const uint32_t active = readU32(rdram, 0x327CA4u);
-                    const uint32_t activeStream = readU32(rdram, 0x330648u) + (active << 5);
-                    call1ArgRet(0x241D48u, activeStream, rdram, ctx, runtime);
+                    const uint32_t activePool = readU32(rdram, 0x330648u);
+                    if (activePool != 0u)
+                    {
+                        const uint32_t activeStream = activePool + (active << 5);
+                        call1ArgRet(0x241D48u, activeStream, rdram, &frameCtx, runtime);
+                    }
                 }
                 writeU32(rdram, 0x327CA0u, 0u);
                 break;
@@ -412,29 +472,41 @@ namespace msae::decomp::music
         // 0x1083F0 (enclosing 0x108498): Profile init & UMDMusic.PS2_MUSICLIST_MAIN loader.
         void hook1083F0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            if (shouldFallbackToGuestOnCrossThreadNest(runtime) && g_orig1083F0)
+            {
+                g_orig1083F0(rdram, ctx, runtime);
+                return;
+            }
+
+            R5900Context frameCtx = *ctx;
+            setRegU32(&frameCtx, 29, getRegU32(ctx, 29) - 0x30u);
+
             writeU32(rdram, 0x326928u, 0u);
             writeU32(rdram, 0x32692Cu, 0u);
-            callNoArg(0x108918u, rdram, ctx, runtime);
+            callNoArg(0x108918u, rdram, &frameCtx, runtime);
 
             writeU32(rdram, 0x326928u, 0x2AF8u);
             const uint32_t heapObj = readU32(rdram, 0x32BEACu);
-            const uint32_t profileMem = call2ArgRet(0x232FF0u, heapObj, 0x2AF8u, rdram, ctx, runtime);
+            const uint32_t profileMem = call2ArgRet(0x232FF0u, heapObj, 0x2AF8u, rdram, &frameCtx, runtime);
             writeU32(rdram, 0x32692Cu, profileMem);
-            call1ArgRet(0x113A20u, profileMem, rdram, ctx, runtime);
+            call1ArgRet(0x113A20u, profileMem, rdram, &frameCtx, runtime);
 
             const uint32_t profile = readU32(rdram, 0x32692Cu);
-            writeU32(rdram, profile + 0x28B0u, 0u);
-            call1ArgRet(0x139F00u, readU32(rdram, profile + 0x28D4u), rdram, ctx, runtime);
+            if (profile != 0u)
+            {
+                writeU32(rdram, profile + 0x28B0u, 0u);
+                call1ArgRet(0x139F00u, readU32(rdram, profile + 0x28D4u), rdram, &frameCtx, runtime);
+            }
 
-            const uint32_t tmpBuf = call1ArgRet(0x25BDC0u, 0u, rdram, ctx, runtime);
-            const uint32_t langByte = call1ArgRet(0x108CF8u, tmpBuf, rdram, ctx, runtime);
+            const uint32_t tmpBuf = call1ArgRet(0x25BDC0u, 0u, rdram, &frameCtx, runtime);
+            const uint32_t langByte = call1ArgRet(0x108CF8u, tmpBuf, rdram, &frameCtx, runtime);
             writeU8(rdram, 0x32D404u, static_cast<uint8_t>(langByte));
-            call1ArgRet(0x25BDC8u, tmpBuf, rdram, ctx, runtime);
+            call1ArgRet(0x25BDC8u, tmpBuf, rdram, &frameCtx, runtime);
 
             // Load "Audio\Music\UMDMusic.PS2_MUSICLIST_MAIN" (0x2DE798)
             uint32_t musicListPtr = 0u;
             {
-                R5900Context sub = *ctx;
+                R5900Context sub = frameCtx;
                 setRegU32(&sub, 4, 0x002DE798u);
                 setRegU32(&sub, 5, 0u);
                 setRegU32(&sub, 6, 0x8000u);
@@ -447,23 +519,25 @@ namespace msae::decomp::music
                 musicListPtr = getRegU32(&sub, 2);
             }
             writeU32(rdram, 0x32D408u, musicListPtr);
-            call1ArgRet(0x10BB08u, musicListPtr, rdram, ctx, runtime);
+            call1ArgRet(0x10BB08u, musicListPtr, rdram, &frameCtx, runtime);
 
-            writeU32(rdram, readU32(rdram, 0x32692Cu) + 0x290Cu, 0u);
-            callNoArg(0x108FA0u, rdram, ctx, runtime);
+            const uint32_t profileAfter = readU32(rdram, 0x32692Cu);
+            if (profileAfter != 0u)
+                writeU32(rdram, profileAfter + 0x290Cu, 0u);
+            callNoArg(0x108FA0u, rdram, &frameCtx, runtime);
 
             // Populate default rider/livery strings & availability flags
-            call2ArgRet(0x298020u, 0x003450A0u, 0x002DE7C0u, rdram, ctx, runtime); // "FemaleMotorcross"
+            call2ArgRet(0x298020u, 0x003450A0u, 0x002DE7C0u, rdram, &frameCtx, runtime); // "FemaleMotorcross"
             writeU32(rdram, 0x32D410u, 1u);
-            call2ArgRet(0x298020u, 0x00345120u, 0x002DE7D8u, rdram, ctx, runtime); // "Player01"
+            call2ArgRet(0x298020u, 0x00345120u, 0x002DE7D8u, rdram, &frameCtx, runtime); // "Player01"
             writeU32(rdram, 0x32D418u, 1u);
-            call2ArgRet(0x298020u, 0x003451A0u, 0x002DE7E8u, rdram, ctx, runtime); // "FMX_Player_Liv01"
+            call2ArgRet(0x298020u, 0x003451A0u, 0x002DE7E8u, rdram, &frameCtx, runtime); // "FMX_Player_Liv01"
             writeU32(rdram, 0x32D420u, 1u);
-            call2ArgRet(0x298020u, 0x003450E0u, 0x002DE800u, rdram, ctx, runtime); // "MaleMotorcross"
+            call2ArgRet(0x298020u, 0x003450E0u, 0x002DE800u, rdram, &frameCtx, runtime); // "MaleMotorcross"
             writeU32(rdram, 0x32D414u, 1u);
-            call2ArgRet(0x298020u, 0x00345160u, 0x002DE7D8u, rdram, ctx, runtime); // "Player01"
+            call2ArgRet(0x298020u, 0x00345160u, 0x002DE7D8u, rdram, &frameCtx, runtime); // "Player01"
             writeU32(rdram, 0x32D41Cu, 1u);
-            call2ArgRet(0x298020u, 0x003451E0u, 0x002DE810u, rdram, ctx, runtime); // "MMX_Player_Liv07"
+            call2ArgRet(0x298020u, 0x003451E0u, 0x002DE810u, rdram, &frameCtx, runtime); // "MMX_Player_Liv07"
             writeU32(rdram, 0x32D424u, 1u);
 
             finishHookReturn(ctx);
@@ -501,6 +575,11 @@ namespace msae::decomp::music
         return 0u;
     }
 
+    void resetWaitBoundTracker()
+    {
+        g_waitTracker = StreamWaitBoundState{};
+    }
+
     uint32_t nextStateOnSwitchRequest(int32_t activeHandle)
     {
         return (activeHandle >= 0) ? 2u : 4u;
@@ -511,21 +590,43 @@ namespace msae::decomp::music
         if (!isEnabled())
             return;
 
-        g_orig12FDB8 = runtime.lookupFunction(0x12FDB8u);
-        g_orig241778 = runtime.lookupFunction(0x241778u);
-        g_orig241848 = runtime.lookupFunction(0x241848u);
-        g_orig241EA8 = runtime.lookupFunction(0x241EA8u);
-        g_orig1083F0 = runtime.lookupFunction(0x1083F0u);
+        const bool fsmEnabled = subToggleEnabled("MSAE_DECOMP_MUSIC_FSM", true);
+        const bool pumpEnabled = subToggleEnabled("MSAE_DECOMP_MUSIC_PUMP", true);
+        const bool waitEnabled = subToggleEnabled("MSAE_DECOMP_MUSIC_WAIT", true);
+        const bool loaderEnabled = subToggleEnabled("MSAE_DECOMP_MUSIC_LOADER", true);
 
-        if (g_orig12FDB8)
-            runtime.replaceFunction(0x12FDB8u, hook12FDB8);
-        if (g_orig241778)
-            runtime.replaceFunction(0x241778u, hook241778);
-        if (g_orig241848)
-            runtime.replaceFunction(0x241848u, hook241848);
-        // Always preserve 0x241EA8 bounded wait behavior when music decomp is enabled.
-        runtime.replaceFunction(0x241EA8u, hook241EA8);
-        if (g_orig1083F0)
-            runtime.replaceFunction(0x1083F0u, hook1083F0);
+        g_hook241EA8Active = false;
+
+        if (fsmEnabled)
+        {
+            g_orig12FDB8 = runtime.hasFunction(0x12FDB8u) ? runtime.lookupFunction(0x12FDB8u) : nullptr;
+            if (g_orig12FDB8)
+                runtime.replaceFunction(0x12FDB8u, hook12FDB8);
+        }
+
+        if (pumpEnabled)
+        {
+            g_orig241778 = runtime.hasFunction(0x241778u) ? runtime.lookupFunction(0x241778u) : nullptr;
+            g_orig241848 = runtime.hasFunction(0x241848u) ? runtime.lookupFunction(0x241848u) : nullptr;
+            if (g_orig241778)
+                runtime.replaceFunction(0x241778u, hook241778);
+            if (g_orig241848)
+                runtime.replaceFunction(0x241848u, hook241848);
+        }
+
+        if (waitEnabled)
+        {
+            g_orig241EA8 = runtime.hasFunction(0x241EA8u) ? runtime.lookupFunction(0x241EA8u) : nullptr;
+            // Always preserve 0x241EA8 bounded wait behavior when music wait hook is enabled.
+            if (runtime.replaceFunction(0x241EA8u, hook241EA8))
+                g_hook241EA8Active = true;
+        }
+
+        if (loaderEnabled)
+        {
+            g_orig1083F0 = runtime.hasFunction(0x1083F0u) ? runtime.lookupFunction(0x1083F0u) : nullptr;
+            if (g_orig1083F0)
+                runtime.replaceFunction(0x1083F0u, hook1083F0);
+        }
     }
 } // namespace msae::decomp::music

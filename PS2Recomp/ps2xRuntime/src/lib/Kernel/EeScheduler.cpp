@@ -161,6 +161,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_enabledIntcMask = 0xFFFFFFFFu;
     m_enabledDmacMask = 0xFFFFFFFFu;
     m_currentThreadId = 0;
+    m_nestedOwnerThreadId = 0;
+    m_nestedCallDepth = 0u;
     m_rescheduleRequested = false;
     m_timeSliceExpired = false;
     m_insideInterrupt = false;
@@ -458,8 +460,16 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_relaxed);
     if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
     {
-        m_checkpointPending.store(true, std::memory_order_release);
-        return true;
+        const int64_t nextHostNs = s_nextHostDeadlineNs.load(std::memory_order_relaxed);
+        const bool hostReady = (nextHostNs == 0) ||
+                               (std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count() >= nextHostNs);
+        if (hostReady)
+        {
+            m_checkpointPending.store(true, std::memory_order_release);
+            return true;
+        }
     }
 
     if (m_eeCycle < m_sliceEndCycle)
@@ -1307,6 +1317,370 @@ bool EeScheduler::hasInvocation(GuestInvocationKind kind, uint64_t tag) const
                        {
                            return invocation.kind == kind && invocation.tag == tag;
                        });
+}
+
+bool EeScheduler::isNestedOnOtherThread() const noexcept
+{
+    return m_nestedOwnerThreadId != 0 && m_nestedOwnerThreadId != m_currentThreadId;
+}
+
+void EeScheduler::pollCooperativeYield()
+{
+    if (!m_running.load(std::memory_order_acquire) || m_rdram == nullptr || m_currentThreadId == 0)
+    {
+        return;
+    }
+    if (std::this_thread::get_id() != m_executorThread)
+    {
+        return;
+    }
+    GuestThread *caller = currentThread();
+    if (!caller)
+    {
+        return;
+    }
+
+    const bool due = checkpointDue(kGeneratedCheckpointCycles);
+    const uint64_t nextCycle = m_nextDeadlineCycle.load(std::memory_order_relaxed);
+    if (due ||
+        m_checkpointPending.load(std::memory_order_acquire) ||
+        m_pendingEeTimerInterrupts != 0u ||
+        ps2Vif1AsyncHasDmacPending() ||
+        (nextCycle != 0u && m_eeCycle >= nextCycle))
+    {
+        processPendingEvents();
+    }
+    if (m_stopRequested.load(std::memory_order_acquire))
+    {
+        return;
+    }
+
+    // If any IRQ/alarm invocation is queued or a ready peer thread at or above our
+    // priority is waiting, cooperatively rotate behind ready peers and pump the
+    // scheduler until this thread is re-selected.
+    if (m_rescheduleRequested ||
+        !m_pendingInvocations.empty() ||
+        hasReadyAtOrAbovePriority(caller->currentPriority))
+    {
+        m_rescheduleRequested = true;
+        m_timeSliceExpired = true;
+        R5900Context dummy = caller->activeContext();
+        auto noopYield = [](uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            ctx->pc = 0u;
+        };
+        runNestedCall(noopYield, 0x00000004u, dummy);
+    }
+}
+
+bool EeScheduler::runNestedCall(PS2Runtime::RecompiledFunction entryFn,
+                                uint32_t entryPc,
+                                R5900Context &subCtx)
+{
+    if (!m_running.load(std::memory_order_acquire) || m_rdram == nullptr || m_currentThreadId == 0)
+    {
+        return false;
+    }
+    if (std::this_thread::get_id() != m_executorThread)
+    {
+        return false;
+    }
+    GuestThread *caller = currentThread();
+    if (!caller)
+    {
+        return false;
+    }
+
+    const int callerTid = caller->id;
+    const bool prevGuestExecuting = m_guestExecuting.load(std::memory_order_acquire);
+    const bool prevInsideInterrupt = m_insideInterrupt;
+    const int prevOwnerTid = m_nestedOwnerThreadId;
+    if (m_nestedOwnerThreadId == 0)
+    {
+        m_nestedOwnerThreadId = callerTid;
+    }
+    ++m_nestedCallDepth;
+
+    bool completed = false;
+    R5900Context completedCtx = subCtx;
+    const uint64_t nestedTag = ++m_invocationSequence;
+
+    struct NestedScopeGuard
+    {
+        EeScheduler &sched;
+        int callerThreadId;
+        uint64_t tag;
+        bool &done;
+        int prevOwner;
+        bool prevGuestExec;
+        bool prevInsideIrq;
+
+        ~NestedScopeGuard()
+        {
+            if (!done)
+            {
+                if (GuestThread *owner = sched.thread(callerThreadId))
+                {
+                    for (size_t i = owner->invocations.size(); i > 0u; --i)
+                    {
+                        if (owner->invocations[i - 1u].kind == GuestInvocationKind::HleCall &&
+                            owner->invocations[i - 1u].tag == tag)
+                        {
+                            owner->invocations.resize(i - 1u);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (sched.m_nestedCallDepth > 0u)
+            {
+                --sched.m_nestedCallDepth;
+            }
+            sched.m_nestedOwnerThreadId = prevOwner;
+            sched.m_guestExecuting.store(prevGuestExec, std::memory_order_release);
+            sched.m_insideInterrupt = prevInsideIrq;
+        }
+    } scopeGuard{*this, callerTid, nestedTag, completed, prevOwnerTid, prevGuestExecuting, prevInsideInterrupt};
+
+    {
+        GuestInvocation inv{};
+        inv.kind = GuestInvocationKind::HleCall;
+        inv.sequence = nestedTag;
+        inv.tag = nestedTag;
+        inv.context = subCtx;
+        inv.context.pc = entryPc;
+        SET_GPR_U32(&inv.context, 31, 0u);
+        inv.onComplete = [&completed, &completedCtx](const R5900Context &finished, R5900Context &)
+        {
+            completed = true;
+            completedCtx = finished;
+        };
+        caller->invocations.push_back(std::move(inv));
+    }
+
+    bool useEntryFn = (entryFn != nullptr);
+
+    while (!completed && !m_stopRequested.load(std::memory_order_acquire))
+    {
+        {
+            const uint64_t nextCycle = m_nextDeadlineCycle.load(std::memory_order_relaxed);
+            if (m_checkpointPending.load(std::memory_order_acquire) ||
+                m_pendingEeTimerInterrupts != 0u ||
+                ps2Vif1AsyncHasDmacPending() ||
+                (nextCycle != 0u && m_eeCycle >= nextCycle))
+            {
+                processPendingEvents();
+            }
+        }
+        if (m_stopRequested.load(std::memory_order_acquire))
+        {
+            break;
+        }
+
+        if (m_rescheduleRequested && m_currentThreadId != 0)
+        {
+            GuestThread *preempted = currentThread();
+            assert(preempted != nullptr);
+            enqueueReady(*preempted, !m_timeSliceExpired);
+            m_currentThreadId = 0;
+            m_rescheduleRequested = false;
+            m_timeSliceExpired = false;
+        }
+
+        if (m_currentThreadId == 0)
+        {
+            GuestThread *next = selectReady();
+            if (!next && m_pendingInvocations.empty())
+            {
+                copyMainContextToRuntime();
+                publishIdleDebugContext();
+                publishSnapshot();
+                waitForEvent();
+                continue;
+            }
+            if (next)
+            {
+                makeRunning(*next);
+            }
+            else
+            {
+                GuestThread *owner = &acquireInvocationThread();
+                GuestInvocation invocation = std::move(m_pendingInvocations.front());
+                m_pendingInvocations.pop_front();
+                owner->status = EeThreadStatus::Running;
+                m_currentThreadId = owner->id;
+                renewTimeSlice();
+                if (getRegU32(&invocation.context, 29) == 0u)
+                {
+                    SET_GPR_U32(&invocation.context, 29, invocationStackTop());
+                }
+                owner->invocations.push_back(std::move(invocation));
+            }
+        }
+
+        GuestThread *running = currentThread();
+        assert(running != nullptr);
+        if (running->resumeCompletion)
+        {
+            auto completion = std::move(running->resumeCompletion);
+            running->resumeCompletion = {};
+            try
+            {
+                completion(running->activeContext());
+            }
+            catch (const EeDispatcherTransfer &)
+            {
+            }
+            if (m_currentThreadId == 0)
+            {
+                continue;
+            }
+        }
+
+        R5900Context &context = running->activeContext();
+        if (context.pc == 0u)
+        {
+            if (!running->invocations.empty())
+            {
+                GuestInvocation finishedInv = std::move(running->invocations.back());
+                running->invocations.pop_back();
+                if (finishedInv.onComplete)
+                {
+                    try
+                    {
+                        finishedInv.onComplete(finishedInv.context, running->activeContext());
+                    }
+                    catch (const EeDispatcherTransfer &)
+                    {
+                    }
+                }
+                if (completed)
+                {
+                    break;
+                }
+                continue;
+            }
+            makeDormant(*running);
+            m_currentThreadId = 0;
+            copyMainContextToRuntime();
+            publishIdleDebugContext();
+            publishSnapshot();
+            continue;
+        }
+
+        const bool inNonHleInvocation = std::any_of(
+            running->invocations.begin(),
+            running->invocations.end(),
+            [](const GuestInvocation &inv)
+            {
+                return inv.kind != GuestInvocationKind::HleCall;
+            });
+        if (!m_pendingInvocations.empty() && !inNonHleInvocation)
+        {
+            GuestInvocation invocation = std::move(m_pendingInvocations.front());
+            m_pendingInvocations.pop_front();
+            if (getRegU32(&invocation.context, 29) == 0u)
+            {
+                SET_GPR_U32(&invocation.context, 29, invocationStackTop());
+            }
+            running->invocations.push_back(std::move(invocation));
+            continue;
+        }
+
+        PS2Runtime::RecompiledFunction function = nullptr;
+        const bool isEntryDispatch =
+            useEntryFn &&
+            running->id == callerTid &&
+            !running->invocations.empty() &&
+            running->invocations.back().kind == GuestInvocationKind::HleCall &&
+            running->invocations.back().tag == nestedTag &&
+            context.pc == entryPc;
+        if (isEntryDispatch)
+        {
+            function = entryFn;
+        }
+        else if (m_runtime.hasFunction(context.pc))
+        {
+            function = m_runtime.lookupFunction(context.pc);
+        }
+
+        if (!function)
+        {
+            if (!running->invocations.empty())
+            {
+                context.pc = 0u;
+            }
+            else
+            {
+                m_runtime.reportMissingFunction(m_rdram,
+                                                &context,
+                                                context.pc,
+                                                context.pc,
+                                                PS2Runtime::GuestBranchKind::DirectJump,
+                                                "EE nested call");
+                makeDormant(*running);
+                m_currentThreadId = 0;
+            }
+            continue;
+        }
+
+        if (checkpointDue(kGuestDispatchCycles))
+        {
+            continue;
+        }
+
+        if (isEntryDispatch)
+        {
+            useEntryFn = false;
+        }
+
+        try
+        {
+            static thread_local uint64_t s_lastNestedCop0Cycle = 0u;
+            if (m_eeCycle < s_lastNestedCop0Cycle || (m_eeCycle - s_lastNestedCop0Cycle) >= 4096u)
+            {
+                s_lastNestedCop0Cycle = m_eeCycle;
+                context.cop0_count = msae_clock::cop0Count();
+            }
+            m_insideInterrupt = !running->invocations.empty() &&
+                                running->invocations.back().kind == GuestInvocationKind::Interrupt;
+            m_guestExecuting.store(true, std::memory_order_release);
+            function(m_rdram, &context, &m_runtime);
+            m_guestExecuting.store(false, std::memory_order_release);
+            m_insideInterrupt = false;
+        }
+        catch (const EeDispatcherTransfer &)
+        {
+            m_guestExecuting.store(false, std::memory_order_release);
+            m_insideInterrupt = false;
+        }
+
+        {
+            const uint64_t nextCycle = m_nextDeadlineCycle.load(std::memory_order_relaxed);
+            if (m_checkpointPending.load(std::memory_order_acquire) ||
+                m_pendingEeTimerInterrupts != 0u ||
+                ps2Vif1AsyncHasDmacPending() ||
+                (nextCycle != 0u && m_eeCycle >= nextCycle))
+            {
+                processPendingEvents();
+            }
+        }
+        if (m_rescheduleRequested && m_currentThreadId != 0)
+        {
+            GuestThread *preempted = currentThread();
+            assert(preempted != nullptr);
+            enqueueReady(*preempted, !m_timeSliceExpired);
+            m_currentThreadId = 0;
+            m_rescheduleRequested = false;
+            m_timeSliceExpired = false;
+        }
+    }
+
+    if (completed)
+    {
+        subCtx = completedCtx;
+    }
+    return true;
 }
 
 uint32_t EeScheduler::invocationStackTop()

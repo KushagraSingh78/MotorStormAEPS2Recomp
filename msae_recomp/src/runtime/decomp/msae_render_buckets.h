@@ -21,6 +21,8 @@ namespace msae::decomp::buckets
                           uint8_t clutPageOff,
                           uint8_t clutBlockOff);
 
+    uint64_t applyGsTex0Override(uint64_t tex0, uint64_t gsState458);
+
     uint32_t encodeVif1UnpackHeader(uint32_t qwordCount, uint32_t vuDestAddr);
 
     // Native bucket sorters matching guest qsort comparators (0x23E0A8, 0x23E0D8, 0x23E118).

@@ -164,11 +164,26 @@ namespace
         check(((tex0 >> 37) & 0x3FFFull) == 0x2044ull, "buckets_281830", "CBP bits 37..50");
         check(((tex0 >> 61) & 0x7ull) == 1ull, "buckets_281830", "PSMT8 sets CLD=1");
 
+        // Regression test for 0x281830 TEX0 override mask sign-extension:
+        // must clear ONLY TFX bits [36:35] and set them to 3, preserving CBP/CLD bits [63:37].
+        {
+            const uint64_t noOverride = msae::decomp::buckets::applyGsTex0Override(tex0, 0ull);
+            check(noOverride == tex0, "buckets_281830_override", "inactive state leaves TEX0 untouched");
+
+            const uint64_t overrideActive = 0x8100ull << 42;
+            const uint64_t overridden = msae::decomp::buckets::applyGsTex0Override(tex0, overrideActive);
+            check(((overridden >> 35) & 0x3ull) == 3ull, "buckets_281830_override", "TFX bits [36:35] forced to 3");
+            check(((overridden >> 37) & 0x3FFFull) == 0x2044ull, "buckets_281830_override", "CBP bits [50:37] preserved");
+            check(((overridden >> 61) & 0x7ull) == 1ull, "buckets_281830_override", "CLD bit 61 preserved");
+            check((overridden & 0x7FFFFFFFFull) == (tex0 & 0x7FFFFFFFFull),
+                  "buckets_281830_override", "lower 35 bits preserved");
+        }
+
         // 2. VIF1 UNPACK V4_32 header (0x282168)
         const uint32_t hdr = msae::decomp::buckets::encodeVif1UnpackHeader(9u, 0x30u);
         check(hdr == 0x6C090030u, "buckets_282168", "VIF1 UNPACK V4_32 header encoding");
 
-        // 3. Native bucket sorters (0x23E6E0, 0x23E710, 0x23E870)
+        // 3. Native bucket sorters (0x23E6E0, 0x23E710, 0x23E870) + NaN strict-weak-ordering safety
         {
             uint32_t itemsMat[4] = {0x10u, 0x20u, 0x30u, 0x40u};
             const uint32_t keysMat[4] = {5u, 100u, 5u, 20u};
@@ -190,6 +205,21 @@ namespace
             check(itemsOpaque[0] == 0xB2u && itemsOpaque[1] == 0xB4u &&
                   itemsOpaque[2] == 0xB3u && itemsOpaque[3] == 0xB1u,
                   "buckets_23E870", "camDist ascending front-to-back");
+
+            const float qnan = std::nanf("");
+            uint32_t itemsNanDesc[5] = {1u, 2u, 3u, 4u, 5u};
+            const float distsNanDesc[5] = {qnan, 10.0f, qnan, 50.0f, 2.0f};
+            msae::decomp::buckets::sortBucketCamDistDesc(itemsNanDesc, distsNanDesc, 5u);
+            check(itemsNanDesc[0] == 4u && itemsNanDesc[1] == 2u && itemsNanDesc[2] == 5u &&
+                  itemsNanDesc[3] == 1u && itemsNanDesc[4] == 3u,
+                  "buckets_nan_desc", "finite keys sorted before NaNs preserving NaN tie order");
+
+            uint32_t itemsNanAsc[5] = {1u, 2u, 3u, 4u, 5u};
+            const float distsNanAsc[5] = {qnan, 10.0f, qnan, 50.0f, 2.0f};
+            msae::decomp::buckets::sortBucketCamDistAsc(itemsNanAsc, distsNanAsc, 5u);
+            check(itemsNanAsc[0] == 5u && itemsNanAsc[1] == 2u && itemsNanAsc[2] == 4u &&
+                  itemsNanAsc[3] == 1u && itemsNanAsc[4] == 3u,
+                  "buckets_nan_asc", "finite keys sorted asc before NaNs preserving NaN tie order");
         }
     }
 
@@ -235,6 +265,18 @@ namespace
         }
         const uint32_t eighth = msae::decomp::music::checkPrebufferingBounded(0x100000u, state, tracker);
         check(eighth == 0u && state == 2u, "music_241EA8", "8th poll promotes stalled state 1->2");
+
+        // Switching to a different stream object resets pollCount to 1.
+        uint32_t stateB = 1u;
+        check(msae::decomp::music::checkPrebufferingBounded(0x100020u, stateB, tracker) == 1u,
+              "music_241EA8", "new stream object starts fresh poll count");
+        check(tracker.pollCount == 1u, "music_241EA8", "tracker pollCount reset to 1 on new obj");
+
+        // Non-1 state clears pollCount and returns 0.
+        uint32_t stateIdle = 3u;
+        check(msae::decomp::music::checkPrebufferingBounded(0x100020u, stateIdle, tracker) == 0u &&
+              tracker.pollCount == 0u,
+              "music_241EA8", "state!=1 clears pollCount and returns 0");
 
         check(msae::decomp::music::nextStateOnSwitchRequest(0) == 2u, "music_12FDB8", "active>=0 stops first");
         check(msae::decomp::music::nextStateOnSwitchRequest(-1) == 4u, "music_12FDB8", "active<0 opens directly");
@@ -578,6 +620,724 @@ namespace
                   "collision_264B30_caps", "respects 64-tri and maxContacts=4 caps without overflow");
         }
     }
+
+    // =========================================================================
+    // End-to-end PS2Runtime + EeScheduler regression tests for BUCKETS, VOICES,
+    // and MUSIC hooks (post-IOP stall fixes, stack-frame safety, checkpointDue,
+    // blocking WaitSema via EeDispatcherTransfer, and cross-thread nesting).
+    // =========================================================================
+    namespace hook_test
+    {
+        void setEnvVar(const char *name, const char *value)
+        {
+#ifdef _WIN32
+            _putenv_s(name, value);
+#else
+            setenv(name, value, 1);
+#endif
+        }
+
+        void unsetEnvVar(const char *name)
+        {
+#ifdef _WIN32
+            _putenv_s(name, "");
+#else
+            unsetenv(name);
+#endif
+        }
+
+        void stubNoOp(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        void stubRetZero(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            setReturnU32(ctx, 0u);
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        void stubRetOne(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            setReturnU32(ctx, 1u);
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        // --- BUCKETS 0x23E988 checkpointDue & cross-thread fallback state ---
+        uint32_t g_bucket23EB88Calls = 0u;
+        uint32_t g_bucketOrig23E988Calls = 0u;
+        uint32_t g_bucketCheckpointsTriggered = 0u;
+        bool g_bucketMainCompleted = false;
+
+        void stubOrig23E988(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_bucketOrig23E988Calls;
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        void stub23EB88Checkpoint(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            // Simulate a lifted callee whose backward edge triggers eeCheckpointDue()
+            // repeatedly; old callGuestFunction spun forever once checkpointDue() fired.
+            if (runtime->eeScheduler().checkpointDue(0x00400000u))
+            {
+                ++g_bucketCheckpointsTriggered;
+                // Re-execute this PC on resume (matches generated backward-edge return).
+                return;
+            }
+            ++g_bucket23EB88Calls;
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        void entryRunBucket23E988(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            R5900Context sub = *ctx;
+            msae::decomp::setRegU32(&sub, 4, 0x00180000u); // bucket addr
+            msae::decomp::callGuestAddress(0x23E988u, rdram, &sub, runtime);
+            g_bucketMainCompleted = true;
+            ctx->pc = 0u;
+            runtime->eeScheduler().requestStop();
+        }
+
+        // --- BUCKETS 0x289E88 / 0x289FF0 state ---
+        uint32_t g_vramFlushCalls = 0u;
+        uint32_t g_vramDmaCommits = 0u;
+        uint32_t g_vramDmaLastBytes = 0u;
+
+        void stub28A288Flush(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_vramFlushCalls;
+            const uint32_t ring = getRegU32(ctx, 4);
+            // Bump epoch and reset cursor to base (matches guest ring wrap flush).
+            const uint16_t epoch = static_cast<uint16_t>(msae::decomp::readU16(rdram, ring + 0x20u) + 1u);
+            msae::decomp::writeU16(rdram, ring + 0x20u, epoch);
+            const uint32_t base0 = msae::decomp::readU32(rdram, ring + 0x04u);
+            msae::decomp::writeU32(rdram, ring + 0x0Cu, base0);
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        void stub2BAAD0Commit(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_vramDmaCommits;
+            g_vramDmaLastBytes = getRegU32(ctx, 6);
+            setReturnU32(ctx, 1u);
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        // --- VOICES 0x240528 stack-clobber & blocking semaphore state ---
+        uint32_t g_voiceAllocatedVoiceAddr = 0u;
+        uint32_t g_voiceAllocatedChanCalls = 0u;
+        uint32_t g_voiceFlushCacheCalls = 0u;
+        int g_voiceWaitSemaId = -1;
+        uint32_t g_voice256F70Calls = 0u;
+        bool g_voiceMainCompleted = false;
+
+        void stub2423F8ScribbleStack(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+        {
+            // Simulate a normal MIPS callee allocating a 256-byte frame below $sp
+            // and filling it with 0xDEADBEEF. Under the old 0x240528 bug where
+            // pendingQueueAddr = savedSp - 0x100 while callees received $sp == savedSp,
+            // this clobbered pendingQueueAddr[0..63]!
+            const uint32_t sp = getRegU32(ctx, 29);
+            for (uint32_t off = 4u; off <= 0x100u; off += 4u)
+            {
+                msae::decomp::writeU32(rdram, sp - off, 0xDEADBEEFu);
+            }
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        void stub256DD8AllocChan(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_voiceAllocatedChanCalls;
+            setReturnS32(ctx, 7);
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        void stub255A78KeyOn(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            // Capture bankEntry+0x20 arg to verify valid bankEntry reached 0x242078.
+            g_voiceAllocatedVoiceAddr = getRegU32(ctx, 4);
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        void stub2A2620FlushCache(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_voiceFlushCacheCalls;
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        void stub256F70WaitSema(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            ++g_voice256F70Calls;
+            if (g_voiceWaitSemaId >= 0)
+            {
+                const int sema = g_voiceWaitSemaId;
+                g_voiceWaitSemaId = -1;
+                // Set PC to return address before blocking so wakeup resumes at caller return.
+                ctx->pc = getRegU32(ctx, 31);
+                runtime->eeScheduler().waitSemaphore(sema);
+                return;
+            }
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        int g_peerSemaToSignal = -1;
+        bool g_peerSignaled = false;
+        bool g_peerCalled23E988 = false;
+
+        void peerSignalThreadEntry(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (g_peerCalled23E988)
+            {
+                // Exercise cross-thread nesting guard while main thread is blocked inside a hook.
+                R5900Context sub = *ctx;
+                msae::decomp::setRegU32(&sub, 4, 0x00180000u);
+                msae::decomp::callGuestAddress(0x23E988u, rdram, &sub, runtime);
+            }
+            if (g_peerSemaToSignal >= 0)
+            {
+                const int sema = g_peerSemaToSignal;
+                g_peerSemaToSignal = -1;
+                g_peerSignaled = true;
+                runtime->eeScheduler().signalSemaphore(sema, false);
+                runtime->eeScheduler().transferIfRequested(false);
+            }
+            runtime->eeScheduler().exitCurrent(false);
+        }
+
+        void entryRunVoices240528(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            R5900Context sub = *ctx;
+            msae::decomp::callGuestAddress(0x240528u, rdram, &sub, runtime);
+            g_voiceMainCompleted = true;
+            ctx->pc = 0u;
+            runtime->eeScheduler().requestStop();
+        }
+
+        // --- MUSIC 0x241778 cooperative poll & 0x1083F0 WaitSema state ---
+        uint32_t g_music2583D8Polls = 0u;
+        uint32_t g_music258450Calls = 0u;
+        bool g_music241778Completed = false;
+        bool g_musicPeerRan = false;
+        uint32_t g_music1083F0Entries = 0u;
+        bool g_music1083F0Completed = false;
+        int g_musicLoaderSemaId = -1;
+
+        void stub2583D8ReadFlag(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_music2583D8Polls;
+            setReturnU32(ctx, msae::decomp::readU32(rdram, 0x336080u));
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        void stub258450EndWait(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_music258450Calls;
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        void peerSetMusicTickEntry(uint8_t *rdram, R5900Context *, PS2Runtime *runtime)
+        {
+            g_musicPeerRan = true;
+            msae::decomp::writeU32(rdram, 0x336080u, 1u);
+            runtime->eeScheduler().exitCurrent(false);
+        }
+
+        void entryRunMusic241778(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            R5900Context sub = *ctx;
+            msae::decomp::setRegU32(&sub, 4, 0x00190000u); // streamObj
+            msae::decomp::callGuestAddress(0x241778u, rdram, &sub, runtime);
+            g_music241778Completed = true;
+            ctx->pc = 0u;
+            runtime->eeScheduler().requestStop();
+        }
+
+        void stub1127C8BlockingLoader(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            ++g_music1083F0Entries;
+            if (g_musicLoaderSemaId >= 0)
+            {
+                const int sema = g_musicLoaderSemaId;
+                g_musicLoaderSemaId = -1;
+                setReturnU32(ctx, 0x001A0000u);
+                ctx->pc = getRegU32(ctx, 31);
+                runtime->eeScheduler().waitSemaphore(sema);
+                return;
+            }
+            setReturnU32(ctx, 0x001A0000u);
+            ctx->pc = getRegU32(ctx, 31);
+        }
+
+        void entryRunMusic1083F0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            R5900Context sub = *ctx;
+            msae::decomp::callGuestAddress(0x1083F0u, rdram, &sub, runtime);
+            g_music1083F0Completed = true;
+            ctx->pc = 0u;
+            runtime->eeScheduler().requestStop();
+        }
+    } // namespace hook_test
+
+    void testRuntimeHooksAndScheduler()
+    {
+        // 1. Sub-toggle helper verification before enabling MSAE_DECOMP_ALL.
+        hook_test::unsetEnvVar("MSAE_DECOMP_BUCKETS_VRAM");
+        check(!msae::decomp::subToggleEnabled("MSAE_DECOMP_BUCKETS_VRAM", false),
+              "sub_toggle", "disabled parent always returns false");
+        check(msae::decomp::subToggleEnabled("MSAE_DECOMP_BUCKETS_VRAM", true),
+              "sub_toggle", "enabled parent + unset env defaults true");
+        hook_test::setEnvVar("MSAE_DECOMP_BUCKETS_VRAM", "0");
+        check(!msae::decomp::subToggleEnabled("MSAE_DECOMP_BUCKETS_VRAM", true),
+              "sub_toggle", "explicit 0 overrides enabled parent");
+        hook_test::setEnvVar("MSAE_DECOMP_BUCKETS_VRAM", "1");
+        check(msae::decomp::subToggleEnabled("MSAE_DECOMP_BUCKETS_VRAM", true),
+              "sub_toggle", "explicit 1 keeps sub-group enabled");
+        hook_test::unsetEnvVar("MSAE_DECOMP_BUCKETS_VRAM");
+
+        // Enable all decomp modules for hook installation tests.
+        hook_test::setEnvVar("MSAE_DECOMP_ALL", "1");
+
+        std::vector<uint8_t> rdram(32u * 1024u * 1024u, 0u);
+        PS2Runtime runtime;
+
+        // Register dummy originals at all hooked addresses + required guest callees.
+        const uint32_t origAddrs[] = {
+            0x23E6E0u, 0x23E710u, 0x23E870u, 0x23E988u,
+            0x281830u, 0x282168u, 0x289E88u, 0x289FF0u,
+            0x23FCF8u, 0x240528u, 0x242078u,
+            0x12FDB8u, 0x241778u, 0x241848u, 0x241EA8u, 0x1083F0u,
+        };
+        for (uint32_t addr : origAddrs)
+        {
+            runtime.registerFunction(addr, (addr == 0x23E988u) ? hook_test::stubOrig23E988 : hook_test::stubNoOp);
+        }
+
+        // Register guest callees used by BUCKETS, VOICES, and MUSIC hooks.
+        runtime.registerFunction(0x24DA18u, hook_test::stubNoOp);
+        runtime.registerFunction(0x2817E8u, hook_test::stubNoOp);
+        runtime.registerFunction(0x24E2F8u, hook_test::stubNoOp);
+        runtime.registerFunction(0x24E760u, hook_test::stubNoOp);
+        runtime.registerFunction(0x23EB88u, hook_test::stub23EB88Checkpoint);
+        runtime.registerFunction(0x28A288u, hook_test::stub28A288Flush);
+        runtime.registerFunction(0x2BAAD0u, hook_test::stub2BAAD0Commit);
+        runtime.registerFunction(0x2A4AE0u, hook_test::stubNoOp);
+        runtime.registerFunction(0x2987C8u, hook_test::stubNoOp);
+
+        runtime.registerFunction(0x242730u, hook_test::stubNoOp);
+        runtime.registerFunction(0x256EE0u, hook_test::stubRetOne);
+        runtime.registerFunction(0x2423F8u, hook_test::stub2423F8ScribbleStack);
+        runtime.registerFunction(0x226EC0u, hook_test::stubRetZero);
+        runtime.registerFunction(0x2586F0u, hook_test::stubRetZero);
+        runtime.registerFunction(0x255D68u, hook_test::stubNoOp);
+        runtime.registerFunction(0x2422A8u, hook_test::stubNoOp);
+        runtime.registerFunction(0x299E38u, hook_test::stubNoOp);
+        runtime.registerFunction(0x256DD8u, hook_test::stub256DD8AllocChan);
+        runtime.registerFunction(0x257478u, hook_test::stubRetOne);
+        runtime.registerFunction(0x255A78u, hook_test::stub255A78KeyOn);
+        runtime.registerFunction(0x2572F8u, hook_test::stubNoOp);
+        runtime.registerFunction(0x256F70u, hook_test::stub256F70WaitSema);
+        runtime.registerFunction(0x2A2620u, hook_test::stub2A2620FlushCache);
+
+        runtime.registerFunction(0x258410u, hook_test::stubNoOp);
+        runtime.registerFunction(0x2583B8u, hook_test::stubNoOp);
+        runtime.registerFunction(0x2583D8u, hook_test::stub2583D8ReadFlag);
+        runtime.registerFunction(0x258450u, hook_test::stub258450EndWait);
+        runtime.registerFunction(0x1301B8u, hook_test::stubNoOp);
+        runtime.registerFunction(0x241EB8u, hook_test::stubRetZero);
+        runtime.registerFunction(0x241EC8u, hook_test::stubRetZero);
+        runtime.registerFunction(0x241D58u, hook_test::stubNoOp);
+        runtime.registerFunction(0x241CF8u, hook_test::stubNoOp);
+        runtime.registerFunction(0x108FC8u, hook_test::stubNoOp);
+        runtime.registerFunction(0x109068u, hook_test::stubNoOp);
+        runtime.registerFunction(0x297C04u, hook_test::stubNoOp);
+        runtime.registerFunction(0x241B88u, hook_test::stubRetZero);
+        runtime.registerFunction(0x12DEC8u, hook_test::stubNoOp);
+        runtime.registerFunction(0x241D48u, hook_test::stubNoOp);
+
+        runtime.registerFunction(0x108918u, hook_test::stubNoOp);
+        runtime.registerFunction(0x232FF0u, hook_test::stubRetZero);
+        runtime.registerFunction(0x113A20u, hook_test::stubNoOp);
+        runtime.registerFunction(0x139F00u, hook_test::stubNoOp);
+        runtime.registerFunction(0x25BDC0u, hook_test::stubRetZero);
+        runtime.registerFunction(0x108CF8u, hook_test::stubRetZero);
+        runtime.registerFunction(0x25BDC8u, hook_test::stubNoOp);
+        runtime.registerFunction(0x1127C8u, hook_test::stub1127C8BlockingLoader);
+        runtime.registerFunction(0x10BB08u, hook_test::stubNoOp);
+        runtime.registerFunction(0x108FA0u, hook_test::stubNoOp);
+        runtime.registerFunction(0x298020u, hook_test::stubNoOp);
+
+        // Install all 3 previously-stalled modules.
+        msae::decomp::buckets::installHooks(runtime);
+        msae::decomp::voices::installHooks(runtime);
+        msae::decomp::music::installHooks(runtime);
+
+        // ---------------------------------------------------------------------
+        // Test 1 (BUCKETS): Early-boot null/empty guards + 0x23E988 checkpointDue
+        // ---------------------------------------------------------------------
+        {
+            R5900Context ctx{};
+            msae::decomp::setRegU32(&ctx, 29, 0x01F00000u);
+            msae::decomp::setRegU32(&ctx, 4, 0u);
+            msae::decomp::callGuestAddress(0x23E988u, rdram.data(), &ctx, &runtime);
+            check(hook_test::g_bucket23EB88Calls == 0u, "buckets_23E988_null", "null bucket returns cleanly");
+
+            // Populate 16-item bucket and run inside EeScheduler::run() so checkpointDue() fires.
+            constexpr uint32_t kBucket = 0x00180000u;
+            constexpr uint32_t kItems = 0x00181000u;
+            constexpr uint32_t kItemBase = 0x00182000u;
+            msae::decomp::writeU32(rdram.data(), kBucket + 0x08u, kItems);
+            msae::decomp::writeU32(rdram.data(), kBucket + 0x14u, 16u);
+            for (uint32_t i = 0u; i < 16u; ++i)
+            {
+                const uint32_t item = kItemBase + i * 0x80u;
+                msae::decomp::writeU32(rdram.data(), kItems + (i << 2), item);
+                msae::decomp::writeU8(rdram.data(), item + 0x4Eu, 0xFFu);
+            }
+
+            constexpr uint32_t kEntry = 0x00301000u;
+            constexpr uint32_t kBucketPeer = 0x00301100u;
+            runtime.registerFunction(kEntry, hook_test::entryRunBucket23E988);
+            runtime.registerFunction(kBucketPeer, [](uint8_t *, R5900Context *, PS2Runtime *rt)
+            {
+                rt->eeScheduler().exitCurrent(false);
+            });
+            hook_test::g_bucket23EB88Calls = 0u;
+            hook_test::g_bucketCheckpointsTriggered = 0u;
+            hook_test::g_bucketMainCompleted = false;
+
+            R5900Context mainCtx{};
+            mainCtx.pc = kEntry;
+            msae::decomp::setRegU32(&mainCtx, 29, 0x01F00000u);
+            runtime.eeScheduler().reset(rdram.data(), mainCtx);
+            int oldPrio = 0;
+            runtime.eeScheduler().changePriority(EeScheduler::kMainThreadId, 16, false, oldPrio);
+            EeThreadCreateParams peerParams{};
+            peerParams.entry = kBucketPeer;
+            peerParams.stack = 0x01E80000u;
+            peerParams.stackSize = 0x10000u;
+            peerParams.priority = 16; // same priority -> triggers time-slice checkpointDue() preemption
+            const int peerId = runtime.eeScheduler().createThread(peerParams);
+            check(peerId > 0, "buckets_23E988_sched", "peer thread created");
+            runtime.eeScheduler().startThread(peerId, 0u, mainCtx, false);
+            runtime.eeScheduler().run();
+
+            check(hook_test::g_bucketMainCompleted, "buckets_23E988_sched", "0x23E988 completes under EeScheduler");
+            check(hook_test::g_bucket23EB88Calls == 16u, "buckets_23E988_sched", "all 16 items dispatched");
+            check(hook_test::g_bucketCheckpointsTriggered > 0u,
+                  "buckets_23E988_sched", "checkpointDue fired inside nested call without spinning");
+        }
+
+        // ---------------------------------------------------------------------
+        // Test 2 (BUCKETS): 0x281830 hook override preservation + 0x289E88/0x289FF0 rings
+        // ---------------------------------------------------------------------
+        {
+            constexpr uint32_t kGsCtx = 0x00184000u;
+            constexpr uint32_t kMat = 0x00185000u;
+            constexpr uint32_t kTexSlot = 0x00185200u;
+            constexpr uint32_t kTexHdr = 0x00185400u;
+
+            msae::decomp::writeU32(rdram.data(), kMat + 0x40u, kTexSlot);
+            msae::decomp::writeU32(rdram.data(), kTexSlot + 0x14u, kTexHdr);
+            msae::decomp::writeU16(rdram.data(), kTexSlot + 0x20u, 0x0100u); // basePage
+            msae::decomp::writeU8(rdram.data(), kTexSlot + 0x24u, 8u);
+            msae::decomp::writeU8(rdram.data(), kTexSlot + 0x25u, 8u);
+            msae::decomp::writeU8(rdram.data(), kTexSlot + 0x26u, 0x13u); // PSMT8
+            msae::decomp::writeU8(rdram.data(), kTexSlot + 0x2Du, 1u);
+            msae::decomp::writeU16(rdram.data(), kTexHdr + 0x26u, 0x100u); // hasClut
+            msae::decomp::writeU8(rdram.data(), kTexHdr + 0x2Au, 0u);      // mipCount == 0
+            msae::decomp::writeU8(rdram.data(), kTexHdr + 0x2Du, 2u);      // clutPageOff
+            msae::decomp::writeU8(rdram.data(), kTexHdr + 0x2Eu, 4u);      // clutBlockOff
+            msae::decomp::writeU64(rdram.data(), kGsCtx + 0x458u, 0x8100ull << 42);
+            msae::decomp::writeU32(rdram.data(), 0x32C7E0u, 1u); // enable mxl path
+
+            R5900Context ctx{};
+            msae::decomp::setRegU32(&ctx, 29, 0x01F00000u);
+            msae::decomp::setRegU32(&ctx, 4, kGsCtx);
+            msae::decomp::setRegU32(&ctx, 5, 0u);
+            msae::decomp::setRegU32(&ctx, 6, kMat);
+            msae::decomp::callGuestAddress(0x281830u, rdram.data(), &ctx, &runtime);
+
+            const uint64_t writtenTex0 = msae::decomp::readU64(rdram.data(), kGsCtx + 0x390u);
+            check(((writtenTex0 >> 35) & 0x3ull) == 3ull, "buckets_281830_hook", "override sets TFX=3");
+            check(((writtenTex0 >> 37) & 0x3FFFull) == 0x2044ull, "buckets_281830_hook", "override preserves CBP");
+            check(((writtenTex0 >> 61) & 0x7ull) == 1ull, "buckets_281830_hook", "override preserves CLD");
+
+            // 0x289E88 & 0x289FF0: null guards + full DMA ring + valid wrap & DBP patch
+            {
+                R5900Context nctx{};
+                msae::decomp::setRegU32(&nctx, 29, 0x01F00000u);
+                msae::decomp::setRegU32(&nctx, 4, 0u);
+                msae::decomp::setRegU32(&nctx, 5, kMat);
+                msae::decomp::callGuestAddress(0x289E88u, rdram.data(), &nctx, &runtime);
+                check(getRegU32(&nctx, 2) == 0u, "buckets_289E88_null", "null vramRing returns 0 safely");
+            }
+
+            constexpr uint32_t kRing = 0x00186000u;
+            constexpr uint32_t kDmaObj = 0x00186100u;
+            constexpr uint32_t kDmaBuf = 0x00187000u;
+            constexpr uint32_t kSrcPkts = 0x00188000u;
+
+            // Full DMA buffer (avail < 0x400) returns without committing.
+            msae::decomp::writeU32(rdram.data(), kRing + 0x24u, kDmaObj);
+            msae::decomp::writeU32(rdram.data(), kDmaObj + 0x04u, kDmaBuf);
+            msae::decomp::writeU32(rdram.data(), kDmaObj + 0x14u, kDmaBuf + 0x800u);
+            msae::decomp::writeU32(rdram.data(), kDmaObj + 0x1Cu, 0x800u); // cap == used -> avail == 0
+            hook_test::g_vramDmaCommits = 0u;
+            {
+                R5900Context fctx{};
+                msae::decomp::setRegU32(&fctx, 29, 0x01F00000u);
+                msae::decomp::setRegU32(&fctx, 4, kRing);
+                msae::decomp::setRegU32(&fctx, 5, kTexSlot);
+                msae::decomp::callGuestAddress(0x289FF0u, rdram.data(), &fctx, &runtime);
+                check(hook_test::g_vramDmaCommits == 0u, "buckets_289FF0_full", "full DMA buffer skips emit");
+            }
+
+            // Valid VRAM ring wrap + CLUT + 1 mip upload.
+            msae::decomp::writeU32(rdram.data(), kRing + 0x04u, 0x0100u); // ringBase[0]
+            msae::decomp::writeU32(rdram.data(), kRing + 0x0Cu, 0x011Eu); // cursor near end -> triggers wrap flush
+            msae::decomp::writeU32(rdram.data(), kRing + 0x10u, 0x0020u); // ringSize
+            msae::decomp::writeU32(rdram.data(), kRing + 0x14u, 0u);      // ringIdx
+            msae::decomp::writeU16(rdram.data(), kRing + 0x20u, 5u);      // epoch
+            msae::decomp::writeU32(rdram.data(), kDmaObj + 0x14u, kDmaBuf);
+            msae::decomp::writeU32(rdram.data(), kDmaObj + 0x1Cu, 0x4000u); // plenty of space
+
+            msae::decomp::writeU16(rdram.data(), kTexSlot + 0x22u, 1u); // stale epoch
+            msae::decomp::writeU32(rdram.data(), kTexHdr + 0x14u, kSrcPkts);
+            msae::decomp::writeU8(rdram.data(), kTexHdr + 0x2Bu, 1u);   // 1 mip upload
+            msae::decomp::writeU8(rdram.data(), kTexHdr + 0x2Cu, 4u);   // needs 4 pages (> 2 remaining)
+            msae::decomp::writeU8(rdram.data(), kTexHdr + 0x2Fu, 1u);   // mip 0 pageOff = 1
+            msae::decomp::writeU16(rdram.data(), kTexHdr + 0x44u, 0x80u); // clutOff != endOff
+            msae::decomp::writeU16(rdram.data(), kTexHdr + 0x42u, 0x100u);
+            msae::decomp::writeU64(rdram.data(), kSrcPkts + 0x80u + 32u, 0xABCD000012345678ull);
+            msae::decomp::writeU64(rdram.data(), kSrcPkts + 0x00u + 32u, 0x5555000099999999ull);
+
+            hook_test::g_vramFlushCalls = 0u;
+            hook_test::g_vramDmaCommits = 0u;
+            {
+                R5900Context vctx{};
+                msae::decomp::setRegU32(&vctx, 29, 0x01F00000u);
+                msae::decomp::setRegU32(&vctx, 4, kRing);
+                msae::decomp::setRegU32(&vctx, 5, kMat);
+                msae::decomp::callGuestAddress(0x289E88u, rdram.data(), &vctx, &runtime);
+                check(getRegU32(&vctx, 2) == 1u, "buckets_289E88_wrap", "returns flushed=1 on wrap");
+                check(hook_test::g_vramFlushCalls == 1u, "buckets_289E88_wrap", "invoked 0x28A288 flush");
+                check(hook_test::g_vramDmaCommits == 1u && hook_test::g_vramDmaLastBytes == 0x100u,
+                      "buckets_289FF0_emit", "emitted CLUT + 1 mip = 256 bytes");
+                const uint64_t patchedClut = msae::decomp::readU64(rdram.data(), kDmaBuf + 32u);
+                const uint64_t expectedClutDbp = static_cast<uint64_t>((0x100u + 2u) << 5);
+                check(((patchedClut >> 32) & 0xFFFFull) == expectedClutDbp,
+                      "buckets_289FF0_dbp", "CLUT DBP bits [47:32] patched accurately");
+                check((patchedClut >> 48) == 0xABCDull, "buckets_289FF0_dbp", "upper 16 bits of q2Lo preserved");
+                check(msae::decomp::readU32(rdram.data(), kRing + 0x0Cu) == 0x0104u,
+                      "buckets_289E88_cursor", "ring cursor advanced by 4 pages");
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Test 3 (VOICES): Early-boot null guards + Pass 2 stack-clobber regression
+        // + blocking WaitSema in 0x256F70 via EeScheduler::runNestedCall
+        // ---------------------------------------------------------------------
+        {
+            // Early-boot all-zero counts and null pool pointers.
+            msae::decomp::writeU32(rdram.data(), 0x33067Cu, 0u);
+            msae::decomp::writeU32(rdram.data(), 0x33064Cu, 0u);
+            msae::decomp::writeU32(rdram.data(), 0x33063Cu, 0u);
+            msae::decomp::writeU32(rdram.data(), 0x330678u, 0u);
+            msae::decomp::writeU32(rdram.data(), 0x330648u, 0u);
+            msae::decomp::writeU32(rdram.data(), 0x330638u, 0u);
+            msae::decomp::writeU32(rdram.data(), 0x330628u, 0u);
+            msae::decomp::writeU32(rdram.data(), 0x32F6A8u, 0u);
+            msae::decomp::writeU32(rdram.data(), 0x32F6ACu, 0u);
+
+            hook_test::g_voiceWaitSemaId = -1;
+            hook_test::g_voiceFlushCacheCalls = 0u;
+            {
+                R5900Context ctx{};
+                msae::decomp::setRegU32(&ctx, 29, 0x01F00000u);
+                msae::decomp::callGuestAddress(0x240528u, rdram.data(), &ctx, &runtime);
+                check(hook_test::g_voiceFlushCacheCalls == 1u, "voices_240528_empty", "empty pools return cleanly");
+            }
+
+            // Stack-clobber + WaitSema regression:
+            // Voice 0 is pending (chan=-1); Voice 1 triggers 0x2423F8 which scribbles
+            // [callee_sp - 0x100, callee_sp) with 0xDEADBEEF. Step 5 must still allocate Voice 0!
+            constexpr uint32_t kVoicePool = 0x0018A000u;
+            constexpr uint32_t kBankTable = 0x0018B000u;
+            constexpr uint32_t kBankEntry0 = 0x0018B100u;
+            constexpr uint32_t kBankEntry1 = 0x0018B200u;
+            msae::decomp::writeU32(rdram.data(), 0x330638u, kVoicePool);
+            msae::decomp::writeU32(rdram.data(), 0x33063Cu, 2u);
+            msae::decomp::writeU32(rdram.data(), 0x330628u, kBankTable);
+            msae::decomp::writeU32(rdram.data(), kBankTable + 0u, kBankEntry0);
+            msae::decomp::writeU32(rdram.data(), kBankTable + 4u, kBankEntry1);
+            msae::decomp::writeU32(rdram.data(), kBankEntry0 + 0x20u, 0xCAFE0001u);
+            msae::decomp::writeS32(rdram.data(), kBankEntry1 + 0x1Cu, 44100);
+
+            // Voice 0: pending key-on (bankIdx=0, chan=-1, flags=0, pairIdx=-1)
+            msae::decomp::writeS32(rdram.data(), kVoicePool + 0x00u, 0);
+            msae::decomp::writeS32(rdram.data(), kVoicePool + 0x08u, -1);
+            msae::decomp::writeU32(rdram.data(), kVoicePool + 0x0Cu, 0u);
+            msae::decomp::writeS32(rdram.data(), kVoicePool + 0x14u, -1);
+
+            // Voice 1: active with stop flag 0x40 (triggers 0x2423F8 in Pass 2 AFTER Voice 0 queued!)
+            const uint32_t v1 = kVoicePool + 0x40u;
+            msae::decomp::writeS32(rdram.data(), v1 + 0x00u, 1);
+            msae::decomp::writeS32(rdram.data(), v1 + 0x08u, 5);
+            msae::decomp::writeU32(rdram.data(), v1 + 0x0Cu, 0x40u);
+            msae::decomp::writeS32(rdram.data(), v1 + 0x14u, -1);
+
+            constexpr uint32_t kVoiceEntry = 0x00302000u;
+            constexpr uint32_t kPeerEntry = 0x00302100u;
+            runtime.registerFunction(kVoiceEntry, hook_test::entryRunVoices240528);
+            runtime.registerFunction(kPeerEntry, hook_test::peerSignalThreadEntry);
+
+            hook_test::g_voiceAllocatedVoiceAddr = 0u;
+            hook_test::g_voiceAllocatedChanCalls = 0u;
+            hook_test::g_voiceFlushCacheCalls = 0u;
+            hook_test::g_voice256F70Calls = 0u;
+            hook_test::g_voiceMainCompleted = false;
+            hook_test::g_peerSignaled = false;
+            hook_test::g_peerCalled23E988 = false;
+
+            R5900Context mainCtx{};
+            mainCtx.pc = kVoiceEntry;
+            msae::decomp::setRegU32(&mainCtx, 29, 0x01F00000u);
+            runtime.eeScheduler().reset(rdram.data(), mainCtx);
+            const int semaId = runtime.eeScheduler().createSemaphore(0, 1, 0u, 0u);
+            hook_test::g_voiceWaitSemaId = semaId;
+            hook_test::g_peerSemaToSignal = semaId;
+
+            EeThreadCreateParams peerParams{};
+            peerParams.entry = kPeerEntry;
+            peerParams.stack = 0x01E80000u;
+            peerParams.stackSize = 0x10000u;
+            peerParams.priority = 64; // lower priority than main (16), runs when main blocks on WaitSema
+            const int peerId = runtime.eeScheduler().createThread(peerParams);
+            runtime.eeScheduler().startThread(peerId, 0u, mainCtx, false);
+
+            runtime.eeScheduler().run();
+
+            check(hook_test::g_voiceMainCompleted, "voices_240528_sched", "0x240528 completed after WaitSema wake");
+            check(hook_test::g_peerSignaled, "voices_240528_sched", "peer thread ran and signaled semaphore");
+            check(hook_test::g_voiceAllocatedChanCalls == 1u &&
+                  hook_test::g_voiceAllocatedVoiceAddr == 0xCAFE0001u,
+                  "voices_240528_stack", "pendingQueueAddr survived Pass 2 callee stack frame scribble");
+            check(msae::decomp::readS32(rdram.data(), kVoicePool + 0x08u) == 7,
+                  "voices_240528_alloc", "Voice 0 received allocated SPU2 channel 7");
+            check(hook_test::g_voiceFlushCacheCalls == 1u && hook_test::g_voice256F70Calls == 1u,
+                  "voices_240528_once", "0x240528 resumed cleanly without re-executing from start");
+        }
+
+        // ---------------------------------------------------------------------
+        // Test 4 (MUSIC): 0x241778 cooperative poll loop + 0x241EA8 8-poll bound
+        // ---------------------------------------------------------------------
+        {
+            msae::decomp::music::resetWaitBoundTracker();
+            constexpr uint32_t kStreamObj = 0x00190000u;
+            msae::decomp::writeS32(rdram.data(), kStreamObj + 0x0Cu, -1); // leftId < 0 -> pump no-op
+            msae::decomp::writeS32(rdram.data(), kStreamObj + 0x10u, -1);
+            msae::decomp::writeU32(rdram.data(), kStreamObj + 0x14u, 1u); // state == 1 (pre-buffering)
+            msae::decomp::writeU32(rdram.data(), 0x336080u, 0u);          // initially not ready!
+
+            constexpr uint32_t kMusicEntry = 0x00303000u;
+            constexpr uint32_t kMusicPeer = 0x00303100u;
+            runtime.registerFunction(kMusicEntry, hook_test::entryRunMusic241778);
+            runtime.registerFunction(kMusicPeer, hook_test::peerSetMusicTickEntry);
+
+            hook_test::g_music2583D8Polls = 0u;
+            hook_test::g_music258450Calls = 0u;
+            hook_test::g_music241778Completed = false;
+            hook_test::g_musicPeerRan = false;
+
+            R5900Context mainCtx{};
+            mainCtx.pc = kMusicEntry;
+            msae::decomp::setRegU32(&mainCtx, 29, 0x01F00000u);
+            runtime.eeScheduler().reset(rdram.data(), mainCtx);
+            int oldPrio = 0;
+            runtime.eeScheduler().changePriority(EeScheduler::kMainThreadId, 16, false, oldPrio);
+
+            // Spawn peer thread at same priority (16): only runs if 0x241778 calls yieldGuestPoll()!
+            EeThreadCreateParams peerParams{};
+            peerParams.entry = kMusicPeer;
+            peerParams.stack = 0x01E80000u;
+            peerParams.stackSize = 0x10000u;
+            peerParams.priority = 16;
+            const int peerId = runtime.eeScheduler().createThread(peerParams);
+            check(peerId > 0, "music_241778_yield", "peer thread created");
+            runtime.eeScheduler().startThread(peerId, 0u, mainCtx, false);
+
+            runtime.eeScheduler().run();
+
+            check(hook_test::g_musicPeerRan, "music_241778_yield", "yieldGuestPoll let peer EE thread update 0x336080");
+            check(hook_test::g_music241778Completed, "music_241778_done", "0x241778 exited cleanly without deadlock");
+            check(msae::decomp::readU32(rdram.data(), kStreamObj + 0x14u) == 2u,
+                  "music_241778_bound", "0x241EA8 8-poll safety bound promoted stalled state 1->2");
+            check(hook_test::g_music258450Calls == 1u, "music_241778_epilogue", "0x258450 end-wait called");
+        }
+
+        // ---------------------------------------------------------------------
+        // Test 5 (MUSIC): 0x12FDB8 early-boot null states + 0x1083F0 WaitSema +
+        // cross-thread nesting fallback verification
+        // ---------------------------------------------------------------------
+        {
+            // 0x12FDB8 with null stream pool (0x330648 == 0) across states 0..5.
+            msae::decomp::writeU32(rdram.data(), 0x330648u, 0u);
+            msae::decomp::writeU32(rdram.data(), 0x32692Cu, 0u);
+            msae::decomp::writeS32(rdram.data(), 0x327CA4u, 0);
+            msae::decomp::writeS32(rdram.data(), 0x327CA8u, 0);
+            for (uint32_t st = 0u; st <= 5u; ++st)
+            {
+                msae::decomp::writeU32(rdram.data(), 0x327CA0u, st);
+                R5900Context ctx{};
+                msae::decomp::setRegU32(&ctx, 29, 0x01F00000u);
+                msae::decomp::callGuestAddress(0x12FDB8u, rdram.data(), &ctx, &runtime);
+            }
+            check(msae::decomp::readU32(rdram.data(), 0x327CA0u) == 0u,
+                  "music_12FDB8_null_pool", "state 5 with null pool safely resets to state 0");
+
+            // 0x1083F0 calling blocking 0x1127C8 (WaitSema) while peer thread enters 0x23E988
+            // (verifying cross-thread nesting guard routes peer to g_orig23E988!).
+            constexpr uint32_t kLoaderEntry = 0x00304000u;
+            constexpr uint32_t kPeerEntry = 0x00302100u;
+            runtime.registerFunction(kLoaderEntry, hook_test::entryRunMusic1083F0);
+            runtime.registerFunction(kPeerEntry, hook_test::peerSignalThreadEntry);
+
+            hook_test::g_music1083F0Entries = 0u;
+            hook_test::g_music1083F0Completed = false;
+            hook_test::g_bucketOrig23E988Calls = 0u;
+            hook_test::g_peerSignaled = false;
+            hook_test::g_peerCalled23E988 = true;
+            msae::decomp::writeU32(rdram.data(), 0x32D410u, 0u);
+
+            R5900Context mainCtx{};
+            mainCtx.pc = kLoaderEntry;
+            msae::decomp::setRegU32(&mainCtx, 29, 0x01F00000u);
+            runtime.eeScheduler().reset(rdram.data(), mainCtx);
+            const int loaderSema = runtime.eeScheduler().createSemaphore(0, 1, 0u, 0u);
+            hook_test::g_musicLoaderSemaId = loaderSema;
+            hook_test::g_peerSemaToSignal = loaderSema;
+
+            EeThreadCreateParams peerParams{};
+            peerParams.entry = kPeerEntry;
+            peerParams.stack = 0x01E80000u;
+            peerParams.stackSize = 0x10000u;
+            peerParams.priority = 64;
+            const int peerId = runtime.eeScheduler().createThread(peerParams);
+            runtime.eeScheduler().startThread(peerId, 0u, mainCtx, false);
+
+            runtime.eeScheduler().run();
+
+            check(hook_test::g_music1083F0Completed, "music_1083F0_sched", "0x1083F0 finished after WaitSema wake");
+            check(hook_test::g_music1083F0Entries == 1u,
+                  "music_1083F0_once", "0x1083F0 did not re-execute 0x1127C8 on wakeup");
+            check(msae::decomp::readU32(rdram.data(), 0x32D410u) == 1u,
+                  "music_1083F0_epilogue", "0x1083F0 ran epilogue and set rider availability flag");
+            check(hook_test::g_bucketOrig23E988Calls == 1u,
+                  "cross_thread_nest_guard",
+                  "peer thread fell back to g_orig23E988 while main thread held nested hook");
+        }
+    }
 } // namespace
 
 int main()
@@ -591,6 +1351,7 @@ int main()
     testAudio3DModule();
     testVoiceAndReverbModules();
     testGraphicsEnhancements();
+    testRuntimeHooksAndScheduler();
 
     if (g_failures == 0)
     {

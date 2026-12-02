@@ -78,19 +78,24 @@ namespace msae::decomp::voices
         void run242078Body(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime,
                            uint32_t voiceAddr, uint32_t bankEntryAddr)
         {
+            if (voiceAddr == 0u)
+                return;
             if (readS32(rdram, voiceAddr + 0x08u) != -1)
                 return;
 
-            const int32_t chan = static_cast<int32_t>(call2Arg(0x256DD8u, 0u, 0x2Bu, rdram, ctx, runtime));
+            R5900Context frameCtx = *ctx;
+            setRegU32(&frameCtx, 29, getRegU32(ctx, 29) - 0x30u);
+
+            const int32_t chan = static_cast<int32_t>(call2Arg(0x256DD8u, 0u, 0x2Bu, rdram, &frameCtx, runtime));
             if (chan == -1 || bankEntryAddr == 0u)
                 return;
 
-            const uint32_t spuPitch = call1Arg(0x257478u, readU32(rdram, voiceAddr + 0x04u), rdram, ctx, runtime);
+            const uint32_t spuPitch = call1Arg(0x257478u, readU32(rdram, voiceAddr + 0x04u), rdram, &frameCtx, runtime);
             const uint32_t flags = readU32(rdram, voiceAddr + 0x0Cu);
             const uint32_t loopArg = ((flags >> 1) ^ 1u) & 1u;
 
             {
-                R5900Context sub = *ctx;
+                R5900Context sub = frameCtx;
                 setRegU32(&sub, 4, readU32(rdram, bankEntryAddr + 0x20u));
                 setRegU32(&sub, 5, static_cast<uint32_t>(chan));
                 setRegU32(&sub, 6, 0u);
@@ -104,12 +109,19 @@ namespace msae::decomp::voices
 
             writeS32(rdram, voiceAddr + 0x08u, chan);
             writeU32(rdram, voiceAddr + 0x0Cu, readU32(rdram, voiceAddr + 0x0Cu) | 8u);
-            call1Arg(0x2572F8u, static_cast<uint32_t>(chan), rdram, ctx, runtime);
+            call1Arg(0x2572F8u, static_cast<uint32_t>(chan), rdram, &frameCtx, runtime);
             writeU32(rdram, voiceAddr + 0x10u, 1u);
         }
 
+        bool g_hook242078Active = false;
+
         void hook242078(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            if (shouldFallbackToGuestOnCrossThreadNest(runtime) && g_orig242078)
+            {
+                g_orig242078(rdram, ctx, runtime);
+                return;
+            }
             run242078Body(rdram, ctx, runtime, getRegU32(ctx, 4), getRegU32(ctx, 5));
             finishHookReturn(ctx);
         }
@@ -118,36 +130,60 @@ namespace msae::decomp::voices
         // pending-voice sort/allocation, and SPU2 reverb transition epilogue.
         void hook240528(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            if (shouldFallbackToGuestOnCrossThreadNest(runtime) && g_orig240528)
+            {
+                g_orig240528(rdram, ctx, runtime);
+                return;
+            }
+
+            // Reserve a full 320-byte guest frame matching 0x240528 (`addiu sp, sp, -320`).
+            // pendingQueueAddr occupies [frameSp, frameSp + 0x100); passing frameSp as $sp
+            // to every callee prevents Pass 2 guest calls from clobbering queued pointers.
+            const uint32_t savedSp = getRegU32(ctx, 29);
+            const uint32_t frameSp = savedSp - 0x140u;
+            const uint32_t pendingQueueAddr = frameSp;
+            R5900Context frameCtx = *ctx;
+            setRegU32(&frameCtx, 29, frameSp);
+
             // Step 1: Update all active 3D emitter/listener pairs (stride 0x24).
             for (uint32_t i = 0u; i < readU32(rdram, 0x33067Cu); ++i)
             {
-                const uint32_t pairAddr = readU32(rdram, 0x330678u) + i * 0x24u;
+                const uint32_t pairBase = readU32(rdram, 0x330678u);
+                if (pairBase == 0u)
+                    break;
+                const uint32_t pairAddr = pairBase + i * 0x24u;
                 if (readS32(rdram, pairAddr + 0x04u) != -1 && readS32(rdram, pairAddr + 0x00u) != -1)
                 {
-                    call1Arg(0x242730u, pairAddr, rdram, ctx, runtime);
+                    call1Arg(0x242730u, pairAddr, rdram, &frameCtx, runtime);
                 }
             }
 
             // Step 2: Pump all active stereo streams (stride 0x20).
             for (uint32_t i = 0u; i < readU32(rdram, 0x33064Cu); ++i)
             {
-                const uint32_t streamAddr = readU32(rdram, 0x330648u) + (i << 5);
-                call1Arg(0x241848u, streamAddr, rdram, ctx, runtime);
+                const uint32_t streamBase = readU32(rdram, 0x330648u);
+                if (streamBase == 0u)
+                    break;
+                const uint32_t streamAddr = streamBase + (i << 5);
+                call1Arg(0x241848u, streamAddr, rdram, &frameCtx, runtime);
             }
 
             // Step 3: Pass 1 over voice pool (stride 0x40) — update active volumes/pitch & dirty flag.
             for (uint32_t i = 0u; i < readU32(rdram, 0x33063Cu); ++i)
             {
-                const uint32_t voice = readU32(rdram, 0x330638u) + (i << 6);
+                const uint32_t voiceBase = readU32(rdram, 0x330638u);
+                if (voiceBase == 0u)
+                    break;
+                const uint32_t voice = voiceBase + (i << 6);
                 const int32_t chan = readS32(rdram, voice + 0x08u);
                 if (chan < 0)
                     continue;
 
-                const uint32_t playing = call1Arg(0x256EE0u, static_cast<uint32_t>(chan), rdram, ctx, runtime);
+                const uint32_t playing = call1Arg(0x256EE0u, static_cast<uint32_t>(chan), rdram, &frameCtx, runtime);
                 if (playing == 0u && (readU32(rdram, voice + 0x0Cu) & 2u) == 0u)
                 {
-                    const uint32_t status = call1Arg(0x256EE0u, readU32(rdram, voice + 0x08u), rdram, ctx, runtime);
-                    call3Arg(0x2423F8u, voice, 0x195u, status, rdram, ctx, runtime);
+                    const uint32_t status = call1Arg(0x256EE0u, readU32(rdram, voice + 0x08u), rdram, &frameCtx, runtime);
+                    call3Arg(0x2423F8u, voice, 0x195u, status, rdram, &frameCtx, runtime);
                     continue;
                 }
 
@@ -165,19 +201,19 @@ namespace msae::decomp::voices
                         const float catL = readF32(rdram, 0x346C78u + (readU32(rdram, voice + 0x3Cu) << 2));
                         const float volLF = (readF32(rdram, pairAddr + 0x0Cu) * voiceGain) *
                                             u32ToF32Exact(readU32(rdram, voice + 0x20u)) * catL;
-                        writeU32(rdram, voice + 0x18u, callGuestFloatToInt(volLF, rdram, ctx, runtime));
+                        writeU32(rdram, voice + 0x18u, callGuestFloatToInt(volLF, rdram, &frameCtx, runtime));
 
                         const float catR = readF32(rdram, 0x346C78u + (readU32(rdram, voice + 0x3Cu) << 2));
                         const float volRF = (readF32(rdram, pairAddr + 0x10u) * readF32(rdram, voice + 0x30u)) *
                                             u32ToF32Exact(readU32(rdram, voice + 0x24u)) * catR;
-                        writeU32(rdram, voice + 0x1Cu, callGuestFloatToInt(volRF, rdram, ctx, runtime));
+                        writeU32(rdram, voice + 0x1Cu, callGuestFloatToInt(volRF, rdram, &frameCtx, runtime));
                     }
                     else if (playFlag == 0u) // Left only
                     {
                         const float catL = readF32(rdram, 0x346C78u + (readU32(rdram, voice + 0x3Cu) << 2));
                         const float volLF = (readF32(rdram, pairAddr + 0x0Cu) * voiceGain) *
                                             u32ToF32Exact(readU32(rdram, voice + 0x20u)) * catL;
-                        writeU32(rdram, voice + 0x18u, callGuestFloatToInt(volLF, rdram, ctx, runtime));
+                        writeU32(rdram, voice + 0x18u, callGuestFloatToInt(volLF, rdram, &frameCtx, runtime));
                         writeU32(rdram, voice + 0x1Cu, 0u);
                     }
                     else if (playFlag == 1u) // Right only (reads pair+0x0C, exact original behavior)
@@ -186,11 +222,11 @@ namespace msae::decomp::voices
                         const float catR = readF32(rdram, 0x346C78u + (readU32(rdram, voice + 0x3Cu) << 2));
                         const float volRF = (readF32(rdram, pairAddr + 0x0Cu) * voiceGain) *
                                             u32ToF32Exact(readU32(rdram, voice + 0x24u)) * catR;
-                        writeU32(rdram, voice + 0x1Cu, callGuestFloatToInt(volRF, rdram, ctx, runtime));
+                        writeU32(rdram, voice + 0x1Cu, callGuestFloatToInt(volRF, rdram, &frameCtx, runtime));
                     }
                     else
                     {
-                        call2Arg(0x2987C8u, 0x0031DF30u, playFlag, rdram, ctx, runtime);
+                        call2Arg(0x2987C8u, 0x0031DF30u, playFlag, rdram, &frameCtx, runtime);
                         writeU32(rdram, voice + 0x18u, 0u);
                         writeU32(rdram, voice + 0x1Cu, 0u);
                     }
@@ -216,14 +252,14 @@ namespace msae::decomp::voices
 
                     const float catL = readF32(rdram, 0x346C78u + (readU32(rdram, voice + 0x3Cu) << 2));
                     const float volLF = (u32ToF32Exact(readU32(rdram, voice + 0x20u)) * readF32(rdram, voice + 0x30u)) * catL;
-                    writeU32(rdram, voice + 0x18u, callGuestFloatToInt(volLF, rdram, ctx, runtime));
+                    writeU32(rdram, voice + 0x18u, callGuestFloatToInt(volLF, rdram, &frameCtx, runtime));
 
                     const float catR = readF32(rdram, 0x346C78u + (readU32(rdram, voice + 0x3Cu) << 2));
                     const float volRF = (u32ToF32Exact(readU32(rdram, voice + 0x24u)) * readF32(rdram, voice + 0x30u)) * catR;
-                    writeU32(rdram, voice + 0x1Cu, callGuestFloatToInt(volRF, rdram, ctx, runtime));
+                    writeU32(rdram, voice + 0x1Cu, callGuestFloatToInt(volRF, rdram, &frameCtx, runtime));
                 }
 
-                const uint32_t hwVol = call1Arg(0x2586F0u, readU32(rdram, voice + 0x08u), rdram, ctx, runtime);
+                const uint32_t hwVol = call1Arg(0x2586F0u, readU32(rdram, voice + 0x08u), rdram, &frameCtx, runtime);
                 const uint32_t hwL = hwVol >> 16;
                 const uint32_t hwR = hwVol & 0xFFFFu;
                 if (readU32(rdram, voice + 0x18u) != hwL ||
@@ -235,13 +271,14 @@ namespace msae::decomp::voices
             }
 
             // Step 4: Pass 2 over voice pool — stop/update active voices, collect pending key-ons (max 64).
-            const uint32_t savedSp = getRegU32(ctx, 29);
-            const uint32_t pendingQueueAddr = savedSp - 0x100u; // 64 * 4 bytes
             int32_t pendingCount = 0;
 
             for (uint32_t i = 0u; i < readU32(rdram, 0x33063Cu); ++i)
             {
-                const uint32_t voice = readU32(rdram, 0x330638u) + (i << 6);
+                const uint32_t voiceBase = readU32(rdram, 0x330638u);
+                if (voiceBase == 0u)
+                    break;
+                const uint32_t voice = voiceBase + (i << 6);
                 const int32_t bankIdx = readS32(rdram, voice + 0x00u);
                 if (bankIdx == -1)
                     continue;
@@ -253,7 +290,7 @@ namespace msae::decomp::voices
                 {
                     if ((flags & 0x40u) != 0u)
                     {
-                        call3Arg(0x2423F8u, voice, 0x1E0u, 0xFFFFFFFFu, rdram, ctx, runtime);
+                        call3Arg(0x2423F8u, voice, 0x1E0u, 0xFFFFFFFFu, rdram, &frameCtx, runtime);
                         continue;
                     }
                     bool keep = true;
@@ -264,7 +301,7 @@ namespace msae::decomp::voices
                         if (readF32(rdram, pairAddr + 0x0Cu) == 0.0f &&
                             readF32(rdram, pairAddr + 0x10u) == 0.0f)
                         {
-                            call3Arg(0x2423F8u, voice, 0x1EDu, 0xFFFFFFFFu, rdram, ctx, runtime);
+                            call3Arg(0x2423F8u, voice, 0x1EDu, 0xFFFFFFFFu, rdram, &frameCtx, runtime);
                             keep = false;
                         }
                     }
@@ -278,14 +315,14 @@ namespace msae::decomp::voices
                 {
                     if ((flags & 0x40u) != 0u)
                     {
-                        call1Arg(0x255D68u, static_cast<uint32_t>(chan), rdram, ctx, runtime);
-                        const uint32_t status = call1Arg(0x256EE0u, readU32(rdram, voice + 0x08u), rdram, ctx, runtime);
-                        call3Arg(0x2423F8u, voice, 0x208u, status, rdram, ctx, runtime);
+                        call1Arg(0x255D68u, static_cast<uint32_t>(chan), rdram, &frameCtx, runtime);
+                        const uint32_t status = call1Arg(0x256EE0u, readU32(rdram, voice + 0x08u), rdram, &frameCtx, runtime);
+                        call3Arg(0x2423F8u, voice, 0x208u, status, rdram, &frameCtx, runtime);
                     }
                     else if ((flags & 0x5A0u) != 0u)
                     {
                         const uint32_t bankEntry = readU32(rdram, readU32(rdram, 0x330628u) + (static_cast<uint32_t>(bankIdx) << 2));
-                        call2Arg(0x2422A8u, voice, bankEntry, rdram, ctx, runtime);
+                        call2Arg(0x2422A8u, voice, bankEntry, rdram, &frameCtx, runtime);
 
                         const uint32_t curFlags = readU32(rdram, voice + 0x0Cu);
                         const uint32_t cleared = curFlags & ~0x5A0u;
@@ -301,9 +338,9 @@ namespace msae::decomp::voices
             }
 
             // Step 5: Sort pending voices with 0x23FCF8 and allocate/key-on each via 0x242078.
+            if (pendingCount > 1)
             {
-                R5900Context sub = *ctx;
-                setRegU32(&sub, 29, pendingQueueAddr);
+                R5900Context sub = frameCtx;
                 setRegU32(&sub, 4, pendingQueueAddr);
                 setRegU32(&sub, 5, static_cast<uint32_t>(pendingCount));
                 setRegU32(&sub, 6, 4u);
@@ -315,16 +352,18 @@ namespace msae::decomp::voices
             {
                 const uint32_t voice = readU32(rdram, pendingQueueAddr + (static_cast<uint32_t>(i) << 2));
                 const uint32_t bankIdx = readU32(rdram, voice + 0x00u);
-                const uint32_t bankEntry = readU32(rdram, readU32(rdram, 0x330628u) + (bankIdx << 2));
-                R5900Context sub = *ctx;
-                setRegU32(&sub, 29, pendingQueueAddr);
-                run242078Body(rdram, &sub, runtime, voice, bankEntry);
+                const uint32_t bankTable = readU32(rdram, 0x330628u);
+                const uint32_t bankEntry = (bankTable != 0u) ? readU32(rdram, bankTable + (bankIdx << 2)) : 0u;
+                if (g_hook242078Active)
+                    run242078Body(rdram, &frameCtx, runtime, voice, bankEntry);
+                else
+                    call2Arg(0x242078u, voice, bankEntry, rdram, &frameCtx, runtime);
             }
 
             // Step 6: Reverb zone transition epilogue (0x240C18..0x240CA8) + MultiStream flush + sync.
-            reverb::applyReverbZoneTransition(rdram, ctx, runtime);
-            call1Arg(0x256F70u, 1u, rdram, ctx, runtime);
-            call1Arg(0x2A2620u, 0u, rdram, ctx, runtime);
+            reverb::applyReverbZoneTransition(rdram, &frameCtx, runtime);
+            call1Arg(0x256F70u, 1u, rdram, &frameCtx, runtime);
+            call1Arg(0x2A2620u, 0u, rdram, &frameCtx, runtime);
 
             finishHookReturn(ctx);
         }
@@ -354,15 +393,34 @@ namespace msae::decomp::voices
         if (!isEnabled())
             return;
 
-        g_orig23FCF8 = runtime.lookupFunction(0x23FCF8u);
-        g_orig240528 = runtime.lookupFunction(0x240528u);
-        g_orig242078 = runtime.lookupFunction(0x242078u);
+        const bool cmpEnabled = subToggleEnabled("MSAE_DECOMP_VOICES_CMP", true);
+        const bool mixerEnabled = subToggleEnabled("MSAE_DECOMP_VOICES_MIXER", true);
+        const bool allocEnabled = subToggleEnabled("MSAE_DECOMP_VOICES_ALLOC", true);
 
-        if (g_orig23FCF8)
-            runtime.replaceFunction(0x23FCF8u, hook23FCF8);
-        if (g_orig240528)
-            runtime.replaceFunction(0x240528u, hook240528);
-        if (g_orig242078)
-            runtime.replaceFunction(0x242078u, hook242078);
+        g_hook242078Active = false;
+
+        if (cmpEnabled)
+        {
+            g_orig23FCF8 = runtime.hasFunction(0x23FCF8u) ? runtime.lookupFunction(0x23FCF8u) : nullptr;
+            if (g_orig23FCF8)
+                runtime.replaceFunction(0x23FCF8u, hook23FCF8);
+        }
+
+        if (mixerEnabled)
+        {
+            g_orig240528 = runtime.hasFunction(0x240528u) ? runtime.lookupFunction(0x240528u) : nullptr;
+            if (g_orig240528)
+                runtime.replaceFunction(0x240528u, hook240528);
+        }
+
+        if (allocEnabled)
+        {
+            g_orig242078 = runtime.hasFunction(0x242078u) ? runtime.lookupFunction(0x242078u) : nullptr;
+            if (g_orig242078)
+            {
+                runtime.replaceFunction(0x242078u, hook242078);
+                g_hook242078Active = true;
+            }
+        }
     }
 } // namespace msae::decomp::voices

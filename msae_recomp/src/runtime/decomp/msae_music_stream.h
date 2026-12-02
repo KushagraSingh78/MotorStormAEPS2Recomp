@@ -18,6 +18,7 @@ namespace msae::decomp::music
     // Strict 1:1 check of stream state==1 with the existing 8-poll bring-up safety bound
     // (matches main.cpp::boundedStreamWaitCheck).
     uint32_t checkPrebufferingBounded(uint32_t objAddr, uint32_t &inOutState, StreamWaitBoundState &tracker);
+    void resetWaitBoundTracker();
 
     // Pure state transition helper for 0x12FDB8 state 1 -> {2, 4}.
     uint32_t nextStateOnSwitchRequest(int32_t activeHandle);
