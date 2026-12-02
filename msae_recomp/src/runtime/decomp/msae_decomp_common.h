@@ -25,7 +25,7 @@
 
 namespace msae::decomp
 {
-    constexpr uint32_t kRdramMask = 0x1FFFFFFFu;
+    constexpr uint32_t kRdramMask = PS2_RAM_MASK; // 0x01FFFFFFu (32 MiB RDRAM; masks 0x00/0x20/0x30/0x80/0xA0 mirrors)
     constexpr uint32_t kMaxDiffLogsPerSite = 16u;
 
     inline bool parseEnvBool(const char *val, bool defaultValue)
