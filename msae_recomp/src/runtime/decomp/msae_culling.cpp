@@ -141,6 +141,8 @@ namespace msae::decomp::culling
             }
         }
 
+        CullCameraInputs g_lastCullInputs{};
+
         // 0x253448: Frustum OBB corner cull (pure leaf).
         void hook253448(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
@@ -149,14 +151,10 @@ namespace msae::decomp::culling
             const uint32_t worldMatAddr = getRegU32(ctx, 6);
             const uint32_t outMinZAddr = getRegU32(ctx, 7);
 
-            const uint32_t camPtr = readU32(rdram, 0x32C4D8u);
-            const float nearZ = readF32(rdram, camPtr + 0xC4u);
-            const float farZ = readF32(rdram, camPtr + 0xC8u);
-
-            float viewMat[16];
-            std::memcpy(viewMat, rdram + 0x331C40u, sizeof(viewMat));
-            float planes[4][4];
-            std::memcpy(planes, rdram + 0x331CC0u, sizeof(planes));
+            const CullCameraInputs camInputs = readCullCameraInputs(rdram);
+            g_lastCullInputs = camInputs;
+            const float nearZ = camInputs.nearZ;
+            const float farZ = camInputs.farZ;
 
             float worldMat[16];
             const float *worldPtr = nullptr;
@@ -167,6 +165,8 @@ namespace msae::decomp::culling
             }
 
             const auto *cornersPtr = reinterpret_cast<const float(*)[4]>(rdram + (cornersAddr & kRdramMask));
+            const float (&viewMat)[16] = camInputs.viewMat;
+            const float (&planes)[4][4] = camInputs.frustumPlanes;
 
             if (diffVerifyEnabled() && g_orig253448)
             {
@@ -718,6 +718,31 @@ namespace msae::decomp::culling
         if (maxXA < maxXB)
             return 1;
         return 2;
+    }
+
+    CullCameraInputs readCullCameraInputs(const uint8_t *rdram)
+    {
+        CullCameraInputs out{};
+        if (rdram == nullptr)
+            return out;
+
+        const uint32_t camPtr = readU32(rdram, 0x32C4D8u);
+        out.camPtr = camPtr;
+        if (camPtr != 0u)
+        {
+            out.fovY = readF32(rdram, camPtr + 0xC0u);
+            out.nearZ = readF32(rdram, camPtr + 0xC4u);
+            out.farZ = readF32(rdram, camPtr + 0xC8u);
+            out.valid = true;
+        }
+        std::memcpy(out.viewMat, rdram + 0x331C40u, sizeof(out.viewMat));
+        std::memcpy(out.frustumPlanes, rdram + 0x331CC0u, sizeof(out.frustumPlanes));
+        return out;
+    }
+
+    const CullCameraInputs &lastCullCameraInputs()
+    {
+        return g_lastCullInputs;
     }
 
     void installHooks(PS2Runtime &runtime)

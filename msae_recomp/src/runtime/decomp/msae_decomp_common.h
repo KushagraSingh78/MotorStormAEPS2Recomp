@@ -113,6 +113,20 @@ namespace msae::decomp
         return masterDecompEnabled() || autoEnable;
     }
 
+    // Opt-in toggle for newly decompiled modules: default OFF unless the module's
+    // own env var is set or MSAE_DECOMP_ALL is explicitly set to truthy.
+    // An explicit MSAE_DECOMP_<MODULE>=0 overrides MSAE_DECOMP_ALL=1.
+    inline bool optInModuleToggleEnabled(const char *envName)
+    {
+        const char *specific = std::getenv(envName);
+        if (specific && specific[0] != '\0')
+            return parseEnvBool(specific, false);
+        const char *all = std::getenv("MSAE_DECOMP_ALL");
+        if (all && all[0] != '\0')
+            return parseEnvBool(all, false);
+        return false;
+    }
+
     inline bool subToggleEnabled(const char *envName, bool parentEnabled)
     {
         if (!parentEnabled)

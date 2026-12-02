@@ -2239,5 +2239,55 @@ void register_ps2_vu1_tests()
                 t.Equals(state.pc, pc, "fallback must leave PC intact");
             }
         });
+
+        tc.Run("World VU1 overlays (Slot 3 Overlay D & Slot 5 Overlay F) cover all 5 entry PCs and reject non-matching microcode cleanly", [](TestCase &t)
+        {
+            const uint32_t worldPcs[] = {0x1DD8u, 0x1F08u, 0x1340u, 0x1440u, 0x14E0u};
+            for (uint32_t pc : worldPcs)
+            {
+                t.IsTrue(ps2_vu1_hle::isWorldOverlayEntryPc(pc), "World overlay entry PC must be recognized");
+            }
+            t.IsFalse(ps2_vu1_hle::isWorldOverlayEntryPc(0x1B40u), "Overlay A loader must not match World");
+            t.IsFalse(ps2_vu1_hle::isWorldOverlayEntryPc(0x24C0u), "Overlay B loader must not match World");
+            t.IsFalse(ps2_vu1_hle::isWorldOverlayEntryPc(0x0ED0u), "internal Slot 3 clipper must not be top-level entry");
+            t.IsFalse(ps2_vu1_hle::isWorldOverlayEntryPc(0x0870u), "internal cull/clip PC must not be top-level entry");
+
+            // Null / short buffer guards
+            {
+                ps2_vu1_hle::Vu1HleLegContext badCtx{};
+                t.IsFalse(ps2_vu1_hle::tryRunWorldOverlayLeg(badCtx), "null context must return false");
+            }
+
+            Vu1Fixture fx;
+            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+
+            for (uint32_t pc : worldPcs)
+            {
+                writeVuInstructionPair(fx.code, pc, 0u, kVuUpperNop);
+                VU1State state{};
+                state.pc = pc;
+                state.vi[4] = 0x0084;
+
+                uint32_t kicks = 0u;
+                ps2_vu1_hle::Vu1HleLegContext ctx{};
+                ctx.state = &state;
+                ctx.vuCode = fx.code;
+                ctx.codeSize = PS2_VU1_CODE_SIZE;
+                ctx.codeGeneration = 200ull + pc;
+                ctx.vuData = fx.data;
+                ctx.dataSize = PS2_VU1_DATA_SIZE;
+                ctx.xgkickUser = &kicks;
+                ctx.xgkick = [](void *user, uint32_t)
+                {
+                    ++(*static_cast<uint32_t *>(user));
+                };
+
+                t.IsFalse(ps2_vu1_hle::tryRunWorldOverlayLeg(ctx),
+                          "non-matching microcode hash must cleanly fall back to VU1 JIT");
+                t.Equals(kicks, 0u, "fallback must not issue XGKICK");
+                t.Equals(state.pc, pc, "fallback must leave PC intact");
+                t.Equals(state.vi[4], static_cast<int32_t>(0x0084), "fallback must leave VI regs intact");
+            }
+        });
     });
 }

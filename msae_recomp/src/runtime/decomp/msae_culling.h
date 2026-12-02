@@ -25,6 +25,24 @@ namespace msae::decomp::culling
                                       const float halfExtB[3],
                                       float scratchCornersOut[8][4]);
 
+    // Read-only camera/frustum inputs observed by 0x253448 for downstream LOD/projection inspection.
+    struct CullCameraInputs
+    {
+        uint32_t camPtr = 0u;
+        float fovY = 0.0f;
+        float nearZ = 0.0f;
+        float farZ = 0.0f;
+        float viewMat[16] = {};
+        float frustumPlanes[4][4] = {};
+        bool valid = false;
+    };
+
+    // Read-only helper extracting the exact guest camera/frustum inputs used by 0x253448.
+    CullCameraInputs readCullCameraInputs(const uint8_t *rdram);
+
+    // Last camera/frustum inputs captured during 0x253448 execution (read-only seam, zero behavioral effect).
+    const CullCameraInputs &lastCullCameraInputs();
+
     // Scale far clip distance for extended draw distance (identity when drawDistScale == 1.0f).
     float applyDrawDistanceScale(float farZ, float drawDistScale);
 
