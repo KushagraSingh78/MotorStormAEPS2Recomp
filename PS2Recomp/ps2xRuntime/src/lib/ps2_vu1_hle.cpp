@@ -2279,6 +2279,10 @@ namespace ps2_vu1_hle
                                 if (directMode)
                                 {
                                     transformAndPack(true, true);
+                                    if (gpuMode)
+                                    {
+                                        cVi02 = s16(readU16(vuData, static_cast<uint32_t>(cVi07 - 3), 3u));
+                                    }
                                 }
                                 if (!kernelHleDiffEnabled())
                                 {
@@ -2313,7 +2317,12 @@ namespace ps2_vu1_hle
                                     st->vi[5] = cVi05;
                                     st->vi[6] = vi[6];
                                     st->vi[7] = cVi07;
+                                    st->vi[8] = vi[8];
+                                    st->vi[9] = vi[9];
                                     st->vi[10] = cVi10;
+                                    st->vi[11] = vi[11];
+                                    st->vi[12] = vi[12];
+                                    st->vi[13] = vi[13];
                                     st->vi[14] = 737;
                                     st->vi[15] = 930;
                                     st->pc = 0x0e60u;

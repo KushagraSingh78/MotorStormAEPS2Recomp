@@ -2289,5 +2289,114 @@ void register_ps2_vu1_tests()
                 t.Equals(state.vi[4], static_cast<int32_t>(0x0084), "fallback must leave VI regs intact");
             }
         });
+
+        tc.Run("Card 2 Overlay A guards null/non-matching fallback and GPU VU1 ADC-restart strip", [](TestCase &t)
+        {
+            // Null / short buffer guards for tryRunOverlayALeg
+            {
+                ps2_vu1_hle::Vu1HleLegContext badCtx{};
+                t.IsFalse(ps2_vu1_hle::tryRunOverlayALeg(badCtx), "null Overlay A context must return false");
+            }
+
+            Vu1Fixture fx;
+            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+            for (uint32_t pc : {0x1B40u, 0x1C28u})
+            {
+                writeVuInstructionPair(fx.code, pc, 0u, kVuUpperNop);
+                VU1State state{};
+                state.pc = pc;
+                state.vi[2] = 0x1234;
+                state.vi[8] = 0x0056;
+                uint32_t kicks = 0u;
+                ps2_vu1_hle::Vu1HleLegContext ctx{};
+                ctx.state = &state;
+                ctx.vuCode = fx.code;
+                ctx.codeSize = PS2_VU1_CODE_SIZE;
+                ctx.codeGeneration = 400ull + pc;
+                ctx.vuData = fx.data;
+                ctx.dataSize = PS2_VU1_DATA_SIZE;
+                ctx.xgkickUser = &kicks;
+                ctx.xgkick = [](void *user, uint32_t)
+                {
+                    ++(*static_cast<uint32_t *>(user));
+                };
+                t.IsFalse(ps2_vu1_hle::tryRunOverlayALeg(ctx),
+                          "non-matching Overlay A microcode must cleanly fall back to VU1 JIT");
+                t.Equals(kicks, 0u, "Overlay A fallback must not issue XGKICK");
+                t.Equals(state.pc, pc, "Overlay A fallback must leave PC intact");
+                t.Equals(state.vi[2], static_cast<int32_t>(0x1234), "Overlay A fallback must preserve VI2");
+                t.Equals(state.vi[8], static_cast<int32_t>(0x0056), "Overlay A fallback must preserve VI8");
+            }
+
+            // Multi-vertex GPU VU1 chunk with ADC=1 strip restart on headless GL backend
+            std::vector<uint8_t> vram(4u * 1024u * 1024u, 0u);
+            GS gs;
+            auto glBackend = std::make_unique<GSGlBackend>();
+            GSGlBackend *glRaw = glBackend.get();
+            gs.setRasterBackend(std::move(glBackend));
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()));
+            gs.setDebugHistoryPaused(true);
+
+            std::vector<uint8_t> initPkt(16u * 5u, 0u);
+            const uint64_t tagLo = 4ull | (1ull << 15u) | (1ull << 60u);
+            const uint64_t tagHi = 0x0Eull;
+            std::memcpy(initPkt.data(), &tagLo, 8u);
+            std::memcpy(initPkt.data() + 8u, &tagHi, 8u);
+            auto putAd = [&](size_t idx, uint8_t reg, uint64_t val)
+            {
+                const size_t off = (1u + idx) * 16u;
+                const uint64_t r64 = reg;
+                std::memcpy(initPkt.data() + off, &val, 8u);
+                std::memcpy(initPkt.data() + off + 8u, &r64, 8u);
+            };
+            putAd(0u, GS_REG_FRAME_1, (10ull << 16u));
+            putAd(1u, GS_REG_XYOFFSET_1, (2048ull << 4u) | ((2048ull << 4u) << 32u));
+            putAd(2u, GS_REG_SCISSOR_1, (0ull) | (639ull << 16u) | (0ull << 32u) | (447ull << 48u));
+            putAd(3u, GS_REG_TEST_1, (1ull << 16u) | (1ull << 17u));
+            gs.processGIFPacket(initPkt.data(), static_cast<uint32_t>(initPkt.size()));
+
+            msae_gs::GpuVu1ChunkHeader hdr{};
+            hdr.vertexCount = 6u;
+            hdr.primReg = 0x00Cu; // GS_PRIM_TRISTRIP | IIP
+            hdr.pre = 1u;
+            hdr.isXyzf2 = 1u;
+            hdr.mvp[0] = 1.0f;
+            hdr.mvp[5] = 1.0f;
+            hdr.mvp[10] = 1.0f;
+            hdr.mvp[15] = 1.0f;
+            hdr.mvp[12] = 2048.0f;
+            hdr.mvp[13] = 2048.0f;
+            hdr.mvp[14] = 1000.0f;
+
+            msae_gs::GpuVu1RawVertex rv[6]{};
+            const float xs[6] = {10.0f, 30.0f, 10.0f, 40.0f, 60.0f, 40.0f};
+            const float ys[6] = {10.0f, 10.0f, 30.0f, 10.0f, 10.0f, 30.0f};
+            const uint8_t adcs[6] = {1u, 1u, 0u, 1u, 1u, 0u};
+            for (uint32_t i = 0u; i < 6u; ++i)
+            {
+                rv[i].px = xs[i];
+                rv[i].py = ys[i];
+                rv[i].pz = 0.0f;
+                rv[i].r = 255u;
+                rv[i].g = 255u;
+                rv[i].b = 255u;
+                rv[i].a = 128u;
+                rv[i].adc = adcs[i];
+            }
+
+            msae_gs::glResetDirectVboStats(glRaw);
+            msae_gs::glSetDirectVboAsyncTestMode(glRaw, true);
+            t.IsTrue(msae_gs::glTrySubmitGpuVu1ChunkFromVu1(&gs, hdr, rv),
+                     "6-vertex ADC-restart GPU VU1 chunk should enqueue cleanly");
+            msae_gs::glDrainDirectVboAsyncTest(glRaw);
+            msae_gs::glSetDirectVboAsyncTestMode(glRaw, false);
+
+            msae_gs::DirectVboStats stats{};
+            msae_gs::glGetDirectVboStats(glRaw, stats);
+            t.Equals(stats.gpuVu1Submissions, static_cast<uint64_t>(1u), "gpuVu1Submissions counted");
+            t.Equals(stats.gpuVu1Vertices, static_cast<uint64_t>(6u), "6 gpuVu1Vertices counted");
+            t.Equals(stats.trianglesEmitted, static_cast<uint64_t>(2u),
+                     "ADC-restart strip emits exactly 2 triangles");
+        });
     });
 }
