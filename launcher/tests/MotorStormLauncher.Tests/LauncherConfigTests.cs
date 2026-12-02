@@ -36,6 +36,20 @@ public sealed class LauncherConfigTests
     }
 
     [Test]
+    public void ApplyEnvironmentVariables_SetsMcDirAndClearsMcLog()
+    {
+        LauncherConfig cfg = LauncherConfig.CreateDefaults();
+        var env = new Dictionary<string, string?>
+        {
+            ["MSAE_MC_LOG"] = "1"
+        };
+
+        cfg.ApplyEnvironmentVariables(env, @"C:\Temp\custom_mc0");
+        Assert.That(env["MSAE_MC_DIR"], Is.EqualTo(@"C:\Temp\custom_mc0"));
+        Assert.That(env.ContainsKey("MSAE_MC_LOG"), Is.False);
+    }
+
+    [Test]
     public void JsonRoundTrip_PreservesHqReflectionsAndDefaultsLegacyConfig()
     {
         LauncherConfig cfg = LauncherConfig.CreateDefaults();

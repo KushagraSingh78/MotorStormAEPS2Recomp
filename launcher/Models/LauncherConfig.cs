@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using MotorStormLauncher.Services;
 
 namespace MotorStormLauncher.Models;
 
@@ -123,7 +124,7 @@ public sealed class LauncherConfig
         File.WriteAllText(ConfigFilePath, json);
     }
 
-    public void ApplyEnvironmentVariables(IDictionary<string, string?> env)
+    public void ApplyEnvironmentVariables(IDictionary<string, string?> env, string? mcDirPath = null)
     {
         Normalize();
 
@@ -142,11 +143,18 @@ public sealed class LauncherConfig
             "MSAE_FPS_LOG",
             "MSAE_PAD_LOG",
             "MSAE_INPUT_LOG",
+            "MSAE_MC_LOG",
             "MSAE_VRAM_RESIDENCY",
             "MSAE_FOV_DEG"
         ];
         foreach (string key in varsToRemove)
             env.Remove(key);
+
+        // Memory card 1 (mc0) directory
+        string resolvedMcDir = !string.IsNullOrWhiteSpace(mcDirPath)
+            ? mcDirPath
+            : WorkspaceLocator.ResolveMc0Dir();
+        env["MSAE_MC_DIR"] = resolvedMcDir;
 
         // Graphics & display pacing
         env["MSAE_GS_BACKEND"] = GsBackend;

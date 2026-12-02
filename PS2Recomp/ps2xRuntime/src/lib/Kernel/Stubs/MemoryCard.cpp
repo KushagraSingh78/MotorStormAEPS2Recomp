@@ -86,10 +86,33 @@ namespace ps2_stubs
         int32_t g_mcNextFd = 1;
         int32_t g_mcLastCmd = 0;
         bool g_mcCommandPending = false;
+        int32_t g_mcSyncDeferCount = 0;
         int32_t g_mcLastResult = 0;
         std::unordered_map<int32_t, McOpenFile> g_mcFiles;
         std::array<McPortState, 2> g_mcPorts{};
         int32_t g_cvMcFileCursor = 0;
+
+        bool mcLogEnabled()
+        {
+            static const bool enabled = []()
+            {
+                const char *v = std::getenv("MSAE_MC_LOG");
+                return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+            }();
+            return enabled;
+        }
+
+        template <typename... Args>
+        void mcLog(const char *fmt, Args... args)
+        {
+            if (!mcLogEnabled())
+            {
+                return;
+            }
+            std::fprintf(stderr, fmt, args...);
+            std::fputc('\n', stderr);
+            std::fflush(stderr);
+        }
 
         constexpr int32_t kCvMcSaveFileBytes = 0x838;
         constexpr int32_t kCvMcConfigFileBytes = 0x34;
@@ -365,6 +388,10 @@ namespace ps2_stubs
             g_mcLastCmd = cmd;
             g_mcLastResult = result;
             g_mcCommandPending = true;
+            // Defer one immediate non-blocking sceMcSync(1, 0, 0) probe so callers
+            // that flush/kick right after issuing an async command do not consume
+            // the completion before their real polling loop calls sceMcSync(1, &cmd, &res).
+            g_mcSyncDeferCount = 1;
         }
 
         void closeMcFilesLocked()
@@ -464,7 +491,7 @@ namespace ps2_stubs
                 {
                     mode = exists ? "ab" : "wb";
                 }
-                else if (truncate || (create && !exists))
+                else if (truncate || create)
                 {
                     mode = "wb";
                 }
@@ -578,6 +605,7 @@ namespace ps2_stubs
             }
             setMcCommandResultLocked(kMcCmdClose, result);
         }
+        mcLog("[MC] Close fd=%d -> result=%d", fd, result);
         setReturnS32(ctx, 0);
     }
 
@@ -599,6 +627,7 @@ namespace ps2_stubs
                 }
                 else
                 {
+                    ensureMcRootExists(port);
                     const std::string guestPath = normalizeGuestMcPathLocked(port, path);
                     if (guestPath != "/")
                     {
@@ -626,6 +655,7 @@ namespace ps2_stubs
 
             setMcCommandResultLocked(kMcCmdDelete, result);
         }
+        mcLog("[MC] Delete port=%d slot=%d path='%s' -> result=%d", port, slot, path.c_str(), result);
         setReturnS32(ctx, 0);
     }
 
@@ -638,6 +668,7 @@ namespace ps2_stubs
             g_mcLastCmd = 0;
             g_mcLastResult = 0;
             g_mcCommandPending = false;
+            g_mcSyncDeferCount = 0;
             for (McPortState &state : g_mcPorts)
             {
                 state.currentDir = "/";
@@ -844,6 +875,8 @@ namespace ps2_stubs
         }
         RUNTIME_LOG("[MC] GetDir port=" << port << " '" << rawPath
                                         << "' maxent=" << maxEntries << " -> result=" << result);
+        mcLog("[MC] GetDir port=%d slot=%d path='%s' max=%d -> result=%d",
+              port, slot, rawPath.c_str(), maxEntries, result);
         setReturnS32(ctx, 0);
     }
 
@@ -908,6 +941,8 @@ namespace ps2_stubs
         RUNTIME_LOG("[MC] GetInfo port=" << port << " type=" << cardType
                                          << " free=" << freeBlocks << " format=" << format
                                          << " result=" << result);
+        mcLog("[MC] GetInfo port=%d slot=%d type=%d free=%d format=%d -> result=%d",
+              port, slot, cardType, freeBlocks, format, result);
         setReturnS32(ctx, 0);
     }
 
@@ -925,6 +960,7 @@ namespace ps2_stubs
             g_mcLastCmd = 0;
             g_mcLastResult = 0;
             g_mcCommandPending = false;
+            g_mcSyncDeferCount = 0;
             for (McPortState &state : g_mcPorts)
             {
                 state.currentDir = "/";
@@ -933,6 +969,7 @@ namespace ps2_stubs
         }
         ensureMcRootExists(0);
         ensureMcRootExists(1);
+        mcLog("[MC] Init root0='%s'", getMcRootPath(0).string().c_str());
         setReturnS32(ctx, 0);
     }
 
@@ -977,6 +1014,7 @@ namespace ps2_stubs
 
             setMcCommandResultLocked(kMcCmdMkdir, result);
         }
+        mcLog("[MC] Mkdir port=%d slot=%d path='%s' -> result=%d", port, slot, path.c_str(), result);
         setReturnS32(ctx, 0);
     }
 
@@ -999,6 +1037,7 @@ namespace ps2_stubs
                 }
                 else
                 {
+                    ensureMcRootExists(port);
                     const std::string guestPath = normalizeGuestMcPathLocked(port, path);
                     const std::filesystem::path hostPath = guestMcPathToHostPath(port, guestPath);
                     std::error_code ec;
@@ -1040,6 +1079,7 @@ namespace ps2_stubs
             }
             setMcCommandResultLocked(kMcCmdOpen, result);
         }
+        mcLog("[MC] Open port=%d slot=%d path='%s' flags=0x%X -> result=%d", port, slot, path.c_str(), flags, result);
         setReturnS32(ctx, 0);
     }
 
@@ -1078,6 +1118,7 @@ namespace ps2_stubs
 
             setMcCommandResultLocked(kMcCmdRead, result);
         }
+        mcLog("[MC] Read fd=%d size=%d -> result=%d", fd, size, result);
         setReturnS32(ctx, 0);
     }
 
@@ -1192,6 +1233,7 @@ namespace ps2_stubs
 
     void sceMcSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        const int32_t mode = static_cast<int32_t>(getRegU32(ctx, 4));
         const uint32_t cmdPtr = getRegU32(ctx, 5);
         const uint32_t resultPtr = getRegU32(ctx, 6);
         int32_t cmd = 0;
@@ -1199,8 +1241,17 @@ namespace ps2_stubs
         bool hadPending = false;
         {
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
+            if (mode == 1 && cmdPtr == 0u && resultPtr == 0u &&
+                g_mcCommandPending && g_mcSyncDeferCount > 0)
+            {
+                --g_mcSyncDeferCount;
+                mcLog("[MC] Sync(mode=1, null, null) deferred -> 0 (pending cmd=%d)", g_mcLastCmd);
+                setReturnS32(ctx, 0);
+                return;
+            }
             hadPending = g_mcCommandPending;
             g_mcCommandPending = false;
+            g_mcSyncDeferCount = 0;
             cmd = g_mcLastCmd;
             result = g_mcLastResult;
         }
@@ -1214,6 +1265,7 @@ namespace ps2_stubs
         }
 
         RUNTIME_LOG("[MC] Sync cmd=" << cmd << " result=" << result);
+        mcLog("[MC] Sync mode=%d cmd=%d result=%d -> 1", mode, cmd, result);
 
         if (cmdPtr != 0u)
         {
@@ -1303,6 +1355,7 @@ namespace ps2_stubs
 
             setMcCommandResultLocked(kMcCmdWrite, result);
         }
+        mcLog("[MC] Write fd=%d size=%d -> result=%d", fd, size, result);
         setReturnS32(ctx, 0);
     }
 

@@ -2078,9 +2078,30 @@ int main(int argc, char *argv[])
                     }
                 }
             }
+            // Memory card 1 (mc0) directory: prefer MSAE_MC_DIR (passed by the
+            // launcher), otherwise <workspace>/saves/mc0 when booting from
+            // game_data/SCES_555.73 or <elf_dir>/saves/mc0.
+            if (const char *mcOverride = std::getenv("MSAE_MC_DIR"); mcOverride && mcOverride[0] != '\0')
+            {
+                io.mcRoot = std::filesystem::path(mcOverride);
+            }
+            else if (io.mcRoot.empty())
+            {
+                const std::filesystem::path elfDir = guestElf.parent_path();
+                const std::filesystem::path baseDir =
+                    (elfDir.filename() == "game_data") ? elfDir.parent_path() : elfDir;
+                io.mcRoot = baseDir / "saves" / "mc0";
+            }
+            if (!io.mcRoot.empty())
+            {
+                std::error_code mcEc;
+                std::filesystem::create_directories(io.mcRoot, mcEc);
+                std::cout << "[msae] memory card (mc0): " << io.mcRoot.string() << std::endl;
+            }
+
+            PS2Runtime::setIoPaths(io);
             if (!io.cdImage.empty() && std::filesystem::exists(io.cdImage))
             {
-                PS2Runtime::setIoPaths(io);
                 std::cout << "[msae] cd image: " << io.cdImage.string() << std::endl;
             }
             else
@@ -2115,6 +2136,9 @@ int main(int argc, char *argv[])
         runtime.replaceFunction(0x2A7870u, hostSifFreeIopHeap);
         runtime.replaceFunction(0x2A78E8u, hostSifFreeIopHeap);
         runtime.replaceFunction(0x241EA8u, boundedStreamWaitCheck);
+        // 0x295760 is sceMcRead (missed by static stub generation); sub_0025F760
+        // calls it to read save files from mc0.
+        runtime.replaceFunction(0x295760u, ps2_stubs::sceMcRead);
         g_guestIpuRefill = runtime.lookupFunction(0x25EA98u);
         runtime.replaceFunction(0x25E5E0u, hostDecodeIpuFrame);
         if (realtimeTimerEnabled())

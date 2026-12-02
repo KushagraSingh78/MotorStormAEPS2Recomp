@@ -19,6 +19,7 @@ public partial class MainWindow : Window
 {
     private readonly BuildPipelineService _buildService = new();
     private readonly AutoUpdaterService _updaterService = new();
+    private readonly SaveManagerService _saveManager = SaveManagerService.CreateDefault();
 
     private readonly StringBuilder _logBuffer = new();
     private readonly object _logLock = new();
@@ -114,6 +115,7 @@ public partial class MainWindow : Window
         SetupView.Visibility = Visibility.Collapsed;
         PlayView.Visibility = Visibility.Visible;
         ApplyConfigToUi();
+        RefreshSavesList();
         RefreshPlayButtonsState();
     }
 
@@ -695,6 +697,7 @@ public partial class MainWindow : Window
             PlayButton.Content = "UPDATING...";
             RebuildSetupButton.IsEnabled = false;
             InstallStatusBadgeText.Text = "UPDATING";
+            UpdateSaveActionButtonsState();
             return;
         }
 
@@ -704,6 +707,7 @@ public partial class MainWindow : Window
             PlayButton.Content = "RUNNING...";
             RebuildSetupButton.IsEnabled = false;
             InstallStatusBadgeText.Text = "GAME RUNNING";
+            UpdateSaveActionButtonsState();
             return;
         }
 
@@ -717,6 +721,7 @@ public partial class MainWindow : Window
 
         RebuildSetupButton.IsEnabled = true;
         InstallStatusBadgeText.Text = hasPlayableBuild ? "READY TO RACE" : "BUILD NEEDED";
+        UpdateSaveActionButtonsState();
     }
 
     private void ChangePlayIsoButton_Click(object sender, RoutedEventArgs e)
@@ -825,8 +830,235 @@ public partial class MainWindow : Window
         {
             _runningGameProcess?.Dispose();
             _runningGameProcess = null;
+            RefreshSavesList();
             RefreshPlayButtonsState();
         }
+    }
+
+    private void RefreshSavesList(string? selectFolderName = null)
+    {
+        _saveManager.EnsureDirectories();
+        SaveDirPathText.Text = _saveManager.Mc0Dir;
+
+        var saves = _saveManager.ListSaves();
+        SaveSlotsListBox.ItemsSource = saves;
+        SaveEmptyStateText.Visibility = saves.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        if (!string.IsNullOrWhiteSpace(selectFolderName))
+        {
+            foreach (SaveSlotInfo item in saves)
+            {
+                if (string.Equals(item.FolderName, selectFolderName, StringComparison.OrdinalIgnoreCase))
+                {
+                    SaveSlotsListBox.SelectedItem = item;
+                    break;
+                }
+            }
+        }
+        else if (SaveSlotsListBox.SelectedItem is null && saves.Count > 0)
+        {
+            SaveSlotsListBox.SelectedIndex = 0;
+        }
+
+        UpdateSaveActionButtonsState();
+    }
+
+    private void UpdateSaveActionButtonsState()
+    {
+        bool isGameRunning = IsAnyGameInstanceRunning();
+        bool hasSelection = SaveSlotsListBox.SelectedItem is SaveSlotInfo;
+        bool hasAnySaves = SaveSlotsListBox.Items.Count > 0;
+        bool hasBackups = _saveManager.ListBackups().Count > 0;
+
+        ExportSaveButton.IsEnabled = hasSelection;
+        ExportAllSavesButton.IsEnabled = hasAnySaves;
+        ImportSaveZipButton.IsEnabled = !isGameRunning;
+        ImportSaveFolderButton.IsEnabled = !isGameRunning;
+        BackupSavesButton.IsEnabled = hasAnySaves;
+        RestoreBackupButton.IsEnabled = !isGameRunning && hasBackups;
+        DeleteSaveButton.IsEnabled = !isGameRunning && hasSelection;
+    }
+
+    private bool IsAnyGameInstanceRunning() =>
+        (_runningGameProcess is not null && !_runningGameProcess.HasExited) ||
+        AutoUpdaterService.IsGameProcessRunning();
+
+    private void SetSaveStatus(string message, bool isError = false, bool isWarning = false)
+    {
+        SaveStatusMessage.Text = message;
+        SaveStatusMessage.Foreground = isError
+            ? new SolidColorBrush(Color.FromRgb(0xFD, 0xA4, 0xAF))
+            : isWarning
+                ? new SolidColorBrush(Color.FromRgb(0xFD, 0xBA, 0x74))
+                : new SolidColorBrush(Color.FromRgb(0x86, 0xEF, 0xAC));
+        SaveStatusMessage.Visibility = string.IsNullOrWhiteSpace(message)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+    }
+
+    private void SaveSlotsListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        UpdateSaveActionButtonsState();
+    }
+
+    private void RefreshSavesButton_Click(object sender, RoutedEventArgs e)
+    {
+        string? selected = (SaveSlotsListBox.SelectedItem as SaveSlotInfo)?.FolderName;
+        RefreshSavesList(selected);
+        SetSaveStatus($"Refreshed Memory Card 1 ({SaveSlotsListBox.Items.Count} {(SaveSlotsListBox.Items.Count == 1 ? "slot" : "slots")}).");
+    }
+
+    private void OpenSavesFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        _saveManager.EnsureDirectories();
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = _saveManager.Mc0Dir,
+            UseShellExecute = true
+        });
+    }
+
+    private void ExportSaveButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (SaveSlotsListBox.SelectedItem is not SaveSlotInfo slot)
+            return;
+
+        var dialog = new SaveFileDialog
+        {
+            Title = $"Export Save '{slot.FolderName}'",
+            Filter = "MotorStorm Save Archive (*.zip)|*.zip",
+            FileName = $"{slot.FolderName}_{DateTime.Now:yyyyMMdd_HHmm}.zip",
+            DefaultExt = ".zip",
+            AddExtension = true
+        };
+
+        if (dialog.ShowDialog(this) != true)
+            return;
+
+        SaveOperationResult result = _saveManager.ExportSave(slot.FolderName, dialog.FileName);
+        SetSaveStatus(result.Message, isError: !result.Succeeded);
+    }
+
+    private void ExportAllSavesButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = "Export All Memory Card 1 Saves",
+            Filter = "MotorStorm Save Archive (*.zip)|*.zip",
+            FileName = $"MotorStorm_AE_mc0_{DateTime.Now:yyyyMMdd_HHmm}.zip",
+            DefaultExt = ".zip",
+            AddExtension = true
+        };
+
+        if (dialog.ShowDialog(this) != true)
+            return;
+
+        SaveOperationResult result = _saveManager.ExportAllSaves(dialog.FileName);
+        SetSaveStatus(result.Message, isError: !result.Succeeded);
+    }
+
+    private void ImportSaveZipButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (IsAnyGameInstanceRunning())
+        {
+            SetSaveStatus("Close MotorStorm: Arctic Edge before importing saves.", isWarning: true);
+            return;
+        }
+
+        var dialog = new OpenFileDialog
+        {
+            Title = "Import Save Archive (.zip)",
+            Filter = "Save Archives (*.zip)|*.zip|All Files (*.*)|*.*",
+            CheckFileExists = true
+        };
+
+        if (dialog.ShowDialog(this) != true)
+            return;
+
+        SaveOperationResult result = _saveManager.ImportSaveArchive(dialog.FileName, backupExisting: true);
+        RefreshSavesList();
+        SetSaveStatus(result.Message, isError: !result.Succeeded);
+    }
+
+    private void ImportSaveFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (IsAnyGameInstanceRunning())
+        {
+            SetSaveStatus("Close MotorStorm: Arctic Edge before importing saves.", isWarning: true);
+            return;
+        }
+
+        var dialog = new OpenFolderDialog
+        {
+            Title = "Select PS2 Save Folder (e.g. BESCES-55573...) or mc0 Folder"
+        };
+
+        if (dialog.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dialog.FolderName))
+            return;
+
+        SaveOperationResult result = _saveManager.ImportSaveFolder(dialog.FolderName, backupExisting: true);
+        RefreshSavesList();
+        SetSaveStatus(result.Message, isError: !result.Succeeded);
+    }
+
+    private void BackupSavesButton_Click(object sender, RoutedEventArgs e)
+    {
+        string? selected = (SaveSlotsListBox.SelectedItem as SaveSlotInfo)?.FolderName;
+        SaveOperationResult result = _saveManager.CreateBackup(selected, "manual");
+        UpdateSaveActionButtonsState();
+        SetSaveStatus(result.Message, isError: !result.Succeeded);
+    }
+
+    private void RestoreBackupButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (IsAnyGameInstanceRunning())
+        {
+            SetSaveStatus("Close MotorStorm: Arctic Edge before restoring a backup.", isWarning: true);
+            return;
+        }
+
+        _saveManager.EnsureDirectories();
+        var dialog = new OpenFileDialog
+        {
+            Title = "Restore Save Backup",
+            Filter = "Backup Archives (*.zip)|*.zip",
+            InitialDirectory = _saveManager.BackupsDir,
+            CheckFileExists = true
+        };
+
+        if (dialog.ShowDialog(this) != true)
+            return;
+
+        SaveOperationResult result = _saveManager.RestoreBackup(dialog.FileName);
+        RefreshSavesList();
+        SetSaveStatus(result.Message, isError: !result.Succeeded);
+    }
+
+    private void DeleteSaveButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (SaveSlotsListBox.SelectedItem is not SaveSlotInfo slot)
+            return;
+
+        if (IsAnyGameInstanceRunning())
+        {
+            SetSaveStatus("Close MotorStorm: Arctic Edge before deleting saves.", isWarning: true);
+            return;
+        }
+
+        MessageBoxResult confirm = MessageBox.Show(
+            this,
+            $"Delete save '{slot.DisplayTitle}' ({slot.FolderName})?\n\n" +
+            "An automatic pre-delete backup (.zip) will be saved in saves\\backups before removal.",
+            "Confirm Save Deletion",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+
+        if (confirm != MessageBoxResult.Yes)
+            return;
+
+        SaveOperationResult result = _saveManager.DeleteSave(slot.FolderName, backupBeforeDelete: true);
+        RefreshSavesList();
+        SetSaveStatus(result.Message, isError: !result.Succeeded);
     }
 
     private static string? PromptForIsoFile(string? currentPath)

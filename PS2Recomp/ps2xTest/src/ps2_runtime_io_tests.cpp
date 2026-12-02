@@ -543,6 +543,106 @@ void register_ps2_runtime_io_tests()
             t.IsTrue(std::filesystem::exists(hostPath), "sceMcOpen/sceMcWrite should create the host file under mcRoot");
         });
 
+        tc.Run("sceMcSync(1, 0, 0) defers once without consuming pending command", [](TestCase &t)
+        {
+            TestContext test;
+
+            const uint32_t dirAddr = GUEST_STRING_AREA_START + 0x450;
+            writeGuestString(test.rdram.data(), dirAddr, "/DEFER_DIR");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, 0u);
+            setRegU32(test.ctx, 5, 0u);
+            setRegU32(test.ctx, 6, dirAddr);
+            ps2_stubs::sceMcMkdir(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(getRegS32(&test.ctx, 2), 0, "sceMcMkdir should dispatch successfully");
+
+            // Immediate non-blocking probe with null pointers (used by MotorStorm wrappers)
+            R5900Context probeCtx{};
+            setRegU32(probeCtx, 4, 1u);
+            setRegU32(probeCtx, 5, 0u);
+            setRegU32(probeCtx, 6, 0u);
+            ps2_stubs::sceMcSync(test.rdram.data(), &probeCtx, nullptr);
+            t.Equals(getRegS32(&probeCtx, 2), 0, "first sceMcSync(1, 0, 0) should return 0 (in progress)");
+
+            int32_t cmd = 0;
+            t.Equals(syncMc(test.rdram, &cmd), 0, "subsequent sceMcSync(1, &cmd, &res) should collect MKDIR result");
+            t.Equals(cmd, 0x0B, "sceMcSync should report MKDIR as the completed command");
+        });
+
+        tc.Run("sceMcOpen with O_WRONLY | O_CREAT truncates existing file on overwrite", [](TestCase &t)
+        {
+            TestContext test;
+
+            const uint32_t dirAddr = GUEST_STRING_AREA_START + 0x460;
+            const uint32_t fileAddr = GUEST_STRING_AREA_START + 0x560;
+            const uint32_t writeBufAddr = GUEST_BUFFER_AREA_START + 0x320;
+            const std::string longPayload = "longer initial save payload 1234567890";
+            const std::string shortPayload = "short";
+
+            writeGuestString(test.rdram.data(), dirAddr, "/TRUNC_DIR");
+            writeGuestString(test.rdram.data(), fileAddr, "/TRUNC_DIR/save.dat");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, 0u);
+            setRegU32(test.ctx, 5, 0u);
+            setRegU32(test.ctx, 6, dirAddr);
+            ps2_stubs::sceMcMkdir(test.rdram.data(), &test.ctx, nullptr);
+            int32_t cmd = 0;
+            t.Equals(syncMc(test.rdram, &cmd), 0, "mkdir should succeed");
+
+            // First write (long payload) with O_WRONLY | O_CREAT (0x202)
+            std::memcpy(test.rdram.data() + writeBufAddr, longPayload.data(), longPayload.size());
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, 0u);
+            setRegU32(test.ctx, 5, 0u);
+            setRegU32(test.ctx, 6, fileAddr);
+            setRegU32(test.ctx, 7, PS2_FIO_O_WRONLY | PS2_FIO_O_CREAT);
+            ps2_stubs::sceMcOpen(test.rdram.data(), &test.ctx, nullptr);
+            const int32_t fd1 = syncMc(test.rdram, &cmd);
+            t.IsTrue(fd1 > 0, "first open should succeed");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, static_cast<uint32_t>(fd1));
+            setRegU32(test.ctx, 5, writeBufAddr);
+            setRegU32(test.ctx, 6, static_cast<uint32_t>(longPayload.size()));
+            ps2_stubs::sceMcWrite(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram, &cmd), static_cast<int32_t>(longPayload.size()), "first write should succeed");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, static_cast<uint32_t>(fd1));
+            ps2_stubs::sceMcClose(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram, &cmd), 0, "first close should succeed");
+
+            // Second write (shorter payload) with O_WRONLY | O_CREAT (0x202)
+            std::memcpy(test.rdram.data() + writeBufAddr, shortPayload.data(), shortPayload.size());
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, 0u);
+            setRegU32(test.ctx, 5, 0u);
+            setRegU32(test.ctx, 6, fileAddr);
+            setRegU32(test.ctx, 7, PS2_FIO_O_WRONLY | PS2_FIO_O_CREAT);
+            ps2_stubs::sceMcOpen(test.rdram.data(), &test.ctx, nullptr);
+            const int32_t fd2 = syncMc(test.rdram, &cmd);
+            t.IsTrue(fd2 > 0, "second open should succeed");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, static_cast<uint32_t>(fd2));
+            setRegU32(test.ctx, 5, writeBufAddr);
+            setRegU32(test.ctx, 6, static_cast<uint32_t>(shortPayload.size()));
+            ps2_stubs::sceMcWrite(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram, &cmd), static_cast<int32_t>(shortPayload.size()), "second write should succeed");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, static_cast<uint32_t>(fd2));
+            ps2_stubs::sceMcClose(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram, &cmd), 0, "second close should succeed");
+
+            const std::filesystem::path hostPath = test.paths.mcRoot / "TRUNC_DIR" / "save.dat";
+            t.Equals(static_cast<uint64_t>(std::filesystem::file_size(hostPath)),
+                     static_cast<uint64_t>(shortPayload.size()),
+                     "overwrite with O_WRONLY | O_CREAT should truncate file to new shorter size");
+        });
+
         tc.Run("sceMcGetDir includes dot entries and file metadata", [](TestCase &t)
         {
             TestContext test;

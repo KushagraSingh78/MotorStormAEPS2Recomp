@@ -686,6 +686,147 @@
                                         </StackPanel>
                                     </Border>
 
+                                    <!-- Save File Management Card -->
+                                    <Border Background="{StaticResource GlassPanelBrush}"
+                                            BorderBrush="#337DD3FC"
+                                            BorderThickness="1"
+                                            CornerRadius="8"
+                                            Padding="16,14"
+                                            Margin="0,0,0,12">
+                                        <StackPanel>
+                                            <Grid Margin="0,0,0,6">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0"
+                                                           Text="SAVE FILES (MEMORY CARD 1)"
+                                                           Style="{StaticResource SectionLabelStyle}"
+                                                           Margin="0"
+                                                           VerticalAlignment="Center" />
+                                                <Button x:Name="RefreshSavesButton"
+                                                        Grid.Column="1"
+                                                        Content="Refresh"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Margin="0,0,6,0"
+                                                        Click="RefreshSavesButton_Click" />
+                                                <Button x:Name="OpenSavesFolderButton"
+                                                        Grid.Column="2"
+                                                        Content="Open Folder"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Click="OpenSavesFolderButton_Click" />
+                                            </Grid>
+
+                                            <TextBlock x:Name="SaveDirPathText"
+                                                       Text=""
+                                                       FontFamily="{StaticResource MonoFont}"
+                                                       FontSize="10.5"
+                                                       Foreground="{StaticResource MutedIceBrush}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       Margin="0,0,0,8" />
+
+                                            <Grid MinHeight="88" MaxHeight="145" Margin="0,0,0,10">
+                                                <ListBox x:Name="SaveSlotsListBox"
+                                                         Style="{StaticResource ArcticListBoxStyle}"
+                                                         SelectionMode="Single"
+                                                         SelectionChanged="SaveSlotsListBox_SelectionChanged">
+                                                    <ListBox.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <StackPanel>
+                                                                <StackPanel Orientation="Horizontal">
+                                                                    <TextBlock Text="{Binding DisplayTitle}"
+                                                                               FontSize="12.5"
+                                                                               FontWeight="SemiBold"
+                                                                               Foreground="{StaticResource IceWhiteBrush}" />
+                                                                    <TextBlock Text="{Binding FolderName}"
+                                                                               FontFamily="{StaticResource MonoFont}"
+                                                                               FontSize="10.5"
+                                                                               Foreground="{StaticResource IceLightBrush}"
+                                                                               VerticalAlignment="Center"
+                                                                               Margin="8,0,0,0">
+                                                                        <TextBlock.Style>
+                                                                            <Style TargetType="TextBlock">
+                                                                                <Setter Property="Visibility" Value="Visible" />
+                                                                                <Style.Triggers>
+                                                                                    <DataTrigger Binding="{Binding ShowFolderBadge}" Value="False">
+                                                                                        <Setter Property="Visibility" Value="Collapsed" />
+                                                                                    </DataTrigger>
+                                                                                </Style.Triggers>
+                                                                            </Style>
+                                                                        </TextBlock.Style>
+                                                                    </TextBlock>
+                                                                </StackPanel>
+                                                                <TextBlock Text="{Binding SummaryLine}"
+                                                                           FontSize="11"
+                                                                           Foreground="{StaticResource MutedIceBrush}"
+                                                                           Margin="0,2,0,0" />
+                                                            </StackPanel>
+                                                        </DataTemplate>
+                                                    </ListBox.ItemTemplate>
+                                                </ListBox>
+
+                                                <TextBlock x:Name="SaveEmptyStateText"
+                                                           Text="No saves found in Memory Card 1 yet. Launch the game or import a save archive."
+                                                           FontSize="11.5"
+                                                           Foreground="{StaticResource MutedIceBrush}"
+                                                           HorizontalAlignment="Center"
+                                                           VerticalAlignment="Center"
+                                                           TextAlignment="Center"
+                                                           TextWrapping="Wrap"
+                                                           Margin="16"
+                                                           IsHitTestVisible="False"
+                                                           Visibility="Collapsed" />
+                                            </Grid>
+
+                                            <WrapPanel Orientation="Horizontal">
+                                                <Button x:Name="ExportSaveButton"
+                                                        Content="Export Selected"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Margin="0,0,6,6"
+                                                        Click="ExportSaveButton_Click" />
+                                                <Button x:Name="ExportAllSavesButton"
+                                                        Content="Export All (.zip)"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Margin="0,0,6,6"
+                                                        Click="ExportAllSavesButton_Click" />
+                                                <Button x:Name="ImportSaveZipButton"
+                                                        Content="Import Archive (.zip)"
+                                                        Style="{StaticResource CompactAmberButtonStyle}"
+                                                        Margin="0,0,6,6"
+                                                        Click="ImportSaveZipButton_Click" />
+                                                <Button x:Name="ImportSaveFolderButton"
+                                                        Content="Import Folder"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Margin="0,0,6,6"
+                                                        Click="ImportSaveFolderButton_Click" />
+                                                <Button x:Name="BackupSavesButton"
+                                                        Content="Backup Now"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Margin="0,0,6,6"
+                                                        Click="BackupSavesButton_Click" />
+                                                <Button x:Name="RestoreBackupButton"
+                                                        Content="Restore Backup"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Margin="0,0,6,6"
+                                                        Click="RestoreBackupButton_Click" />
+                                                <Button x:Name="DeleteSaveButton"
+                                                        Content="Delete"
+                                                        Style="{StaticResource CompactDangerButtonStyle}"
+                                                        Margin="0,0,0,6"
+                                                        Click="DeleteSaveButton_Click" />
+                                            </WrapPanel>
+
+                                            <TextBlock x:Name="SaveStatusMessage"
+                                                       Text=""
+                                                       FontSize="11.5"
+                                                       Foreground="{StaticResource MutedIceBrush}"
+                                                       TextWrapping="Wrap"
+                                                       Margin="0,2,0,0"
+                                                       Visibility="Collapsed" />
+                                        </StackPanel>
+                                    </Border>
+
                                     <!-- ISO Image Card -->
                                     <Border Background="{StaticResource GlassPanelBrush}"
                                             BorderBrush="#337DD3FC"

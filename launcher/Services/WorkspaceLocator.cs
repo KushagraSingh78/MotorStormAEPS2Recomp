@@ -72,6 +72,18 @@ public static class WorkspaceLocator
         return FindRepoRoot() ?? LauncherDir;
     }
 
+    public static string ResolveSavesRootDir()
+    {
+        if (File.Exists(LocalExePath))
+            return Path.Combine(LauncherDir, "saves");
+
+        return Path.Combine(FindRepoRoot() ?? LauncherDir, "saves");
+    }
+
+    public static string ResolveMc0Dir() => Path.Combine(ResolveSavesRootDir(), "mc0");
+
+    public static string ResolveSaveBackupsDir() => Path.Combine(ResolveSavesRootDir(), "backups");
+
     public static bool IsInstalled() =>
         !string.IsNullOrEmpty(ResolvePlayableExePath()) && !string.IsNullOrEmpty(ResolvePlayableElfPath());
 
