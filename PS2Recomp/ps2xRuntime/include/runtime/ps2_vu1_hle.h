@@ -130,4 +130,13 @@ namespace ps2_vu1_hle
     bool card2HleEnabled();
     bool isOverlayBEntryPc(uint32_t pc);
     bool tryRunOverlayBLeg(Vu1HleLegContext &ctx);
+
+    // Remaining 3D World/Terrain/Foliage VU1 overlays:
+    //   Slot 3 (Overlay D, prefix hash 0xf4e9419be162c927): 0x1dd8 loader, 0x1f08 two-pass terrain/detail.
+    //   Slot 5 (Overlay F, prefix hash 0x9b049c27e8531a19): 0x1340 loader, 0x1440 Mode 0, 0x14e0 Mode 1.
+    // Opt-in via MSAE_VU1_HLE_WORLD=1 (or MSAE_DECOMP_ALL=1 unless overridden
+    // by MSAE_VU1_HLE_WORLD=0); diff-verified via MSAE_VU1_HLE_DIFF=1.
+    bool worldHleEnabled();
+    bool isWorldOverlayEntryPc(uint32_t pc);
+    bool tryRunWorldOverlayLeg(Vu1HleLegContext &ctx);
 }

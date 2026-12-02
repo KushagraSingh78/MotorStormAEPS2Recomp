@@ -4,14 +4,17 @@
 
 #include "msae_audio_3d.h"
 #include "msae_camera.h"
+#include "msae_camera_ctrl.h"
 #include "msae_collision.h"
 #include "msae_culling.h"
 #include "msae_decomp_common.h"
 #include "msae_frame_pacing.h"
+#include "msae_lighting.h"
 #include "msae_music_stream.h"
 #include "msae_postfx.h"
 #include "msae_render_buckets.h"
 #include "msae_reverb.h"
+#include "msae_shadows.h"
 #include "msae_sound_bank.h"
 #include "msae_vehicle_skin.h"
 #include "msae_voice_mixer.h"
@@ -1858,6 +1861,435 @@ namespace
             }
         }
     }
+
+    // =========================================================================
+    // G8: Upstream Camera Controllers & Culling Read-Only Seam
+    // =========================================================================
+    namespace camctrl_test
+    {
+        void stubNoop(uint8_t *, R5900Context *ctx, PS2Runtime *) { msae::decomp::finishHookReturn(ctx); }
+    }
+
+    void testCameraCtrlModule()
+    {
+        // 1. Culling 0x253448 read-only seam
+        {
+            std::vector<uint8_t> rdram(32u * 1024u * 1024u, 0u);
+            const auto empty = msae::decomp::culling::readCullCameraInputs(rdram.data());
+            check(!empty.valid && empty.camPtr == 0u, "cull_seam_null", "null camPtr reports valid=false");
+
+            constexpr uint32_t kCam = 0x001A1000u;
+            msae::decomp::writeU32(rdram.data(), 0x32C4D8u, kCam);
+            msae::decomp::writeF32(rdram.data(), kCam + 0xC0u, 1.0471976f);
+            msae::decomp::writeF32(rdram.data(), kCam + 0xC4u, 0.25f);
+            msae::decomp::writeF32(rdram.data(), kCam + 0xC8u, 1200.0f);
+            msae::decomp::writeF32(rdram.data(), 0x331C40u, 2.5f);
+            msae::decomp::writeF32(rdram.data(), 0x331CC0u, -0.75f);
+
+            const auto snap = msae::decomp::culling::readCullCameraInputs(rdram.data());
+            check(snap.valid && snap.camPtr == kCam &&
+                      std::fabs(snap.fovY - 1.0471976f) < 1e-6f &&
+                      std::fabs(snap.nearZ - 0.25f) < 1e-6f &&
+                      std::fabs(snap.farZ - 1200.0f) < 1e-6f &&
+                      std::fabs(snap.viewMat[0] - 2.5f) < 1e-6f &&
+                      std::fabs(snap.frustumPlanes[0][0] + 0.75f) < 1e-6f,
+                  "cull_seam_read", "readCullCameraInputs extracts exact guest camera/frustum fields");
+        }
+
+        // 2. VU0 SinCos polynomial accuracy across quadrants
+        {
+            constexpr float kPi = 3.14159265f;
+            const float angles[] = {0.0f, kPi * 0.5f, kPi, -kPi * 0.5f, 1.0f, -2.3f};
+            bool allNear = true;
+            for (float a : angles)
+            {
+                if (std::fabs(msae::decomp::cameractrl::vu0SinExact(a) - std::sin(a)) > 2e-4f)
+                    allNear = false;
+            }
+            check(allNear, "camctrl_vu0_sin", "vu0SinExact matches sin(x) across quadrants");
+        }
+
+        // 3. Camera shake oscillator, lerp, decay, and maxAmp clamp
+        {
+            float outX = 0.0f, outY = 0.0f, curAmp = 0.0f, targetAmp = 1.0f;
+            float phases[4] = {1.57079637f, 0.0f, 1.57079637f, 0.0f};
+            const float freqSteps[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+            msae::decomp::cameractrl::tickCameraShake(outX, outY, curAmp, targetAmp, phases, freqSteps, 0.2f, 0.4f, 1.0f);
+            // curAmp = 0 + (1 - 0)*0.3 = 0.3; effAmp = min(0.2 + 0.3, 0.4) = 0.4; targetAmp = 1*(1-0.15) = 0.85
+            check(std::fabs(curAmp - 0.3f) < 1e-5f &&
+                      std::fabs(targetAmp - 0.85f) < 1e-5f &&
+                      std::fabs(outY - 0.4f) < 1e-3f &&
+                      std::fabs(outX - 0.8f) < 2e-3f &&
+                      std::fabs(phases[3] - 4.0f) < 1e-5f,
+                  "camctrl_shake_tick", "lerp, decay, maxAmp clamp, oscillator output, and phase advance");
+        }
+
+        // 4. Boost FOV kick & asymmetric smooth FOV tracking
+        {
+            constexpr float kDegToRad = 0.0174532925f;
+            const float fovIdle = msae::decomp::cameractrl::computeBoostFovTargetRad(0.0f, 0.0f, 60.0f, 90.0f, kDegToRad);
+            const float fovMax = msae::decomp::cameractrl::computeBoostFovTargetRad(60.0f, 3.0f, 60.0f, 90.0f, kDegToRad);
+            check(std::fabs(fovIdle - 60.0f * kDegToRad) < 1e-5f &&
+                      std::fabs(fovMax - 90.0f * kDegToRad) < 1e-5f,
+                  "camctrl_boost_fov", "min/max boost FOV blend bounds");
+
+            const float stepUp = msae::decomp::cameractrl::stepSmoothedFovRad(1.0f, 2.0f, 5.0f);
+            const float stepDownSlow = msae::decomp::cameractrl::stepSmoothedFovRad(2.0f, 1.0f, 30.0f);
+            const float stepDownFast = msae::decomp::cameractrl::stepSmoothedFovRad(2.0f, 1.0f, 5.0f);
+            check(std::fabs(stepUp - 1.03f) < 1e-5f &&
+                      std::fabs(stepDownSlow - 1.97f) < 1e-5f &&
+                      std::fabs(stepDownFast - 1.90f) < 1e-5f,
+                  "camctrl_fov_smooth", "slow 0.03 vs low-speed decel 0.10 rate");
+        }
+
+        // 5. Camera terrain collision pull-in & basis orthonormalization
+        {
+            const float target[3] = {0.0f, 0.0f, 0.0f};
+            float camPos[3] = {0.0f, 0.0f, 5.0f};
+            const float rayEnd[3] = {0.0f, 0.0f, 6.0f};
+            const float hitPos[3] = {0.0f, 0.0f, 3.0f};
+            float lookDir[3] = {};
+            msae::decomp::cameractrl::applyCameraCollisionPull(target, camPos, rayEnd, hitPos, 4.5f, lookDir);
+            // pullLen = |6 - 3| = 3 <= 4.5 -> camPos.z = 5 - 3 = 2; lookDir = (0, 0, -1)
+            check(std::fabs(camPos[2] - 2.0f) < 1e-5f && std::fabs(lookDir[2] + 1.0f) < 1e-5f,
+                  "camctrl_collision_pull", "pulls camera forward along hit vector and recomputes lookDir");
+
+            float basis[3][4] = {
+                {0.0f, 5.0f, 0.0f, 99.0f},  // degenerate vertical c0 -> must derive from c2
+                {0.2f, 0.8f, 0.1f, 99.0f},
+                {0.0f, 2.0f, 3.0f, 99.0f},
+            };
+            msae::decomp::cameractrl::orthonormalizeHorizontalBasis(basis);
+            check(std::fabs(basis[0][0] - 1.0f) < 1e-5f && std::fabs(basis[0][1]) < 1e-5f &&
+                      std::fabs(basis[1][1] - 1.0f) < 1e-5f &&
+                      std::fabs(basis[2][2] - 1.0f) < 1e-5f &&
+                      basis[0][3] == 0.0f && basis[1][3] == 0.0f && basis[2][3] == 0.0f,
+                  "camctrl_orthonormalize", "vertical degenerate c0 recovers unit horizontal basis");
+        }
+
+        // 6. Live hook verification when MSAE_DECOMP_CAMERA_CTRL=1 (or MSAE_DECOMP_ALL=1)
+        PS2Runtime runtime;
+        runtime.memory().initialize();
+        for (uint32_t addr : {0x2533D8u, 0x2533F8u, 0x253420u, 0x22F538u, 0x22F588u, 0x22F598u,
+                              0x121E58u, 0x121748u, 0x126880u, 0x126908u, 0x126A28u, 0x11D540u, 0x11F8D0u})
+        {
+            runtime.registerFunction(addr, camctrl_test::stubNoop);
+        }
+        msae::decomp::cameractrl::installHooks(runtime);
+        if (msae::decomp::cameractrl::isEnabled())
+        {
+            uint8_t *rdram = runtime.memory().getRDRAM();
+            constexpr uint32_t kCamArr = 0x001B0000u;
+            constexpr uint32_t kListenerArr = 0x001B2000u;
+            constexpr uint32_t kCtrl = 0x001B3000u;
+            msae::decomp::writeU32(rdram, 0x32D540u, kCamArr);
+            msae::decomp::writeU32(rdram, 0x330658u, kListenerArr);
+            msae::decomp::writeS32(rdram, 0x327638u, 0);
+            msae::decomp::writeF32(rdram, 0x32D4ACu, 0.5f); // dt = 0.5 -> invDt = 2.0
+
+            // 0x121E58 selects cam[1] -> kCamArr + 0xF0
+            {
+                R5900Context ctx{};
+                msae::decomp::setRegU32(&ctx, 4, 1u);
+                msae::decomp::callGuestAddress(0x121E58u, rdram, &ctx, &runtime);
+                check(msae::decomp::readU32(rdram, 0x32C4E0u) == kCamArr + 0xF0u &&
+                          msae::decomp::readU32(rdram, 0x32C4D8u) == kCamArr + 0xF0u &&
+                          msae::decomp::readS32(rdram, 0x327640u) == 1 &&
+                          (msae::decomp::readU16(rdram, 0x32C510u) & 2u) != 0u,
+                      "camctrl_121E58_live", "selects active/cull camera by index and sets dirty bit");
+            }
+            // 0x121748 copies world matrix and computes velocity
+            {
+                const uint32_t cam = kCamArr + 0xF0u;
+                msae::decomp::writeF32(rdram, cam + 0x70u, 10.0f);
+                msae::decomp::writeF32(rdram, cam + 0x74u, 4.0f);
+                msae::decomp::writeF32(rdram, cam + 0x78u, -2.0f);
+                msae::decomp::writeF32(rdram, kCtrl + 0x00u, 6.0f);
+                msae::decomp::writeF32(rdram, kCtrl + 0x04u, 2.0f);
+                msae::decomp::writeF32(rdram, kCtrl + 0x08u, -2.0f);
+                msae::decomp::writeU16(rdram, kCtrl + 0x10u, 1u);
+                msae::decomp::writeU16(rdram, kCtrl + 0x12u, 1u);
+
+                R5900Context ctx{};
+                msae::decomp::setRegU32(&ctx, 4, kCtrl);
+                msae::decomp::callGuestAddress(0x121748u, rdram, &ctx, &runtime);
+                check(std::fabs(msae::decomp::readF32(rdram, kListenerArr + 0x40u) - 8.0f) < 1e-5f &&
+                          std::fabs(msae::decomp::readF32(rdram, kListenerArr + 0x44u) - 4.0f) < 1e-5f &&
+                          std::fabs(msae::decomp::readF32(rdram, kCtrl + 0x00u) - 10.0f) < 1e-5f,
+                      "camctrl_121748_live", "computes camera listener velocity and updates prevPos");
+            }
+        }
+    }
+
+    // =========================================================================
+    // G9: Scene Light-Rig & Material Metadata (0x24D800, 0x24DA18, 0x24E2F8, 0x2817E8, 0x2822E0)
+    // =========================================================================
+    void testLightingModule()
+    {
+        // Pure helpers
+        {
+            float amb[4] = {};
+            msae::decomp::lighting::unpackRgba8ToHalfFloat4(0x80402010u, amb);
+            check(amb[0] == 8.0f && amb[1] == 16.0f && amb[2] == 32.0f && amb[3] == 64.0f,
+                  "lighting_unpack_half", "RGBA8 unpacked to float * 0.5");
+
+            const float rot90Z[3][4] = {
+                {0.0f, 1.0f, 0.0f, 0.0f},
+                {-1.0f, 0.0f, 0.0f, 0.0f},
+                {0.0f, 0.0f, 1.0f, 0.0f},
+            };
+            const float inDir[4] = {2.0f, 0.0f, 0.0f, 0.0f};
+            float outDir[4] = {};
+            msae::decomp::lighting::rotateAndNormalizeDir4(rot90Z, inDir, outDir);
+            check(std::fabs(outDir[0]) < 1e-5f && std::fabs(outDir[1] - 1.0f) < 1e-5f &&
+                      std::fabs(outDir[2]) < 1e-5f && std::fabs(outDir[3]) < 1e-5f,
+                  "lighting_rotate_norm4", "3x3 rotation + 4D unit normalize");
+
+            check(msae::decomp::lighting::applyFogAlphaToColor(0x11223344u, 1u, 0x7Fu) == 0x7F223344u &&
+                      msae::decomp::lighting::applyFogAlphaToColor(0x11223344u, 0u, 0x7Fu) == 0xFF223344u,
+                  "lighting_fog_alpha", "fog override replaces alpha or forces 0xFF");
+        }
+
+        PS2Runtime runtime;
+        runtime.memory().initialize();
+        for (uint32_t addr : {0x24D800u, 0x24DA18u, 0x24E2F8u, 0x2817E8u, 0x2822E0u})
+        {
+            runtime.registerFunction(addr, camctrl_test::stubNoop);
+        }
+        msae::decomp::lighting::installHooks(runtime);
+        if (msae::decomp::lighting::isEnabled())
+        {
+            uint8_t *rdram = runtime.memory().getRDRAM();
+            constexpr uint32_t kGsCtx = 0x001C0000u;
+            constexpr uint32_t kEnv = 0x001C1000u;
+            constexpr uint32_t kMat = 0x001C2000u;
+            constexpr uint32_t kVif = 0x001C3000u;
+            msae::decomp::writeU32(rdram, 0x32C1E8u, kGsCtx);
+            msae::decomp::writeU8(rdram, kGsCtx + 0x460u, 1u);
+            msae::decomp::writeU32(rdram, kGsCtx + 0x4DCu, 0xFF000000u);
+
+            // Populate 3 lights: slot 0 dir, slot 1 point (atten.z = 5.0), slot 2 dir (sun!)
+            msae::decomp::writeU32(rdram, kEnv + 0x1D0u, 0xFF604020u); // ambient
+            msae::decomp::writeU32(rdram, kEnv + 0x1D4u, 3u);          // light count
+            msae::decomp::writeU32(rdram, kEnv + 0x8Cu, 0u);           // no extra rotation
+            // Slot 0: directional
+            msae::decomp::writeF32(rdram, kEnv + 0xD0u + 0x00u, 1.0f);
+            msae::decomp::writeU32(rdram, kEnv + 0x110u, 0x00102030u);
+            msae::decomp::writeU32(rdram, kEnv + 0x130u, 0u);
+            // Slot 1: point
+            msae::decomp::writeF32(rdram, kEnv + 0xD0u + 0x80u + 0x10u, 12.0f);
+            msae::decomp::writeF32(rdram, kEnv + 0xD0u + 0xC0u + 0x18u, 5.0f); // atten.z
+            msae::decomp::writeU32(rdram, kEnv + 0x114u, 0x00405060u);
+            msae::decomp::writeU32(rdram, kEnv + 0x134u, 1u);
+            // Slot 2: directional sun
+            msae::decomp::writeF32(rdram, kEnv + 0xD0u + 0x20u, 0.0f);
+            msae::decomp::writeF32(rdram, kEnv + 0xD0u + 0x24u, -1.0f);
+            msae::decomp::writeF32(rdram, kEnv + 0xD0u + 0x28u, 0.0f);
+            msae::decomp::writeU32(rdram, kEnv + 0x118u, 0x00A0B0C0u);
+            msae::decomp::writeU32(rdram, kEnv + 0x138u, 0u);
+
+            {
+                R5900Context ctx{};
+                msae::decomp::setRegU32(&ctx, 4, kEnv);
+                msae::decomp::callGuestAddress(0x24DA18u, rdram, &ctx, &runtime);
+
+                const auto &snap = msae::decomp::lighting::currentSnapshot();
+                check(snap.valid &&
+                          std::fabs(snap.sunDirection[1] - 1.0f) < 1e-5f &&
+                          std::fabs(msae::decomp::readF32(rdram, 0x330894u) - 1.0f) < 1e-5f &&
+                          snap.point.active && std::fabs(snap.point.position[0] - 12.0f) < 1e-5f &&
+                          snap.ambientRgba8 == 0xFF604020u &&
+                          msae::decomp::readU8(rdram, kEnv + 0x87u) == 0u,
+                      "lighting_24DA18_live", "populates sunDir, transposed dir lights, point light, and snapshot");
+            }
+            // 0x24E2F8 material bind toggles FRAME_1 FBMSK
+            {
+                msae::decomp::writeU32(rdram, 0x32C314u, 0u);
+                msae::decomp::writeU8(rdram, kMat + 0x28u, 0x80u);
+                R5900Context ctx{};
+                msae::decomp::setRegU32(&ctx, 4, kMat);
+                msae::decomp::setRegU32(&ctx, 5, 1u);
+                msae::decomp::callGuestAddress(0x24E2F8u, rdram, &ctx, &runtime);
+                check(msae::decomp::readU32(rdram, 0x32C308u) == kMat &&
+                          msae::decomp::readU32(rdram, kGsCtx + 0x4DCu) == 0u &&
+                          (msae::decomp::readU32(rdram, kGsCtx + 0x458u) & 0x00400000u) != 0u,
+                      "lighting_24E2F8_live", "binds material and updates FRAME_1 FBMSK");
+            }
+            // 0x2822E0 VIF1 packet builder (1-pass with lights dirty)
+            {
+                msae::decomp::writeU8(rdram, kGsCtx + 0x4D5u, 0u);
+                msae::decomp::writeU16(rdram, kGsCtx + 0x45Cu, 0x0080u);
+                R5900Context ctx{};
+                msae::decomp::setRegU32(&ctx, 4, kGsCtx);
+                msae::decomp::setRegU32(&ctx, 5, kVif);
+                msae::decomp::setRegU32(&ctx, 6, 0x10u);
+                msae::decomp::callGuestAddress(0x2822E0u, rdram, &ctx, &runtime);
+                const uint32_t endPtr = getRegU32(&ctx, 2);
+                // Aligned kVif: 8B pad + 8B STCYCL/UNPACK + 0xB0 lights + 8B pad + 8B STCYCL/UNPACK + 0x60 mat = 0x130
+                check(endPtr == kVif + 0x130u &&
+                          msae::decomp::readU32(rdram, kVif + 0x08u) == 0x01000404u &&
+                          msae::decomp::readU32(rdram, kVif + 0x0Cu) == 0x6C0B002Du &&
+                          (msae::decomp::readU16(rdram, kGsCtx + 0x45Cu) & 0x0080u) == 0u,
+                      "lighting_2822E0_live", "emits exact STCYCL+UNPACK headers and clears dirty bits");
+            }
+        }
+    }
+
+    // =========================================================================
+    // G10: PS2 Vehicle Blob-Shadow Pass (0x158E98, 0x1794C0)
+    // =========================================================================
+    namespace shadow_test
+    {
+        uint32_t g_groundResAddr = 0u;
+        uint32_t g_submitCalls = 0u;
+        uint32_t g_submitCount = 0u;
+        uint32_t g_projectCalls = 0u;
+        uint32_t g_gsStateCalls = 0u;
+
+        void stubNoop(uint8_t *, R5900Context *ctx, PS2Runtime *) { msae::decomp::finishHookReturn(ctx); }
+        void stubGsState(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_gsStateCalls;
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubGroundQuery(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            setReturnU32(ctx, g_groundResAddr);
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubVisible(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            setReturnU32(ctx, 1u);
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubProject(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_projectCalls;
+            const uint32_t outCountAddr = getRegU32(ctx, 8);
+            msae::decomp::writeU32(rdram, outCountAddr, 12u);
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubSubmit(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_submitCalls;
+            g_submitCount = getRegU32(ctx, 6);
+            msae::decomp::finishHookReturn(ctx);
+        }
+    }
+
+    void testShadowsModule()
+    {
+        // Pure helpers
+        {
+            const float aFlat = msae::decomp::shadows::computeBlobShadowAlpha(0.0f, 1.0f, false, 4, 0.0f, 1e30f);
+            const float aTilted = msae::decomp::shadows::computeBlobShadowAlpha(0.0f, 0.25f, false, 4, 0.0f, 1e30f);
+            const float aAir = msae::decomp::shadows::computeBlobShadowAlpha(0.0f, 1.0f, true, 4, 1.5f, 1e30f);
+            const float aHigh = msae::decomp::shadows::computeBlobShadowAlpha(0.0f, 1.0f, true, 4, 2.5f, 1e30f);
+            check(std::fabs(aFlat - 0.8f) < 1e-5f &&
+                      std::fabs(aTilted - 0.4f) < 1e-5f &&
+                      std::fabs(aAir - 0.4f) < 1e-5f &&
+                      std::fabs(aHigh - 0.0f) < 1e-5f,
+                  "shadows_alpha_fade", "base 0.8, tilt fade, and airborne 1m..2m fade");
+
+            const float pos[3] = {10.0f, 2.0f, 20.0f};
+            const float rawFwd[2] = {0.0f, 2.0f}; // unnormalized length 2 along +Z
+            float org[4] = {}, uv[4] = {};
+            msae::decomp::shadows::buildBlobShadowProjection(pos, rawFwd, 0.5f, 0.25f, 0.5f, org, uv);
+            // org.z = 20 + 2*0.5 = 21; dir=(0,0,1), side=(-1,0,0) -> uv=(-0.5, 0, 0, -0.25)
+            check(std::fabs(org[0] - 10.0f) < 1e-5f && std::fabs(org[2] - 21.0f) < 1e-5f &&
+                      std::fabs(uv[0] + 0.5f) < 1e-5f && std::fabs(uv[3] + 0.25f) < 1e-5f,
+                  "shadows_projection", "un-normalized forward offset + normalized 2D UV basis");
+
+            const float verts[2][4] = {{1.0f, 2.0f, 3.0f, 0.0f}, {-4.0f, 5.0f, -6.0f, 0.0f}};
+            float bMin[3] = {}, bMax[3] = {};
+            msae::decomp::shadows::accumulateShadowBoundsExact(verts, 2u, 1e30f, -1e30f, bMin, bMax);
+            check(bMin[0] == -4.0f && bMax[1] == 5.0f && bMin[2] == -6.0f,
+                  "shadows_bounds_exact", "1:1 guest AABB accumulation");
+        }
+
+        // Live pass hook test for 0x158E98 -> 0x1794C0
+        PS2Runtime runtime;
+        runtime.memory().initialize();
+        runtime.registerFunction(0x158E98u, shadow_test::stubNoop);
+        runtime.registerFunction(0x1794C0u, shadow_test::stubNoop);
+        runtime.registerFunction(0x253368u, shadow_test::stubNoop);
+        runtime.registerFunction(0x251A40u, shadow_test::stubGsState);
+        runtime.registerFunction(0x106CA0u, shadow_test::stubNoop);
+        runtime.registerFunction(0x269F48u, shadow_test::stubGroundQuery);
+        runtime.registerFunction(0x2537D8u, shadow_test::stubVisible);
+        runtime.registerFunction(0x2507A8u, shadow_test::stubProject);
+        runtime.registerFunction(0x253E90u, shadow_test::stubNoop);
+        runtime.registerFunction(0x253E38u, shadow_test::stubNoop);
+        runtime.registerFunction(0x24E2F8u, shadow_test::stubNoop);
+        runtime.registerFunction(0x2460B0u, shadow_test::stubSubmit);
+
+        msae::decomp::shadows::installHooks(runtime);
+        if (msae::decomp::shadows::isEnabled())
+        {
+            uint8_t *rdram = runtime.memory().getRDRAM();
+            constexpr uint32_t kMgr = 0x001D0000u;
+            constexpr uint32_t kList = 0x001D0100u;
+            constexpr uint32_t kEntry = 0x001D0200u;
+            constexpr uint32_t kNode = 0x001D0300u;
+            constexpr uint32_t kVeh = 0x001D1000u;
+            constexpr uint32_t kModel = 0x001D2000u;
+            constexpr uint32_t kParams = 0x001D2500u;
+            constexpr uint32_t kPlayer = 0x001D2800u;
+            constexpr uint32_t kCam = 0x001D2900u;
+            constexpr uint32_t kGround = 0x001D3000u;
+            constexpr uint32_t kTris = 0x001D3100u;
+
+            msae::decomp::writeU32(rdram, 0x32C1E0u, 77u); // frameCounter
+            msae::decomp::writeU32(rdram, 0x32C4E0u, kCam);
+            msae::decomp::writeF32(rdram, 0x328764u, 3.40282347e38f);
+            msae::decomp::writeF32(rdram, 0x328768u, -3.40282347e38f);
+
+            msae::decomp::writeU32(rdram, kMgr + 0x08u, 1u);
+            msae::decomp::writeU32(rdram, kMgr + 0x0Cu, kList);
+            msae::decomp::writeU32(rdram, kList, kEntry);
+            msae::decomp::writeU32(rdram, kEntry + 0x20u, kNode);
+            msae::decomp::writeU32(rdram, kNode + 0x20u, kVeh);
+            msae::decomp::writeU32(rdram, kNode + 0x28u, kModel);
+            msae::decomp::writeU16(rdram, kModel + 0xC4u, 10u);
+            msae::decomp::writeU16(rdram, kModel + 0xC6u, 1u);
+            msae::decomp::writeU32(rdram, kModel + 0x384u, 0x001D2A00u); // shadowMat
+            msae::decomp::writeU32(rdram, kModel + 0xD0u, kParams - 0x94u);
+            msae::decomp::writeF32(rdram, kParams + 0x04u, 0.5f);
+            msae::decomp::writeF32(rdram, kParams + 0x08u, 0.25f);
+            msae::decomp::writeF32(rdram, kParams + 0x0Cu, 0.0f);
+
+            msae::decomp::writeU32(rdram, kVeh + 0x178u, 0u);
+            msae::decomp::writeU32(rdram, kVeh + 0x1A8u, 4u);
+            msae::decomp::writeF32(rdram, kVeh + 0x88u, 1.0f);
+            msae::decomp::writeF32(rdram, kVeh + 0x94u, 1.0f);
+            msae::decomp::writeU32(rdram, kVeh + 0xC74u, kPlayer);
+            msae::decomp::writeU32(rdram, kPlayer + 0x2Cu, 2u); // player bit
+            msae::decomp::writeU32(rdram, kVeh + 0xCA0u, 0u);  // uncached
+            msae::decomp::writeU32(rdram, kVeh + 0xCA8u, 0x001D4000u);
+
+            msae::decomp::writeU32(rdram, kGround + 0x08u, kTris);
+            msae::decomp::writeU32(rdram, kGround + 0x0Cu, 1u);
+            shadow_test::g_groundResAddr = kGround;
+            shadow_test::g_submitCalls = 0u;
+            shadow_test::g_projectCalls = 0u;
+            shadow_test::g_gsStateCalls = 0u;
+
+            R5900Context ctx{};
+            msae::decomp::setRegU32(&ctx, 29, 0x01F00000u);
+            msae::decomp::setRegU32(&ctx, 4, kMgr);
+            msae::decomp::callGuestAddress(0x158E98u, rdram, &ctx, &runtime);
+
+            const auto &snap = msae::decomp::shadows::lastPassSnapshot();
+            check(shadow_test::g_gsStateCalls == 2u &&
+                      shadow_test::g_projectCalls == 1u &&
+                      shadow_test::g_submitCalls == 1u &&
+                      shadow_test::g_submitCount == 12u &&
+                      msae::decomp::readU32(rdram, kVeh + 0xCA0u) == 77u &&
+                      snap.submittedCount == 1u &&
+                      snap.entries[0].submittedVertCount == 12u,
+                  "shadows_158E98_live", "projects ground tris, submits blob shadow, and records snapshot");
+        }
+    }
 } // namespace
 
 int main()
@@ -1875,6 +2307,9 @@ int main()
     testSoundBankModule();
     testVehicleSkinModule();
     testFramePacingModule();
+    testCameraCtrlModule();
+    testLightingModule();
+    testShadowsModule();
 
     if (g_failures == 0)
     {
