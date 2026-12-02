@@ -35,6 +35,10 @@ namespace ps2_vu1_hle
         constexpr uint32_t kOverlayFCodeBytes = 0x1E90u;
         constexpr uint64_t kOverlayFPrefixHash = 0x9b049c27e8531a19ull;
 
+        thread_local float t_worldVp[16] = {};
+        thread_local float t_worldModel[16] = {};
+        thread_local bool t_hasWorldShadowMatrices = false;
+
         struct ScopedMxcsrRtz
         {
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
@@ -273,8 +277,18 @@ namespace ps2_vu1_hle
             const __m128 m16 = loadQ(vuData, 16u), m17 = loadQ(vuData, 17u), m18 = loadQ(vuData, 18u), m19 = loadQ(vuData, 19u);
             const __m128 m4 = loadQ(vuData, 4u), m5 = loadQ(vuData, 5u), m6 = loadQ(vuData, 6u), m7 = loadQ(vuData, 7u);
 
+            _mm_storeu_ps(&t_worldVp[0], m4);
+            _mm_storeu_ps(&t_worldVp[4], m5);
+            _mm_storeu_ps(&t_worldVp[8], m6);
+            _mm_storeu_ps(&t_worldVp[12], m7);
+
             if (translationOnly)
             {
+                _mm_storeu_ps(&t_worldModel[0], _mm_set_ps(0.0f, 0.0f, 0.0f, 1.0f));
+                _mm_storeu_ps(&t_worldModel[4], _mm_set_ps(0.0f, 0.0f, 1.0f, 0.0f));
+                _mm_storeu_ps(&t_worldModel[8], _mm_set_ps(0.0f, 1.0f, 0.0f, 0.0f));
+                _mm_storeu_ps(&t_worldModel[12], v20);
+                t_hasWorldShadowMatrices = true;
                 storeQ(vuData, 84u, m12);
                 storeQ(vuData, 85u, m13);
                 storeQ(vuData, 86u, m14);
@@ -298,6 +312,11 @@ namespace ps2_vu1_hle
             else
             {
                 const __m128 v17 = loadQ(vuData, 48u), v18 = loadQ(vuData, 49u), v19 = loadQ(vuData, 50u);
+                _mm_storeu_ps(&t_worldModel[0], v17);
+                _mm_storeu_ps(&t_worldModel[4], v18);
+                _mm_storeu_ps(&t_worldModel[8], v19);
+                _mm_storeu_ps(&t_worldModel[12], v20);
+                t_hasWorldShadowMatrices = true;
 
                 storeQ(vuData, 84u, mat4Mul4(m12, m13, m14, m15, v17));
                 storeQ(vuData, 85u, mat4Mul4(m12, m13, m14, m15, v18));
@@ -794,6 +813,12 @@ namespace ps2_vu1_hle
                     gpuHdr.uvBiasY = ub[1];
                     gpuHdr.fogScale = fogScale;
                     gpuHdr.fogBias = fogBias;
+                    if (t_hasWorldShadowMatrices)
+                    {
+                        std::memcpy(gpuHdr.model, t_worldModel, sizeof(gpuHdr.model));
+                        std::memcpy(gpuHdr.vp, t_worldVp, sizeof(gpuHdr.vp));
+                        gpuHdr.shadowFlags = 0x06u; // world caster + valid VP
+                    }
 
                     for (uint32_t k = 0u; k < count; ++k)
                     {
@@ -1107,6 +1132,12 @@ namespace ps2_vu1_hle
                 gpuHdr.uvBiasY = ub[1];
                 gpuHdr.fogScale = _mm_cvtss_f32(g28z);
                 gpuHdr.fogBias = _mm_cvtss_f32(g28w);
+                if (t_hasWorldShadowMatrices)
+                {
+                    std::memcpy(gpuHdr.model, t_worldModel, sizeof(gpuHdr.model));
+                    std::memcpy(gpuHdr.vp, t_worldVp, sizeof(gpuHdr.vp));
+                    gpuHdr.shadowFlags = 0x06u; // world caster + valid VP
+                }
 
                 alignas(16) int32_t uc[4];
                 _mm_store_si128(reinterpret_cast<__m128i *>(uc), uniformColInt);
@@ -1257,11 +1288,12 @@ namespace ps2_vu1_hle
             {
                 return v[0] != '\0' && v[0] != '0';
             }
-            if (const char *all = std::getenv("MSAE_DECOMP_ALL"))
+            if (const char *ds = std::getenv("MSAE_DYNAMIC_SHADOWS"))
             {
-                return all[0] != '\0' && all[0] != '0';
+                if (ds[0] == '0' && ds[1] == '\0')
+                    return false;
             }
-            return false;
+            return true;
         }();
         return s_on;
     }

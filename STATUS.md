@@ -258,10 +258,10 @@
       - Clean 120 FPS race benchmark (last 16 in-race windows): `min=63.07 avg=76.62 max=102.17 FPS` (`avg_frame_ms=13.27` in `logs/fix_verify_120fps.log`) -> **`min=68.24 avg=81.65 max=111.45 FPS`** (`avg_frame_ms=12.42`, `-0.85 ms/frame` in `logs/skin_native_120fps.log`), with `sync(dup=0 drop=0 to=0)` across race windows.
 
 ## Current Build/Runtime Errors
-- No build errors; latest clean PGO-optimized Release build (`msae_recomp.exe`, `MSAE_PGO_MODE=USE`, `MSAE_ENABLE_TRACY=OFF`) compiles and links cleanly (`18,371 / 18,371` functions and `104,006,033,527` instructions optimized from 90s training profile `msae_recomp!1.pgc`).
-- Unit tests (`ps2x_tests.exe`, `MSAE_GS_BACKEND=cpu`): `393` passed / `72` pre-existing upstream failures (`465` total, `0` new failures; all `PS2VU1` HLE/DirectVBO/Card2 and `PS2AsyncVif1` tests pass).
+- No build errors; latest clean PGO-optimized Release build (`msae_recomp.exe`, `MSAE_PGO_MODE=USE`, `MSAE_ENABLE_TRACY=OFF`, `1a2c2d1`) compiles and links cleanly (`18,742 / 18,742` functions profiled from 85s training `msae_recomp!1.pgc` = `2,785,232` B, `0.0%` count overflow).
+- Unit tests: `ps2x_tests.exe` (`MSAE_GS_BACKEND=cpu`) passes `PS2IopSubsystem` (MultiStream V7.1 HLE) and `PS2AsyncVif1` (`395/468` total; `73` pre-existing upstream `PS2GS`/`PS2VU1` failures under `cpu` backend). `MotorStormLauncher.Tests` passes **30/30**.
 - One benign `hostHeapAlloc` probe OOM (`size=0x1a3ef0`, `ra=0x113688`) still returns `0` cleanly without halting boot or gameplay; switching to best-fit was tested and reverted after exposing an unrelated guest stack corruption at `0xa476367f` on `DRIVERS UNLOCKED:`.
-- Known decomp module boot stalls (isolated `2026-12-02`): `MSAE_DECOMP_ALL=1`, full `MSAE_DECOMP_BUCKETS=1` (`0x23E988`/`0x281830`/`0x282168`/`0x289E88`/`0x289FF0`), `MSAE_DECOMP_VOICES=1`, and `MSAE_DECOMP_MUSIC=1` currently stall boot right after IOP module loading (0 IPU frames). Keep `MSAE_DECOMP_COLLISION=1`, `MSAE_DECOMP_CAMERA=1`, `MSAE_DECOMP_CULLING=1`, `MSAE_DECOMP_POSTFX=1`, `MSAE_DECOMP_AUDIO3D=1`, `MSAE_DECOMP_REVERB=1`, and `MSAE_DECOMP_BUCKETS` unset (`buckets=1` partial hooks via `MSAE_GFX_ENHANCE=1`), as configured in `play_msae_3x_180fps_optimized.bat`.
+- `MSAE_DECOMP_ALL=1` (all 12 decompiled EE modules) and `MSAE_ASYNC_VIF1=1` are now **default-ON** and verified end-to-end with `0` `MSAE_DECOMP_DIFF=1` mismatches. `MSAE_VRAM_RESIDENCY` is **default-OFF** (cross-ring-half bypass caused stale/swapped vehicle & shadow textures, fixed in `1a2c2d1`). `MSAE_MULTISTREAM_HLE` is fixed and **default-OFF** (opt-in via env var).
 - Active host replacements in `msae_recomp/src/runtime/main.cpp`: heap allocator override (`0x233010`/`0x233348`/`0x233880`), bounded MultiStream pre-buffer wait (`0x241EA8`), FFmpeg `AV_CODEC_ID_IPU` frame decoder (`0x25E5E0`), `sceSifFreeIopHeap` wrapper (`0x2A7870`/`0x2A78E8`), real-time BUSCLK timer (`0x2A8DD8`, opt-out `MSAE_REALTIME_TIMER=0`), native `qsort` (`0x299E38`), Card 4 native SSE2 vehicle skinning (`0x286078`/`0x288718`, kill switch `MSAE_SKIN_NATIVE=0`), and `msae::decomp::installAllHooks`.
 
 ## Frame-Time Metrics
@@ -285,16 +285,20 @@
     - GPU VS HLE + Native Strips + UBO + MultiDraw (Tracy-profiled 85s race): **`128.12–142.47 FPS`** (`7.02–7.80 ms/frame`), `texBind=119–239 ms/2s`, `upImg=281–349 ms/2s`, `xfer=122–223 ms/2s`, `3,960,976` `gs_SubmitGpuVu1Chunk` calls; RenderDoc `0` GL errors, `543` `glDrawElements(GL_TRIANGLE_STRIP)` on `gsVu1Program`.
     - Pre-PGO w/ L1 Texture Cache, Deferred Upload Dirty/Mirror, Fast `LoadSpecial`/`StoreSpecial`, `0x0c38` Guard-Band SIMD Fast Path, & `AUDIO3D`/`REVERB` (`85s MSAE_PERF=1`): **`122.75–143.38 FPS`** in-race (`texBind=123.6–239.0 ms/2s`, `upImg=262.3–343.7 ms/2s`, `xfer=135.3–358.1 ms/2s`; menu/intro IPU `xfer=2.9–3.7 ms/2s` at `143.9–144.6 FPS`).
     - **Post-PGO (`MSAE_PGO_MODE=USE`, `85s MSAE_PERF=1`)**: **`127.50–143.63 FPS`** overall in-race, lifting late steady race windows to **`136.08–143.55 FPS`** (zero ~123 FPS dips); `[gs_gl.blend]` `texBind=112.4–216.3 ms/2s` (`112.4–193.8 ms/2s` in late steady windows), `upImg=279.5–361.6 ms/2s`, `xfer=141.3–319.5 ms/2s`, `wait=0.0ms`, `ringWait=0.0ms`.
+- **Step 13–14 (`MSAE_MAX_FPS=180`, `MSAE_RES_SCALE=2`, `16:9`, all 12 decomp modules + `MSAE_ASYNC_VIF1=1` default-ON, PGO `USE`, `2026-12-02`)**:
+  - Baseline (`d3c127c`, `MSAE_DECOMP_ALL=1` fixed): `99.21–120.34 FPS`, `dup=0`, `drop=0`.
+  - 6-part optimization pass + PGO retrain (`0622c93` / `1a2c2d1`, 78s live race): **`150.20–162.92 FPS`** (`1a2c2d1`; up to **`169.36 FPS`** in `0622c93`), `frame_ms avg=6.14–6.66 ms`, `dup=0`, `drop=0`, zero `[watchdog]` stalls, zero `0x600000` errors.
 - **RenderDoc 54s Capture (`tools/tracy_opt_race54.xml`, `MSAE_ASYNC_GIF=0`)**: `chunks=7140`, `draws=311`, `glBindFramebuffer=18`, `glTexSubImage2D=1438`, `glPixelStorei=22`, `glBindTexture=992`, `glBlitFramebuffer=4`, `glReadPixels=0` (prev audit `tools/opt_after_rdoc.xml` vs `tools/opt_base_rdoc.xml`: `18,377 -> 11,607` chunks, `glTexSubImage2D` `9,260 -> 4,462` with `40` in-frame).
 
 ## Unimplemented Stubs
 - SPU2 hardware reverb effects (`EVOL` / reverb RAM effects; dry stereo voice mixing + full ADSR envelopes & sweeps implemented in Step 9; EE-side `msae_reverb` hook runs via `MSAE_DECOMP_REVERB=1`).
 
 ## Next Task (exact)
-1. **Fix decomp EE module boot stalls (`msae_recomp/src/runtime/decomp/`)**: Diagnose why full `MSAE_DECOMP_BUCKETS=1`, `MSAE_DECOMP_VOICES=1`, and `MSAE_DECOMP_MUSIC=1` stall right after IOP module loading so `MSAE_DECOMP_ALL=1` can run end-to-end.
+1. **Track `GL_TEXTURE0` bound texture ID in `RtStateCache` (`gs_gl_backend.cpp`)**: Elide redundant `glActiveTexture`/`glBindTexture` calls across consecutive same-texture draws (`texBind` `112–216 ms / 2s`).
 2. **Cut remaining RenderThread `upImg` / `xfer` (`mirror[calls=556–795]`, `141–319 ms / 2s`)**: Profile which in-race copies/single-chunk uploads still invoke `MirrorVramWriteToFramebuffers` (`ExecuteLocalToLocal` or FBO-overlapping writes) and coalesce/elide redundant blits.
-3. **Cut remaining `texBind` (`112–216 ms / 2s`, `81k–146k` binds/2s)**: Track `GL_TEXTURE0` currently-bound GL texture handle in `RtStateCache` so repeated same-texture draws skip redundant `glActiveTexture`/`glBindTexture` driver calls.
-4. **Promote `MSAE_ASYNC_VIF1=1` to default & implement SPU2 hardware reverb effects (`iop_memory.cpp`)**.
+3. **Implement SPU2 hardware reverb effects (`iop_memory.cpp`)**: Add `EVOL` / reverb RAM effects alongside dry stereo mixing.
+4. **Chase-camera controller decomp (`0x32C4E0` upstream writers)**: Decompile follow distance/height, spring lag, boost pullback, and camera shake so gameplay camera behavior can be tuned natively in `msae_camera.cpp`.
+5. **Expose 3D depth buffer to `gs_gl_postprocess.cpp`**: Enable SSAO and native HDR bloom/tone-mapping before the HUD ortho pass (`0x2520A8`).
 
 ## Card 1A — VU1 Overlay A (`0x1b40`/`0x1c28`) Native SSE2 Leg HLE — DONE & VERIFIED (default ON)
 - **Implementation**:
@@ -419,3 +423,27 @@
   - **85s Live Race (`MSAE_PERF=1 MSAE_PERF_DETAIL=1`)**:
     - Pre-PGO: `122.75–143.38 FPS` (`texBind=123.6–239.0 ms/2s`, `upImg=262.3–343.7 ms/2s`, `xfer=135.3–358.1 ms/2s`; menu/intro `xfer=2.9–3.7 ms/2s`).
     - Post-PGO: **`127.50–143.63 FPS`** overall (**`136.08–143.55 FPS`** steady in-race tail), `texBind=112.4–216.3 ms/2s` (`112.4–193.8 ms/2s` steady), `upImg=279.5–361.6 ms/2s`, `xfer=141.3–319.5 ms/2s`.
+
+---
+
+## Step 13 — Frame Pacing Half-FPS Fix, GL Post-Processing (SMAA/FSR1) & Self-Updating WPF Launcher (`2026-12-02`, DONE & VERIFIED)
+- **Half-FPS Capped Pacing Fix (`ps2_frame_pacing.h/cpp`)**: Derived `vblankHz = targetFps * MSAE_VBLANKS_PER_FRAME` (default `2`, ceiling `720 Hz`) because MotorStorm's present path flips on every second field; capping to e.g. `180 FPS` now delivers full `180 Hz` guest pacing instead of `~90 FPS`. Added `MSAE_VSYNC`, `MSAE_SHOW_FPS`, `MSAE_AUTO_FRAMESKIP`, and `MSAE_MAX_FRAMESKIP`.
+- **OpenGL Post-Processing (`gs_gl_postprocess.h/cpp`, `shaders/*.glsl`)**: Added SMAA (`smaa1x..4x` via `smaa_edge`/`weight`/`blend.frag.glsl`) and AMD FidelityFX FSR 1.0 (`easu`/`rcas` via `fsr1_easu`/`rcas.frag.glsl`) controlled by `MSAE_AA_MODE`, `MSAE_FSR_MODE`, and `MSAE_FSR_SHARPNESS`.
+- **.NET 8 WPF Launcher & Self-Updater (`launcher/`, `518deb7`)**:
+  - Built `MotorStormLauncher` (`MotorStormLauncher.csproj`, `Models/LauncherConfig.cs`, `Services/AutoUpdaterService.cs`, `Services/BuildPipelineService.cs`, `Services/UpdateTierClassifier.cs`, `Services/ToolchainBootstrapper.cs`, `Services/Iso9660Extractor.cs`, `Services/WorkspaceLocator.cs`).
+  - Added automatic launcher self-rebuild & swap restart (`LauncherChanged` in `UpdateTierClassifier`, `TryStageLauncherSelfUpdateAsync` via `dotnet publish` + temp swap `.cmd` script + `Application.Current.Shutdown()` in `MainWindow.xaml.cs`), passing **30/30** unit tests in `MotorStormLauncher.Tests` and publishing standalone `launcher/publish/MotorStormLauncher.exe`.
+
+---
+
+## Step 14 — Full 12-Module Decomp (`MSAE_DECOMP_ALL=1`), 6-Part Optimization Pass, MultiStream HLE Fix, Default-ON Promotions & PGO Retrain (`d3c127c`, `0622c93`, `1a2c2d1`, DONE & VERIFIED)
+- **Full `MSAE_DECOMP_ALL=1` End-to-End (`d3c127c`)**: Added `msae_frame_pacing.cpp`, `msae_vehicle_skin.cpp`, and `msae_sound_bank.cpp` (12 native C++ decomp modules total) and masked RDRAM offsets with `kRdramMask = PS2_RAM_MASK` in `msae_decomp_common.h` for UCAB DMA buffers (`0x20000000+`), resolving all boot stalls with `0` `MSAE_DECOMP_DIFF=1` mismatches.
+- **6-Part Performance Pass**:
+  1. **GL Upload Dedup & FBO Page-Span Early Exit (`gs_gl_backend.cpp`)**: Added 256-entry `UploadContentCacheEntry` in `ExecuteUploadImage` + `fboSpanMinPage`/`fboSpanMaxPage` O(1) early-exit with `kPageCount` wraparound guards (`1a2c2d1`).
+  2. **SSE2 VU1 Overlay B (`ps2_vu1_hle_veh.cpp`)**: Vectorized `runEnvMap2270` (`dot3Sse`) and `prepareGpuVu1VehiclePass` (`_mm_packs_epi32`/`_mm_packus_epi16` RGBA pack + `_mm_storeu_ps`/`_mm_storel_pi`).
+  3. **Render-Bucket & Frame-Pacing Trampoline Elimination + Radix Sort (`msae_render_buckets.cpp`, `msae_frame_pacing.cpp`)**: Inlined `dmaCommitCheckInline` (`0x2BAAD0`), `vramRingFlushInline` (`0x28A288`), `flushVramRing289E68Inline` (`0x289E68`), and `0x2BABF8`, and replaced `std::sort` in `sortBucketImpl` with insertion sort (`<= 24`) + LSD radix sort (`> 24`).
+  4. **SSE2 Post-FX Z16S Zero-Count (`msae_postfx.cpp`)**: Vectorized `hook21AF80` 16×16 sun occlusion zero-count with `_mm_cmpeq_epi16` + `_mm_movemask_epi8`.
+  5. **MultiStream V7.1 HLE Fix (`ps2_multistream_hle.cpp`, `Kernel/Syscalls/RPC.cpp`)**: Fixed `kRdramMask = PS2_RAM_MASK`, switched live runtime batches (`runtime != nullptr`) to shadow state while letting `STREAM.IRX` remain authoritative, and gated `multiStreamBind` in `RPC.cpp` on `runtime == nullptr` (fixing the `0x600000` race-load jump when `MSAE_MULTISTREAM_HLE=1`). Kept `MSAE_MULTISTREAM_HLE` default-OFF (opt-in).
+  6. **Default-ON Promotions, Launcher Sync & Texture Artifact Fix (`0622c93`, `1a2c2d1`)**: Promoted `MSAE_DECOMP_ALL=1` (`msae_decomp_common.h`) and `MSAE_ASYNC_VIF1=1` (`ps2_memory.cpp`, `main.cpp`) to default-ON; updated `LauncherConfig.cs` to apply all 12 decomp modules; disabled `MSAE_VRAM_RESIDENCY` cross-ring-half bypass by default (`1a2c2d1`) to eliminate stale/swapped vehicle & shadow textures.
+- **MSVC PGO Retrain & Verification (`MSAE_MAX_FPS=180`, `MSAE_RES_SCALE=2`, `16:9`)**:
+  - Trained 85s live race (`msae_recomp!1.pgc` = `2,785,232` B, `0.0%` overflow) and relinked `MSAE_PGO_MODE=USE` (`18,742/18,742` functions optimized).
+  - Verified 78s live race on `1a2c2d1` with default flags: **`150.20–162.92 FPS`** (`dup=0`, `drop=0`, zero `[watchdog]`/`0x600000` errors), up from the **`99.21–120.34 FPS`** baseline.

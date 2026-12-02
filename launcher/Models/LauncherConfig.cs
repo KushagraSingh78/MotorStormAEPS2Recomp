@@ -192,6 +192,13 @@ public sealed class LauncherConfig
         env["MSAE_DECOMP_REVERB"] = "1";
         env["MSAE_DECOMP_VOICES"] = "1";
         env["MSAE_DECOMP_MUSIC"] = "1";
+        env["MSAE_DECOMP_CAMERA_CTRL"] = "1";
+        env["MSAE_DECOMP_LIGHTING"] = "1";
+        env["MSAE_DECOMP_SHADOWS"] = "1";
+        env["MSAE_VU1_HLE_WORLD"] = "1";
+        env["MSAE_CAM_SMOOTH"] = "1";
+        env["MSAE_CAM_ORBIT"] = "1";
+        env["MSAE_DYNAMIC_SHADOWS"] = "1";
 
         // Visual enhancements
         if (GfxEnhance)

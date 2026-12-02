@@ -128,8 +128,12 @@ namespace msae_gs
         float uvBiasY = 0.0f;
         float fogScale = 0.0f;
         float fogBias = 0.0f;
+        float model[16]{};
+        float vp[16]{};
+        uint8_t shadowFlags = 0u; // bit 0: vehicle caster, bit 1: world caster, bit 2: valid VP
+        uint8_t padShadow[3]{};
     };
-    static_assert(sizeof(GpuVu1ChunkHeader) == 88u, "GpuVu1ChunkHeader must be 88 bytes");
+    static_assert(sizeof(GpuVu1ChunkHeader) == 220u, "GpuVu1ChunkHeader must be 220 bytes");
 
     // Exact PS2 3-vertex shift-register ADC-to-GL_TRIANGLE_STRIP index builder with
     // primitive restart (0xFFFFFFFFu). Returns the number of indices written.

@@ -145,6 +145,39 @@ namespace msae::decomp
         return enabled;
     }
 
+    inline bool camSmoothEnabled()
+    {
+        if (diffVerifyEnabled())
+            return false;
+        static const bool enabled = parseEnvBool(std::getenv("MSAE_CAM_SMOOTH"), true);
+        return enabled;
+    }
+
+    inline bool camOrbitEnabled()
+    {
+        if (diffVerifyEnabled())
+            return false;
+        static const bool enabled = parseEnvBool(std::getenv("MSAE_CAM_ORBIT"), true);
+        return enabled;
+    }
+
+    inline float configuredCamShakeScale()
+    {
+        if (diffVerifyEnabled())
+            return 1.0f;
+        const float defScale = camSmoothEnabled() ? 0.75f : 1.0f;
+        static const float val = parseEnvFloat(std::getenv("MSAE_CAM_SHAKE"), defScale, 0.0f, 2.0f);
+        return val;
+    }
+
+    inline bool dynamicShadowsEnabled()
+    {
+        if (diffVerifyEnabled())
+            return false;
+        static const bool enabled = parseEnvBool(std::getenv("MSAE_DYNAMIC_SHADOWS"), true);
+        return enabled;
+    }
+
     inline float configuredFovScale()
     {
         if (diffVerifyEnabled())

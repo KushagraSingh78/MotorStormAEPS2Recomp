@@ -1,6 +1,8 @@
 #include "msae_lighting.h"
 #include "msae_decomp_common.h"
+#include "runtime/gs/gs_shadow_bridge.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -75,6 +77,17 @@ namespace msae::decomp::lighting
             g_snapshot.material.twoPassMode = readU8(rdram, gsCtx + 0x4D5u);
             g_snapshot.material.fogAlphaOverride = readU8(rdram, gsCtx + 0x4D4u);
             g_snapshot.valid = true;
+
+            if (dynamicShadowsEnabled())
+            {
+                // PS2 half-float ambient is ~0..128 (with 128 = 1.0).
+                const float ambRgb[3] = {
+                    std::clamp(g_snapshot.ambientFloat[0] * (1.0f / 128.0f), 0.0f, 1.0f),
+                    std::clamp(g_snapshot.ambientFloat[1] * (1.0f / 128.0f), 0.0f, 1.0f),
+                    std::clamp(g_snapshot.ambientFloat[2] * (1.0f / 128.0f), 0.0f, 1.0f),
+                };
+                msae_gs::glUpdateShadowLighting(g_snapshot.sunDirection, ambRgb);
+            }
         }
 
         // Exact 1:1 body of sub_0024D800 (copyLightRigWithTransform).
@@ -720,7 +733,7 @@ namespace msae::decomp::lighting
 
     bool isEnabled()
     {
-        static const bool enabled = optInModuleToggleEnabled("MSAE_DECOMP_LIGHTING");
+        static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_LIGHTING", dynamicShadowsEnabled());
         return enabled;
     }
 

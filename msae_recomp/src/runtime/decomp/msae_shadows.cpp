@@ -1,5 +1,7 @@
 #include "msae_shadows.h"
 #include "msae_decomp_common.h"
+#include "msae_lighting.h"
+#include "runtime/gs/gs_shadow_bridge.h"
 
 #include <algorithm>
 #include <cmath>
@@ -421,6 +423,52 @@ namespace msae::decomp::shadows
                 return;
             }
 
+            if (dynamicShadowsEnabled() && msae_gs::glDynamicShadowsEnabled())
+            {
+                msae_gs::DynamicShadowParams shadowParams{};
+                const auto &lightSnap = msae::decomp::lighting::currentSnapshot();
+                if (lightSnap.valid)
+                {
+                    shadowParams.sunDir[0] = lightSnap.sunDirection[0];
+                    shadowParams.sunDir[1] = lightSnap.sunDirection[1];
+                    shadowParams.sunDir[2] = lightSnap.sunDirection[2];
+                    shadowParams.ambientRgb[0] = std::clamp(lightSnap.ambientFloat[0] * (1.0f / 128.0f), 0.0f, 1.0f);
+                    shadowParams.ambientRgb[1] = std::clamp(lightSnap.ambientFloat[1] * (1.0f / 128.0f), 0.0f, 1.0f);
+                    shadowParams.ambientRgb[2] = std::clamp(lightSnap.ambientFloat[2] * (1.0f / 128.0f), 0.0f, 1.0f);
+                }
+
+                const uint32_t count = readU32(rdram, vehMgrPtr + 0x08u);
+                const uint32_t listPtr = readU32(rdram, vehMgrPtr + 0x0Cu);
+                bool hasFocus = false;
+                const uint32_t camPtr = readU32(rdram, 0x32C4E0u);
+                if (camPtr != 0u)
+                {
+                    shadowParams.focusPos[0] = readF32(rdram, camPtr + 0x70u);
+                    shadowParams.focusPos[1] = readF32(rdram, camPtr + 0x74u);
+                    shadowParams.focusPos[2] = readF32(rdram, camPtr + 0x78u);
+                    hasFocus = true;
+                }
+                if (!hasFocus && count > 0u && listPtr != 0u)
+                {
+                    const uint32_t entryPtr = readU32(rdram, listPtr);
+                    const uint32_t nodePtr = (entryPtr != 0u) ? readU32(rdram, entryPtr + 0x20u) : 0u;
+                    const uint32_t vehPtr = (nodePtr != 0u) ? readU32(rdram, nodePtr + 0x20u) : 0u;
+                    if (vehPtr != 0u)
+                    {
+                        shadowParams.focusPos[0] = readF32(rdram, vehPtr + 0x90u);
+                        shadowParams.focusPos[1] = readF32(rdram, vehPtr + 0x94u);
+                        shadowParams.focusPos[2] = readF32(rdram, vehPtr + 0x98u);
+                    }
+                }
+                shadowParams.vehicleCount = count;
+                if (runtime != nullptr &&
+                    msae_gs::glEnqueueDynamicShadowPass(&runtime->gs(), shadowParams))
+                {
+                    finishHookReturn(ctx);
+                    return;
+                }
+            }
+
             // 0x158EB4: bind identity world matrix at 0x331B80.
             {
                 R5900Context sub = *ctx;
@@ -512,7 +560,7 @@ namespace msae::decomp::shadows
 
     bool isEnabled()
     {
-        static const bool enabled = optInModuleToggleEnabled("MSAE_DECOMP_SHADOWS");
+        static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_SHADOWS", dynamicShadowsEnabled());
         return enabled;
     }
 

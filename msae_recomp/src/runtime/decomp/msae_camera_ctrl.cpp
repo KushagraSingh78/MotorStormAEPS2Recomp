@@ -1,9 +1,28 @@
 #include "msae_camera_ctrl.h"
 #include "msae_decomp_common.h"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+
+namespace ps2_pad_host
+{
+    struct HostPadState
+    {
+        bool connected = false;
+        uint16_t buttons = 0xFFFFu;
+        uint8_t rx = 0x80u;
+        uint8_t ry = 0x80u;
+        uint8_t lx = 0x80u;
+        uint8_t ly = 0x80u;
+        uint8_t l2Pressure = 0u;
+        uint8_t r2Pressure = 0u;
+    };
+
+    bool readController(int port, HostPadState &outState);
+} // namespace ps2_pad_host
 
 namespace msae::decomp::cameractrl
 {
@@ -32,8 +51,63 @@ namespace msae::decomp::cameractrl
         PS2Runtime::RecompiledFunction g_orig126A28 = nullptr;
         PS2Runtime::RecompiledFunction g_orig11D540 = nullptr;
         PS2Runtime::RecompiledFunction g_orig11BF88 = nullptr;
+        PS2Runtime::RecompiledFunction g_orig1436A0 = nullptr;
+
+        inline void run1214B0Body(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime,
+                                  uint32_t camPosAddr, uint32_t targetPosAddr, uint32_t outLookDirAddr);
 
         CameraCtrlSnapshot g_snapshot{};
+
+        struct CameraEnhState
+        {
+            std::chrono::steady_clock::time_point lastTick{};
+            bool hasTick = false;
+            float hostDtSec = 1.0f / 60.0f;
+            float airTimeSec = 0.0f;
+            float bounceTimeSec = 0.0f;
+            float smoothPullLen = 0.0f;
+            float yawRad = 0.0f;
+            float yawVel = 0.0f;
+            float pitchRad = 0.0f;
+            float pitchVel = 0.0f;
+            float idleSec = 0.0f;
+            uint32_t lastShakeFrame = 0u;
+            std::chrono::steady_clock::time_point lastShakeTime{};
+            bool hasShakeTime = false;
+            float shakeDtSec = 1.0f / 60.0f;
+        };
+
+        CameraEnhState g_enh{};
+
+        inline void updateHostCameraDt()
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (!g_enh.hasTick)
+            {
+                g_enh.lastTick = now;
+                g_enh.hasTick = true;
+                g_enh.hostDtSec = 1.0f / 60.0f;
+                return;
+            }
+            const float dt = std::chrono::duration<float>(now - g_enh.lastTick).count();
+            g_enh.lastTick = now;
+            g_enh.hostDtSec = std::clamp(dt, 0.001f, 0.05f);
+        }
+
+        inline void updateHostShakeDt()
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (!g_enh.hasShakeTime)
+            {
+                g_enh.lastShakeTime = now;
+                g_enh.hasShakeTime = true;
+                g_enh.shakeDtSec = 1.0f / 60.0f;
+                return;
+            }
+            const float dt = std::chrono::duration<float>(now - g_enh.lastShakeTime).count();
+            g_enh.lastShakeTime = now;
+            g_enh.shakeDtSec = std::clamp(dt, 0.001f, 0.05f);
+        }
 
         inline void normalize3(float &x, float &y, float &z)
         {
@@ -250,7 +324,16 @@ namespace msae::decomp::cameractrl
             };
             const float dt = readF32(rdram, 0x32D564u);
 
-            tickCameraShake(outX, outY, curAmp, targetAmp, phases, freqSteps, baseAmp, maxAmp, dt);
+            if (camSmoothEnabled())
+            {
+                updateHostShakeDt();
+                tickCameraShakeSmooth(outX, outY, curAmp, targetAmp, phases, freqSteps,
+                                      baseAmp, maxAmp, g_enh.shakeDtSec, configuredCamShakeScale());
+            }
+            else
+            {
+                tickCameraShake(outX, outY, curAmp, targetAmp, phases, freqSteps, baseAmp, maxAmp, dt);
+            }
 
             writeF32(rdram, shakePtr + 0x00u, outX);
             writeF32(rdram, shakePtr + 0x04u, outY);
@@ -306,7 +389,8 @@ namespace msae::decomp::cameractrl
             const uint32_t padPtr = readU32(rdram, playerObj + 0x08u);
             const uint32_t padBits = readU32(rdram, padPtr + 0x20u);
 
-            if ((padBits & 0x0FC00000u) != 0u)
+            const uint32_t dirMask = (camOrbitEnabled() && !diffVerifyEnabled()) ? 0x00C00000u : 0x0FC00000u;
+            if ((padBits & dirMask) != 0u)
                 return 0u;
             if (readU32(rdram, ctrlPtr + 0xC8u) == 0u)
                 return 0u;
@@ -426,7 +510,9 @@ namespace msae::decomp::cameractrl
 
             const float targetFovRad = computeBoostFovTargetRad(fwdSpeed, boostVal, minFovDeg, maxFovDeg, degToRad);
             const float curFovRad = readF32(rdram, ctrlPtr + 0x64u);
-            const float newFovRad = stepSmoothedFovRad(curFovRad, targetFovRad, fwdSpeed);
+            const float newFovRad = camSmoothEnabled()
+                                        ? stepSmoothedFovRadSmooth(curFovRad, targetFovRad, fwdSpeed, g_enh.hostDtSec)
+                                        : stepSmoothedFovRad(curFovRad, targetFovRad, fwdSpeed);
             writeF32(rdram, ctrlPtr + 0x64u, newFovRad);
 
             run22F538Body(rdram, readU32(rdram, 0x32C4E0u), newFovRad);
@@ -463,31 +549,60 @@ namespace msae::decomp::cameractrl
                 callGuestAddress(0x1767D0u, rdram, &sub, runtime);
                 const uint32_t grounded = getRegU32(&sub, 2);
 
-                int32_t airFrames = readS32(rdram, ctrlPtr + 0xE4u);
-                if (grounded != 0u)
+                if (camSmoothEnabled())
                 {
-                    if (airFrames >= 30)
+                    if (grounded != 0u)
                     {
+                        if (g_enh.airTimeSec >= 1.0f)
+                        {
+                            g_enh.bounceTimeSec = 10.0f / 30.0f;
+                        }
+                        g_enh.airTimeSec = 0.0f;
                         writeS32(rdram, ctrlPtr + 0xE4u, 0);
-                        writeS32(rdram, ctrlPtr + 0xE8u, 10);
                     }
-                    else if (airFrames != 0)
+                    else
                     {
-                        writeS32(rdram, ctrlPtr + 0xE4u, 0);
+                        g_enh.airTimeSec += g_enh.hostDtSec;
                     }
+
+                    if (g_enh.bounceTimeSec > 0.0f)
+                    {
+                        const float fTimer = g_enh.bounceTimeSec * 30.0f;
+                        const float t = fTimer - 5.0f;
+                        const float bounceY = t * (t * -0.02f) + 0.5f;
+                        g_enh.bounceTimeSec = std::max(0.0f, g_enh.bounceTimeSec - g_enh.hostDtSec);
+                        camMat[13] += bounceY;
+                    }
+                    writeS32(rdram, ctrlPtr + 0xE8u, 0);
                 }
                 else
                 {
-                    writeS32(rdram, ctrlPtr + 0xE4u, airFrames + 1);
-                }
+                    int32_t airFrames = readS32(rdram, ctrlPtr + 0xE4u);
+                    if (grounded != 0u)
+                    {
+                        if (airFrames >= 30)
+                        {
+                            writeS32(rdram, ctrlPtr + 0xE4u, 0);
+                            writeS32(rdram, ctrlPtr + 0xE8u, 10);
+                        }
+                        else if (airFrames != 0)
+                        {
+                            writeS32(rdram, ctrlPtr + 0xE4u, 0);
+                        }
+                    }
+                    else
+                    {
+                        writeS32(rdram, ctrlPtr + 0xE4u, airFrames + 1);
+                    }
 
-                const int32_t bounceTimer = readS32(rdram, ctrlPtr + 0xE8u);
-                if (bounceTimer != 0)
-                {
-                    const float t = static_cast<float>(bounceTimer - 5);
-                    const float bounceY = t * (t * -0.02f) + 0.5f;
-                    writeS32(rdram, ctrlPtr + 0xE8u, bounceTimer - 1);
-                    camMat[13] += bounceY;
+                    const int32_t bounceTimer = readS32(rdram, ctrlPtr + 0xE8u);
+                    if (bounceTimer != 0)
+                    {
+                        const float t = static_cast<float>(bounceTimer - 5);
+                        const float bounceY = t * (t * -0.02f) + 0.5f;
+                        writeS32(rdram, ctrlPtr + 0xE8u, bounceTimer - 1);
+                        camMat[13] += bounceY;
+                    }
                 }
             }
 
@@ -513,6 +628,125 @@ namespace msae::decomp::cameractrl
                 }
             }
 
+            // Smooth 360-degree right-stick orbit around vehicle anchor (opt-out: MSAE_CAM_ORBIT=0).
+            if (camOrbitEnabled() && !diffVerifyEnabled())
+            {
+                if (lookBack != 0u)
+                {
+                    g_enh.yawRad = 0.0f;
+                    g_enh.yawVel = 0.0f;
+                    g_enh.pitchRad = 0.0f;
+                    g_enh.pitchVel = 0.0f;
+                    g_enh.idleSec = 0.0f;
+                }
+                else
+                {
+                    ps2_pad_host::HostPadState padState{};
+                    float normRx = 0.0f;
+                    float normRy = 0.0f;
+                    if (ps2_pad_host::readController(static_cast<int>(playerIdx), padState) && padState.connected)
+                    {
+                        normRx = (static_cast<float>(padState.rx) - 128.0f) / 127.0f;
+                        normRy = (static_cast<float>(padState.ry) - 128.0f) / 127.0f;
+                    }
+                    stepSmoothOrbitState(g_enh.yawRad, g_enh.yawVel,
+                                         g_enh.pitchRad, g_enh.pitchVel,
+                                         g_enh.idleSec, normRx, normRy, fwdSpeed, g_enh.hostDtSec);
+
+                    if (std::fabs(g_enh.yawRad) > 1e-4f || std::fabs(g_enh.pitchRad) > 1e-4f)
+                    {
+                        const float anchor[3] = {vx, vy + 1.15f, vz};
+                        const float offX = camMat[12] - anchor[0];
+                        const float offY = camMat[13] - anchor[1];
+                        const float offZ = camMat[14] - anchor[2];
+
+                        // Rotate offset around world Y by yawRad.
+                        const float cy = std::cos(g_enh.yawRad);
+                        const float sy = std::sin(g_enh.yawRad);
+                        const float yawX = offX * cy + offZ * sy;
+                        const float yawY = offY;
+                        const float yawZ = -offX * sy + offZ * cy;
+
+                        // Rotate around camera-right axis by pitchRad.
+                        const float horizLen = std::sqrt(yawX * yawX + yawZ * yawZ);
+                        float rotX = yawX;
+                        float rotY = yawY;
+                        float rotZ = yawZ;
+                        if (horizLen > 1e-4f)
+                        {
+                            // Look dir is (-yawX, -yawY, -yawZ); right = cross((0,1,0), lookDir) = (-yawZ, 0, yawX) / horizLen.
+                            const float ax = -yawZ / horizLen;
+                            const float az = yawX / horizLen;
+                            const float cp = std::cos(g_enh.pitchRad);
+                            const float sp = std::sin(g_enh.pitchRad);
+                            const float kDotV = ax * yawX + az * yawZ;
+                            // Rodrigues rotation around unit axis (ax, 0, az).
+                            const float c0x = -az * yawY;
+                            const float c0y = az * yawX - ax * yawZ;
+                            const float c0z = ax * yawY;
+                            rotX = yawX * cp + c0x * sp + ax * kDotV * (1.0f - cp);
+                            rotY = yawY * cp + c0y * sp;
+                            rotZ = yawZ * cp + c0z * sp + az * kDotV * (1.0f - cp);
+                        }
+
+                        float newCam[3] = {
+                            anchor[0] + rotX,
+                            std::max(anchor[1] + 0.35f, anchor[1] + rotY),
+                            anchor[2] + rotZ,
+                        };
+
+                        // Prevent orbited camera from clipping into cliffs/ground.
+                        const uint32_t tmpCamAddr = frameSp + 0x40u;
+                        const uint32_t tmpTgtAddr = frameSp + 0x50u;
+                        const uint32_t tmpDirAddr = frameSp + 0x60u;
+                        writeF32(rdram, tmpCamAddr + 0x00u, newCam[0]);
+                        writeF32(rdram, tmpCamAddr + 0x04u, newCam[1]);
+                        writeF32(rdram, tmpCamAddr + 0x08u, newCam[2]);
+                        writeF32(rdram, tmpTgtAddr + 0x00u, anchor[0]);
+                        writeF32(rdram, tmpTgtAddr + 0x04u, anchor[1]);
+                        writeF32(rdram, tmpTgtAddr + 0x08u, anchor[2]);
+                        run1214B0Body(rdram, &frameCtx, runtime, tmpCamAddr, tmpTgtAddr, tmpDirAddr);
+                        newCam[0] = readF32(rdram, tmpCamAddr + 0x00u);
+                        newCam[1] = readF32(rdram, tmpCamAddr + 0x04u);
+                        newCam[2] = readF32(rdram, tmpCamAddr + 0x08u);
+
+                        float c2x = anchor[0] - newCam[0];
+                        float c2y = anchor[1] - newCam[1];
+                        float c2z = anchor[2] - newCam[2];
+                        const float lookLen = std::sqrt(c2x * c2x + c2y * c2y + c2z * c2z);
+                        if (lookLen > 1e-4f)
+                        {
+                            c2x /= lookLen;
+                            c2y /= lookLen;
+                            c2z /= lookLen;
+                            // Left-handed / MotorStorm camera basis: c0 = normalize(cross((0,1,0), c2)), c1 = cross(c2, c0).
+                            float c0x = c2z;
+                            float c0y = 0.0f;
+                            float c0z = -c2x;
+                            const float c0Len = std::sqrt(c0x * c0x + c0z * c0z);
+                            if (c0Len > 1e-4f)
+                            {
+                                c0x /= c0Len;
+                                c0z /= c0Len;
+                            }
+                            else
+                            {
+                                c0x = 1.0f;
+                                c0z = 0.0f;
+                            }
+                            const float c1x = c2y * c0z - c2z * c0y;
+                            const float c1y = c2z * c0x - c2x * c0z;
+                            const float c1z = c2x * c0y - c2y * c0x;
+
+                            camMat[0] = c0x; camMat[1] = c0y; camMat[2] = c0z; camMat[3] = 0.0f;
+                            camMat[4] = c1x; camMat[5] = c1y; camMat[6] = c1z; camMat[7] = 0.0f;
+                            camMat[8] = c2x; camMat[9] = c2y; camMat[10] = c2z; camMat[11] = 0.0f;
+                            camMat[12] = newCam[0]; camMat[13] = newCam[1]; camMat[14] = newCam[2]; camMat[15] = 1.0f;
+                        }
+                    }
+                }
+            }
+
             std::memcpy(rdram + (frameSp & kRdramMask), camMat, sizeof(camMat));
             run22F490Body(rdram, &frameCtx, runtime, readU32(rdram, 0x32C4E0u), frameSp);
 
@@ -533,6 +767,7 @@ namespace msae::decomp::cameractrl
         inline void run120078Body(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime,
                                   uint32_t ctrlPtr, uint32_t playerIdx)
         {
+            updateHostCameraDt();
             run11F950Body(rdram, ctx, runtime, ctrlPtr, playerIdx);
 
             if (readU32(rdram, ctrlPtr + 0x58u) != 0u && playerIdx == 0u)
@@ -644,6 +879,15 @@ namespace msae::decomp::cameractrl
                 float lookDir[3] = {};
                 applyCameraCollisionPull(targetPos, camPos, rayEnd, hitPos, maxPull, lookDir);
 
+                if (camSmoothEnabled())
+                {
+                    const float pdx = rayEnd[0] - hitPos[0];
+                    const float pdy = rayEnd[1] - hitPos[1];
+                    const float pdz = rayEnd[2] - hitPos[2];
+                    const float rawPull = std::min(maxPull, std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz));
+                    g_enh.smoothPullLen = std::max(g_enh.smoothPullLen, rawPull);
+                }
+
                 writeF32(rdram, camPosAddr + 0x00u, camPos[0]);
                 writeF32(rdram, camPosAddr + 0x04u, camPos[1]);
                 writeF32(rdram, camPosAddr + 0x08u, camPos[2]);
@@ -651,6 +895,24 @@ namespace msae::decomp::cameractrl
                 writeF32(rdram, outLookDirAddr + 0x00u, lookDir[0]);
                 writeF32(rdram, outLookDirAddr + 0x04u, lookDir[1]);
                 writeF32(rdram, outLookDirAddr + 0x08u, lookDir[2]);
+            }
+            else if (camSmoothEnabled() && g_enh.smoothPullLen > 1e-3f)
+            {
+                g_enh.smoothPullLen *= std::exp(-g_enh.hostDtSec * 8.0f);
+                const float pull = std::min(maxPull, g_enh.smoothPullLen);
+                camPos[0] -= nx * pull;
+                camPos[1] -= ny * pull;
+                camPos[2] -= nz * pull;
+                writeF32(rdram, camPosAddr + 0x00u, camPos[0]);
+                writeF32(rdram, camPosAddr + 0x04u, camPos[1]);
+                writeF32(rdram, camPosAddr + 0x08u, camPos[2]);
+                float ldx = targetPos[0] - camPos[0];
+                float ldy = targetPos[1] - camPos[1];
+                float ldz = targetPos[2] - camPos[2];
+                normalize3(ldx, ldy, ldz);
+                writeF32(rdram, outLookDirAddr + 0x00u, ldx);
+                writeF32(rdram, outLookDirAddr + 0x04u, ldy);
+                writeF32(rdram, outLookDirAddr + 0x08u, ldz);
             }
         }
 
@@ -1349,11 +1611,31 @@ namespace msae::decomp::cameractrl
             run11BF88Body(rdram, ctx, runtime, ctrlPtr, playerIdx);
             finishHookReturn(ctx);
         }
+
+        void hook1436A0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (camOrbitEnabled() && !diffVerifyEnabled())
+            {
+                const uint32_t padPtr = getRegU32(ctx, 4);
+                const uint32_t padBits = (padPtr != 0u) ? readU32(rdram, padPtr + 0x20u) : 0u;
+                // Preserve Look Back (0x00C00000) while suppressing snapped Left/Right camera (0x0F000000).
+                setReturnU32(ctx, ((padBits & 0x00C00000u) != 0u) ? 1u : 0u);
+                finishHookReturn(ctx);
+                return;
+            }
+            if (g_orig1436A0)
+            {
+                g_orig1436A0(rdram, ctx, runtime);
+                return;
+            }
+            finishHookReturn(ctx);
+        }
     } // namespace
 
     bool isEnabled()
     {
-        static const bool enabled = optInModuleToggleEnabled("MSAE_DECOMP_CAMERA_CTRL");
+        static const bool autoEnable = camSmoothEnabled() || camOrbitEnabled();
+        static const bool enabled = moduleToggleEnabled("MSAE_DECOMP_CAMERA_CTRL", autoEnable);
         return enabled;
     }
 
@@ -1554,6 +1836,133 @@ namespace msae::decomp::cameractrl
         cols[2][3] = 0.0f;
     }
 
+    float computeExpSmoothingFactor(float baseRateAt30Hz, float dtSec)
+    {
+        const float r = std::clamp(baseRateAt30Hz, 0.0f, 0.9999f);
+        const float dt = std::clamp(dtSec, 0.0005f, 0.1f);
+        return 1.0f - std::pow(1.0f - r, dt * 30.0f);
+    }
+
+    void tickCameraShakeSmooth(float &outX,
+                               float &outY,
+                               float &curAmp,
+                               float &targetAmp,
+                               float phases[4],
+                               const float freqSteps[4],
+                               float baseAmp,
+                               float maxAmp,
+                               float dtSec,
+                               float shakeScale)
+    {
+        constexpr float kLerpRate30 = 0.300000012f;
+        constexpr float kDecayRate30 = 0.150000006f;
+        const float dt = std::clamp(dtSec, 0.0005f, 0.1f);
+        const float lerpAlpha = computeExpSmoothingFactor(kLerpRate30, dt);
+
+        curAmp = curAmp + (targetAmp - curAmp) * lerpAlpha;
+        float effAmp = baseAmp + curAmp;
+        targetAmp = targetAmp * std::pow(1.0f - kDecayRate30, dt * 30.0f);
+        if (maxAmp < effAmp)
+            effAmp = maxAmp;
+        effAmp *= std::clamp(shakeScale, 0.0f, 2.0f);
+
+        const float s0 = vu0SinExact(phases[0]);
+        const float s2 = vu0SinExact(phases[2]);
+        outY = s2 * effAmp;
+        outX = (s0 + s2) * effAmp;
+
+        // freqSteps are calibrated for 30 Hz frames; scale by dt * 30.
+        const float stepScale = dt * 30.0f;
+        for (uint32_t i = 0u; i < 4u; ++i)
+        {
+            phases[i] += freqSteps[i] * stepScale;
+        }
+    }
+
+    float stepSmoothedFovRadSmooth(float curFovRad, float targetFovRad, float fwdSpeed, float dtSec)
+    {
+        constexpr float kSlowRate30 = 0.0299999993f;
+        constexpr float kFastRate30 = 0.100000001f;
+        const float delta = targetFovRad - curFovRad;
+        float baseRate = kSlowRate30;
+        if (!(curFovRad < targetFovRad) && (fwdSpeed < 20.0f))
+        {
+            baseRate = kFastRate30;
+        }
+        return curFovRad + delta * computeExpSmoothingFactor(baseRate, dtSec);
+    }
+
+    void stepSmoothOrbitState(float &yawRad,
+                              float &yawVel,
+                              float &pitchRad,
+                              float &pitchVel,
+                              float &idleSec,
+                              float normRx,
+                              float normRy,
+                              float fwdSpeed,
+                              float dtSec)
+    {
+        const float dt = std::clamp(dtSec, 0.0005f, 0.1f);
+        constexpr float kDeadzone = 0.14f;
+        constexpr float kMaxYawSpeed = 2.6f;   // rad/s
+        constexpr float kMaxPitchSpeed = 1.6f; // rad/s
+        constexpr float kVelResp = 14.0f;
+        constexpr float kAutoCenterDelay = 1.25f;
+        constexpr float kReturnSpeed = 4.5f;
+
+        auto shapeAxis = [](float raw) noexcept -> float
+        {
+            const float a = std::fabs(raw);
+            if (a <= kDeadzone)
+                return 0.0f;
+            const float scaled = std::min(1.0f, (a - kDeadzone) / (1.0f - kDeadzone));
+            const float curved = scaled * scaled;
+            return (raw < 0.0f) ? -curved : curved;
+        };
+
+        const float sx = shapeAxis(normRx);
+        const float sy = shapeAxis(normRy);
+        const float velBlend = 1.0f - std::exp(-kVelResp * dt);
+
+        if (sx != 0.0f || sy != 0.0f)
+        {
+            idleSec = 0.0f;
+            const float targetYawVel = sx * kMaxYawSpeed;
+            const float targetPitchVel = sy * kMaxPitchSpeed;
+            yawVel += (targetYawVel - yawVel) * velBlend;
+            pitchVel += (targetPitchVel - pitchVel) * velBlend;
+            yawRad += yawVel * dt;
+            pitchRad = std::clamp(pitchRad + pitchVel * dt, -0.18f, 0.48f);
+
+            // Wrap yaw cleanly to [-pi, pi]
+            constexpr float kPi = 3.14159265358979323846f;
+            constexpr float kTwoPi = 2.0f * kPi;
+            if (yawRad > kPi)
+                yawRad -= kTwoPi;
+            else if (yawRad < -kPi)
+                yawRad += kTwoPi;
+        }
+        else
+        {
+            yawVel += (0.0f - yawVel) * velBlend;
+            pitchVel += (0.0f - pitchVel) * velBlend;
+            yawRad += yawVel * dt;
+            pitchRad = std::clamp(pitchRad + pitchVel * dt, -0.18f, 0.48f);
+
+            idleSec += dt;
+            if (idleSec >= kAutoCenterDelay && std::fabs(fwdSpeed) > 3.0f)
+            {
+                const float decay = std::exp(-kReturnSpeed * dt);
+                yawRad *= decay;
+                pitchRad *= decay;
+                if (std::fabs(yawRad) < 1e-4f)
+                    yawRad = 0.0f;
+                if (std::fabs(pitchRad) < 1e-4f)
+                    pitchRad = 0.0f;
+            }
+        }
+    }
+
     void installHooks(PS2Runtime &runtime)
     {
         if (!isEnabled())
@@ -1588,5 +1997,6 @@ namespace msae::decomp::cameractrl
         hook(0x126A28u, g_orig126A28, hook126A28);
         hook(0x11D540u, g_orig11D540, hook11D540);
         hook(0x11BF88u, g_orig11BF88, hook11BF88);
+        hook(0x1436A0u, g_orig1436A0, hook1436A0);
     }
 } // namespace msae::decomp::cameractrl

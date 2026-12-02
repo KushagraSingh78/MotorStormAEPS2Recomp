@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_gl_backend.h"
+#include "runtime/gs/gs_shadow_bridge.h"
 #include "gs_gl_postprocess.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_common.h"
@@ -610,6 +611,133 @@ void main()
     {
         vFog = b.fogFallback.x;
     }
+}
+)GLSL";
+
+    constexpr const char *kShadowDepthVertexShader = R"GLSL(
+#version 330 core
+layout(location = 0) in vec3 aPos;
+uniform mat4 uLightVp;
+uniform mat4 uModel;
+void main()
+{
+    gl_Position = uLightVp * (uModel * vec4(aPos, 1.0));
+}
+)GLSL";
+
+    constexpr const char *kShadowDepthFragmentShader = R"GLSL(
+#version 330 core
+void main()
+{
+}
+)GLSL";
+
+    constexpr const char *kShadowReceiveVertexShader = R"GLSL(
+#version 330 core
+out vec2 vUv;
+void main()
+{
+    vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+    vUv = p * 0.5 + 0.5;
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+)GLSL";
+
+    constexpr const char *kShadowReceiveFragmentShader = R"GLSL(
+#version 330 core
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uSceneDepth;
+uniform sampler2DShadow uShadowMap;
+uniform mat4 uInvVp;
+uniform mat4 uLightVp;
+uniform vec2 uFbSize;
+uniform vec2 uOfxy;
+uniform float uZMax;
+uniform float uIsXyzf2;
+uniform vec3 uSunDir;
+uniform vec3 uAmbientRgb;
+uniform float uShadowStrength;
+uniform float uShadowTexelSize;
+
+const vec2 kPoisson16[16] = vec2[16](
+    vec2(-0.94201624, -0.39906216),
+    vec2( 0.94558609, -0.76890725),
+    vec2(-0.09418410, -0.92938870),
+    vec2( 0.34495938,  0.29387760),
+    vec2(-0.91588581,  0.45771432),
+    vec2(-0.81544232, -0.87912464),
+    vec2(-0.38277543,  0.27676845),
+    vec2( 0.97484398,  0.75648379),
+    vec2( 0.44323325, -0.97511554),
+    vec2( 0.53742981, -0.47373420),
+    vec2(-0.26496911, -0.41893023),
+    vec2( 0.79197514,  0.19090188),
+    vec2(-0.24188840,  0.99706507),
+    vec2(-0.81409955,  0.91437590),
+    vec2( 0.19984126,  0.78641367),
+    vec2( 0.14383161, -0.14100790)
+);
+
+void main()
+{
+    float d = texture(uSceneDepth, vUv).r;
+    if (d <= 0.00001)
+        discard;
+
+    vec2 posXY = vUv * uFbSize;
+    float clipZOverW = (uIsXyzf2 > 0.5) ? (d * uZMax) : (d * uZMax * (1.0 / 16.0));
+    vec4 worldH = uInvVp * vec4(posXY + uOfxy, clipZOverW, 1.0);
+    if (abs(worldH.w) < 1e-6)
+        discard;
+    vec3 worldPos = worldH.xyz / worldH.w;
+
+    vec3 dpdx = dFdx(worldPos);
+    vec3 dpdy = dFdy(worldPos);
+    vec3 nCross = cross(dpdx, dpdy);
+    float nLen = length(nCross);
+    vec3 N = (nLen > 1e-6) ? (nCross / nLen) : vec3(0.0, 1.0, 0.0);
+    if (dot(N, -uSunDir) < 0.0)
+        N = -N;
+
+    float nDotL = clamp(dot(N, -uSunDir), 0.0, 1.0);
+    float normalBias = mix(0.14, 0.04, nDotL);
+    vec4 sc = uLightVp * vec4(worldPos + N * normalBias, 1.0);
+    vec3 proj = sc.xyz / sc.w;
+    vec2 sUv = proj.xy * 0.5 + 0.5;
+    float sDepth = proj.z * 0.5 + 0.5;
+
+    if (sUv.x <= 0.0 || sUv.x >= 1.0 || sUv.y <= 0.0 || sUv.y >= 1.0 || sDepth <= 0.0 || sDepth >= 1.0)
+        discard;
+
+    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float angle = ign * 6.2831853;
+    float ca = cos(angle);
+    float sa = sin(angle);
+    mat2 rot = mat2(ca, sa, -sa, ca);
+
+    float filterRadius = uShadowTexelSize * 2.25;
+    float depthBias = max(0.0012 * (1.0 - nDotL), 0.00035);
+    float refDepth = sDepth - depthBias;
+
+    float lit = 0.0;
+    for (int i = 0; i < 16; ++i)
+    {
+        vec2 off = (rot * kPoisson16[i]) * filterRadius;
+        lit += texture(uShadowMap, vec3(sUv + off, refDepth));
+    }
+    lit *= (1.0 / 16.0);
+
+    float shadowAmt = 1.0 - lit;
+    float edgeDist = max(abs(proj.x), abs(proj.y));
+    float edgeFade = smoothstep(0.76, 0.98, edgeDist);
+    shadowAmt *= (1.0 - edgeFade);
+    if (shadowAmt <= 0.002)
+        discard;
+
+    vec3 shadowTint = mix(uAmbientRgb * 0.45, vec3(0.06, 0.11, 0.20), 0.55);
+    fragColor = vec4(shadowTint, clamp(shadowAmt * uShadowStrength, 0.0, 0.82));
 }
 )GLSL";
 
@@ -1471,6 +1599,62 @@ struct GSGlBackend::Impl
     GLuint gsProgram = 0u;
     GLuint gsVu1Program = 0u;
     GLuint presentProgram = 0u;
+    GLuint shadowDepthProgram = 0u;
+    GLuint shadowReceiveProgram = 0u;
+    GLint locShadowLightVp = -1;
+    GLint locShadowModel = -1;
+    GLint locShadowRecvSceneDepth = -1;
+    GLint locShadowRecvMap = -1;
+    GLint locShadowRecvInvVp = -1;
+    GLint locShadowRecvLightVp = -1;
+    GLint locShadowRecvFbSize = -1;
+    GLint locShadowRecvOfxy = -1;
+    GLint locShadowRecvZMax = -1;
+    GLint locShadowRecvIsXyzf2 = -1;
+    GLint locShadowRecvSunDir = -1;
+    GLint locShadowRecvAmbientRgb = -1;
+    GLint locShadowRecvStrength = -1;
+    GLint locShadowRecvTexelSize = -1;
+    GLuint shadowMapFbo = 0u;
+    GLuint shadowMapTex = 0u;
+    GLuint shadowReceiveFbo = 0u;
+    uint32_t shadowMapRes = 2048u;
+    bool shadowWorldCastersEnabled = true;
+
+    struct ShadowCasterDraw
+    {
+        size_t eboOffsetBytes = 0u;
+        uint32_t indexCount = 0u;
+        float model[16]{};
+    };
+    std::vector<ShadowCasterDraw> frameShadowCasters;
+
+    struct Active3dSceneInfo
+    {
+        bool valid = false;
+        bool hasVehicleCaster = false;
+        uint32_t fbp = 0u;
+        uint32_t fbw = 0u;
+        uint8_t psm = 0u;
+        uint32_t zbp = 0u;
+        float ofx = 0.0f;
+        float ofy = 0.0f;
+        float invZMax = 1.0f / 16777215.0f;
+        bool isXyzf2 = true;
+        float vp[16]{};
+    };
+    Active3dSceneInfo active3dScene{};
+    uint64_t shadowReadyAfterCmd = 0ull;
+    uint64_t currentDrainCmdSeq = 0ull;
+
+    std::mutex shadowLightingMutex;
+    float latestShadowSunDir[3] = {0.35f, -0.82f, 0.45f};
+    float latestShadowAmbient[3] = {0.18f, 0.22f, 0.30f};
+    bool hasLatestShadowLighting = false;
+    msae_gs::DynamicShadowParams latestShadowParams{};
+    bool hasShadowParams = false;
+    std::chrono::steady_clock::time_point lastShadowParamsTime{};
+
     msae_gs::GlPostProcessPipeline postProcess;
     GLuint vao = 0u;
     GLuint vu1Vao = 0u;
@@ -1747,8 +1931,11 @@ struct GSGlBackend::Impl
         fboSpanMaxPage = 0u;
         uploadContentCache.fill(UploadContentCacheEntry{});
         for (auto &kv : depthTargets)
-            glDeleteRenderbuffers(1, &kv.second);
+            glDeleteTextures(1, &kv.second);
         depthTargets.clear();
+        frameShadowCasters.clear();
+        active3dScene.valid = false;
+        active3dScene.hasVehicleCaster = false;
         for (auto &kv : texCache)
             glDeleteTextures(1, &kv.second.glTex);
         texCache.clear();
@@ -1818,8 +2005,14 @@ struct GSGlBackend::Impl
         if (gsProgram) glDeleteProgram(gsProgram);
         if (gsVu1Program) glDeleteProgram(gsVu1Program);
         if (presentProgram) glDeleteProgram(presentProgram);
+        if (shadowDepthProgram) glDeleteProgram(shadowDepthProgram);
+        if (shadowReceiveProgram) glDeleteProgram(shadowReceiveProgram);
+        if (shadowMapFbo) glDeleteFramebuffers(1, &shadowMapFbo);
+        if (shadowMapTex) glDeleteTextures(1, &shadowMapTex);
+        if (shadowReceiveFbo) glDeleteFramebuffers(1, &shadowReceiveFbo);
         postProcess.shutdown();
         gsProgram = gsVu1Program = presentProgram = vao = vu1Vao = emptyVao = 0u;
+        shadowDepthProgram = shadowReceiveProgram = shadowMapFbo = shadowMapTex = shadowReceiveFbo = 0u;
         fallbackWhiteTex = fallbackIdxTex = fallbackClutTex = dateCopyTex = 0u;
         mirrorUploadTex = l2hReadbackTex = l2hDepthReadFbo = mirrorReadFbo = mirrorDrawFbo = 0u;
         mirrorUploadW = mirrorUploadH = 0u;
@@ -2422,7 +2615,10 @@ struct GSGlBackend::Impl
             pendingVtxRingDraws.fetch_add(1ull, std::memory_order_release);
             break;
         }
+        const bool wasVu1Strip = (openDrawMode == OpenDrawMode::GpuVu1Strip);
         PublishCmd(cmd);
+        if (wasVu1Strip && active3dScene.valid)
+            shadowReadyAfterCmd = cmdWrite.load(std::memory_order_relaxed);
         openDrawValid = false;
         openDrawMode = OpenDrawMode::None;
         openDrawVtxCount = 0u;
@@ -2777,7 +2973,7 @@ struct GSGlBackend::Impl
                     glGenFramebuffers(1, &l2hDepthReadFbo);
                 glDisable(GL_SCISSOR_TEST);
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, l2hDepthReadFbo);
-                glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, bestDepthRbo);
+                glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, bestDepthRbo, 0);
 
                 const uint32_t rx0 = std::min<uint32_t>(static_cast<uint32_t>(ssax) * scale, bestDepthKey->width);
                 const uint32_t ry0 = std::min<uint32_t>(static_cast<uint32_t>(ssay) * scale, bestDepthKey->height);
@@ -3625,6 +3821,94 @@ struct GSGlBackend::Impl
         if (!gsProgram || !gsVu1Program)
             return false;
 
+        // Shadow depth & deferred shadow receiver programs + 2048x2048 shadow map FBO
+        {
+            const GLuint sdVs = compileShader(GL_VERTEX_SHADER, kShadowDepthVertexShader, "shadow_depth_vs");
+            const GLuint sdFs = compileShader(GL_FRAGMENT_SHADER, kShadowDepthFragmentShader, "shadow_depth_fs");
+            const GLuint srVs = compileShader(GL_VERTEX_SHADER, kShadowReceiveVertexShader, "shadow_recv_vs");
+            const GLuint srFs = compileShader(GL_FRAGMENT_SHADER, kShadowReceiveFragmentShader, "shadow_recv_fs");
+            auto linkSimple = [&](GLuint vs, GLuint fs, const char *name) -> GLuint
+            {
+                if (!vs || !fs)
+                    return 0u;
+                GLuint p = glCreateProgram();
+                glAttachShader(p, vs);
+                glAttachShader(p, fs);
+                glLinkProgram(p);
+                GLint ok = GL_FALSE;
+                glGetProgramiv(p, GL_LINK_STATUS, &ok);
+                if (!ok)
+                {
+                    char log[1024]{};
+                    glGetProgramInfoLog(p, sizeof(log), nullptr, log);
+                    std::fprintf(stderr, "[gs_gl] %s link error: %s\n", name, log);
+                    glDeleteProgram(p);
+                    return 0u;
+                }
+                return p;
+            };
+            shadowDepthProgram = linkSimple(sdVs, sdFs, "shadowDepthProgram");
+            shadowReceiveProgram = linkSimple(srVs, srFs, "shadowReceiveProgram");
+            if (sdVs) glDeleteShader(sdVs);
+            if (sdFs) glDeleteShader(sdFs);
+            if (srVs) glDeleteShader(srVs);
+            if (srFs) glDeleteShader(srFs);
+
+            if (shadowDepthProgram)
+            {
+                locShadowLightVp = glGetUniformLocation(shadowDepthProgram, "uLightVp");
+                locShadowModel = glGetUniformLocation(shadowDepthProgram, "uModel");
+            }
+            if (shadowReceiveProgram)
+            {
+                locShadowRecvSceneDepth = glGetUniformLocation(shadowReceiveProgram, "uSceneDepth");
+                locShadowRecvMap = glGetUniformLocation(shadowReceiveProgram, "uShadowMap");
+                locShadowRecvInvVp = glGetUniformLocation(shadowReceiveProgram, "uInvVp");
+                locShadowRecvLightVp = glGetUniformLocation(shadowReceiveProgram, "uLightVp");
+                locShadowRecvFbSize = glGetUniformLocation(shadowReceiveProgram, "uFbSize");
+                locShadowRecvOfxy = glGetUniformLocation(shadowReceiveProgram, "uOfxy");
+                locShadowRecvZMax = glGetUniformLocation(shadowReceiveProgram, "uZMax");
+                locShadowRecvIsXyzf2 = glGetUniformLocation(shadowReceiveProgram, "uIsXyzf2");
+                locShadowRecvSunDir = glGetUniformLocation(shadowReceiveProgram, "uSunDir");
+                locShadowRecvAmbientRgb = glGetUniformLocation(shadowReceiveProgram, "uAmbientRgb");
+                locShadowRecvStrength = glGetUniformLocation(shadowReceiveProgram, "uShadowStrength");
+                locShadowRecvTexelSize = glGetUniformLocation(shadowReceiveProgram, "uShadowTexelSize");
+            }
+            if (const char *srEnv = std::getenv("MSAE_SHADOW_RES"))
+            {
+                const int sr = std::atoi(srEnv);
+                if (sr == 1024 || sr == 2048 || sr == 4096)
+                    shadowMapRes = static_cast<uint32_t>(sr);
+            }
+            if (const char *wcEnv = std::getenv("MSAE_SHADOW_WORLD"))
+            {
+                shadowWorldCastersEnabled = (wcEnv[0] != '\0' && wcEnv[0] != '0');
+            }
+            glGenTextures(1, &shadowMapTex);
+            glBindTexture(GL_TEXTURE_2D, shadowMapTex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F,
+                         static_cast<GLsizei>(shadowMapRes), static_cast<GLsizei>(shadowMapRes),
+                         0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+            const float border[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+            glBindTexture(GL_TEXTURE_2D, 0u);
+
+            glGenFramebuffers(1, &shadowMapFbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, shadowMapFbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, shadowMapTex, 0);
+            glDrawBuffer(GL_NONE);
+            glReadBuffer(GL_NONE);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+
+            glGenFramebuffers(1, &shadowReceiveFbo);
+        }
+
         GLint linked = GL_TRUE;
         locTexIdx = glGetUniformLocation(gsProgram, "uTexIdx");
         locClut = glGetUniformLocation(gsProgram, "uClut");
@@ -4328,15 +4612,24 @@ struct GSGlBackend::Impl
         if (it != depthTargets.end())
             return it->second;
 
-        GLuint rbo = 0u;
-        glGenRenderbuffers(1, &rbo);
-        glBindRenderbuffer(GL_RENDERBUFFER, rbo);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+        GLuint depthTex = 0u;
+        glGenTextures(1, &depthTex);
+        glActiveTexture(GL_TEXTURE4);
+        glBindTexture(GL_TEXTURE_2D, depthTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, static_cast<GLsizei>(width), static_cast<GLsizei>(height),
+                     0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+        glBindTexture(GL_TEXTURE_2D, 0u);
+        glActiveTexture(GL_TEXTURE0);
 
         GLuint tmpFbo = 0u;
         glGenFramebuffers(1, &tmpFbo);
         glBindFramebuffer(GL_FRAMEBUFFER, tmpFbo);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depthTex, 0);
         glDisable(GL_SCISSOR_TEST);
         glDepthMask(GL_TRUE);
         glClearDepth(0.0);
@@ -4344,8 +4637,8 @@ struct GSGlBackend::Impl
         glDeleteFramebuffers(1, &tmpFbo);
         rtStateCache.depthMaskVal = 0xFFu;
 
-        depthTargets.emplace(key, rbo);
-        return rbo;
+        depthTargets.emplace(key, depthTex);
+        return depthTex;
     }
 
     GLuint BindFbo(uint32_t fbp, uint32_t fbw, uint8_t fpsm, uint32_t zbp, uint32_t neededHeight, FboEntry *&outColorTarget)
@@ -4364,11 +4657,11 @@ struct GSGlBackend::Impl
         }
         else
         {
-            const GLuint rbo = GetOrCreateDepthTarget(zbp, color.scaledWidth, color.scaledHeight);
+            const GLuint depthTex = GetOrCreateDepthTarget(zbp, color.scaledWidth, color.scaledHeight);
             glGenFramebuffers(1, &fbo);
             glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color.colorTex, 0);
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depthTex, 0);
             fbos.emplace(pairKey, fbo);
         }
         glViewport(0, 0, static_cast<GLsizei>(color.scaledWidth), static_cast<GLsizei>(color.scaledHeight));
@@ -5287,6 +5580,19 @@ struct GSGlBackend::Impl
             return false;
         }
 
+        if (wantProgram != gsVu1Program &&
+            currentDrainCmdSeq >= shadowReadyAfterCmd &&
+            active3dScene.valid && active3dScene.hasVehicleCaster && !frameShadowCasters.empty())
+        {
+            const uint8_t drawZtst = static_cast<uint8_t>((k.test >> 17u) & 0x3u);
+            const bool isHudOverlay = (k.fbp == active3dScene.fbp && k.zmask != 0u && drawZtst == 1u);
+            const bool isPostProcessRead = (k.tme != 0u && k.tbp0 == active3dScene.fbp && k.fbp != active3dScene.fbp);
+            if (isHudOverlay || isPostProcessRead)
+            {
+                TryRunDynamicShadowPass();
+            }
+        }
+
         const uint32_t neededH = std::max<uint32_t>(512u, static_cast<uint32_t>(k.scY1) + 1u);
         const auto tFbo0 = s_blendAuditOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (!sc.colorTarget || sc.fbp != k.fbp || sc.fbw != k.fbw || sc.fpsm != k.fpsm || sc.zbp != k.zbp || sc.fbH < neededH)
@@ -5758,6 +6064,7 @@ struct GSGlBackend::Impl
         const uint64_t w = cmdWrite.load(std::memory_order_acquire);
         while (r < w)
         {
+            currentDrainCmdSeq = r;
             const GlCmd &cmd = cmdRing[r & kCmdRingMask];
             if (cmd.type != GlCmdType::UploadImage && pendingUploadDirty.active)
                 FlushPendingUploadTransferDirty();
@@ -6152,6 +6459,423 @@ struct GSGlBackend::Impl
         return fallback;
     }
 
+    static bool invertMat4ColMajor(const float m[16], float out[16]) noexcept
+    {
+        float inv[16]{};
+        inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+        inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+        inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+        inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+        inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+        inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+        inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+        inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+        inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+        inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+        inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+        inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+        inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+        inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+        inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+        inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+
+        float det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+        if (std::fabs(det) < 1e-12f)
+            return false;
+        const float invDet = 1.0f / det;
+        for (int i = 0; i < 16; ++i)
+            out[i] = inv[i] * invDet;
+        return true;
+    }
+
+    static void buildShadowLightVp(const float focusPos[3],
+                                   const float inSunDir[3],
+                                   float radius,
+                                   uint32_t res,
+                                   float outLightVp[16],
+                                   float outRayDir[3]) noexcept
+    {
+        float ray[3] = {inSunDir[0], inSunDir[1], inSunDir[2]};
+        float len = std::sqrt(ray[0] * ray[0] + ray[1] * ray[1] + ray[2] * ray[2]);
+        if (len < 1e-4f)
+        {
+            ray[0] = 0.35f; ray[1] = -0.82f; ray[2] = 0.45f;
+            len = std::sqrt(ray[0] * ray[0] + ray[1] * ray[1] + ray[2] * ray[2]);
+        }
+        ray[0] /= len; ray[1] /= len; ray[2] /= len;
+        // Ensure light ray points downward toward the track.
+        if (ray[1] > 0.0f)
+        {
+            ray[0] = -ray[0]; ray[1] = -ray[1]; ray[2] = -ray[2];
+        }
+        if (ray[1] > -0.32f)
+        {
+            ray[1] = -0.32f;
+            const float l2 = std::sqrt(ray[0] * ray[0] + ray[1] * ray[1] + ray[2] * ray[2]);
+            ray[0] /= l2; ray[1] /= l2; ray[2] /= l2;
+        }
+        outRayDir[0] = ray[0]; outRayDir[1] = ray[1]; outRayDir[2] = ray[2];
+
+        // Forward axis in OpenGL view space (-Z is forward, so +Z points toward sun = -ray).
+        const float zAxis[3] = {-ray[0], -ray[1], -ray[2]};
+        const float upRefY = (std::fabs(zAxis[1]) > 0.95f) ? 0.0f : 1.0f;
+        const float upRefZ = (std::fabs(zAxis[1]) > 0.95f) ? 1.0f : 0.0f;
+        float xAxis[3] = {
+            upRefY * zAxis[2] - upRefZ * zAxis[1],
+            upRefZ * zAxis[0] - 0.0f * zAxis[2],
+            0.0f * zAxis[1] - upRefY * zAxis[0]
+        };
+        const float xLen = std::sqrt(xAxis[0] * xAxis[0] + xAxis[1] * xAxis[1] + xAxis[2] * xAxis[2]);
+        if (xLen > 1e-5f) { xAxis[0] /= xLen; xAxis[1] /= xLen; xAxis[2] /= xLen; }
+        else { xAxis[0] = 1.0f; xAxis[1] = 0.0f; xAxis[2] = 0.0f; }
+
+        const float yAxis[3] = {
+            zAxis[1] * xAxis[2] - zAxis[2] * xAxis[1],
+            zAxis[2] * xAxis[0] - zAxis[0] * xAxis[2],
+            zAxis[0] * xAxis[1] - zAxis[1] * xAxis[0]
+        };
+
+        // Texel-snap focus center in light space to eliminate shadow shimmering.
+        const float texelWorld = (2.0f * radius) / static_cast<float>(std::max<uint32_t>(res, 256u));
+        const float lsX = focusPos[0] * xAxis[0] + focusPos[1] * xAxis[1] + focusPos[2] * xAxis[2];
+        const float lsY = focusPos[0] * yAxis[0] + focusPos[1] * yAxis[1] + focusPos[2] * yAxis[2];
+        const float lsZ = focusPos[0] * zAxis[0] + focusPos[1] * zAxis[1] + focusPos[2] * zAxis[2];
+        const float snapX = std::floor(lsX / texelWorld) * texelWorld;
+        const float snapY = std::floor(lsY / texelWorld) * texelWorld;
+
+        // Column-major ortho(-R, R, -R, R, -140, 140) * lightView
+        const float invR = 1.0f / radius;
+        const float invZ = -2.0f / 280.0f; // near=-140, far=+140 -> -2/(far-near)
+
+        outLightVp[0] = xAxis[0] * invR;
+        outLightVp[1] = yAxis[0] * invR;
+        outLightVp[2] = zAxis[0] * invZ;
+        outLightVp[3] = 0.0f;
+
+        outLightVp[4] = xAxis[1] * invR;
+        outLightVp[5] = yAxis[1] * invR;
+        outLightVp[6] = zAxis[1] * invZ;
+        outLightVp[7] = 0.0f;
+
+        outLightVp[8] = xAxis[2] * invR;
+        outLightVp[9] = yAxis[2] * invR;
+        outLightVp[10] = zAxis[2] * invZ;
+        outLightVp[11] = 0.0f;
+
+        outLightVp[12] = -snapX * invR;
+        outLightVp[13] = -snapY * invR;
+        outLightVp[14] = -lsZ * invZ;
+        outLightVp[15] = 1.0f;
+    }
+
+    void TryRunDynamicShadowPass()
+    {
+        if (!active3dScene.valid || frameShadowCasters.empty())
+            return;
+        static const bool s_shadowLog = []() -> bool
+        {
+            const char *v = std::getenv("MSAE_SHADOW_LOG");
+            return v != nullptr && v[0] == '1';
+        }();
+        static uint32_t s_staleSkips = 0u;
+        msae_gs::DynamicShadowParams params{};
+        {
+            std::lock_guard<std::mutex> lock(shadowLightingMutex);
+            const auto now = std::chrono::steady_clock::now();
+            const bool fresh = hasShadowParams &&
+                               std::chrono::duration_cast<std::chrono::milliseconds>(now - lastShadowParamsTime).count() < 500;
+            if (!fresh)
+            {
+                if (s_shadowLog && (s_staleSkips++ % 120u) == 0u)
+                    std::fprintf(stderr, "[shadow] skip reason=stale_params has=%d\n", hasShadowParams ? 1 : 0);
+                frameShadowCasters.clear();
+                active3dScene.valid = false;
+                active3dScene.hasVehicleCaster = false;
+                shadowReadyAfterCmd = 0ull;
+                return;
+            }
+            params = latestShadowParams;
+        }
+        ExecuteDynamicShadowPass(params);
+    }
+
+    void ExecuteDynamicShadowPass(const msae_gs::DynamicShadowParams &params)
+    {
+        static const bool s_shadowLog = []() -> bool
+        {
+            const char *v = std::getenv("MSAE_SHADOW_LOG");
+            return v != nullptr && v[0] == '1';
+        }();
+        static uint32_t s_shadowPassCount = 0u;
+        static uint32_t s_shadowSkipCount = 0u;
+
+        if (!msae_gs::glDynamicShadowsEnabled() ||
+            !glInitialized.load(std::memory_order_relaxed) ||
+            !shadowDepthProgram || !shadowReceiveProgram ||
+            !shadowMapFbo || !shadowMapTex || !shadowReceiveFbo ||
+            !active3dScene.valid || frameShadowCasters.empty())
+        {
+            if (s_shadowLog && (s_shadowSkipCount++ % 120u) == 0u)
+                std::fprintf(stderr, "[shadow] skip reason=unready valid=%d casters=%zu\n",
+                             active3dScene.valid ? 1 : 0, frameShadowCasters.size());
+            frameShadowCasters.clear();
+            active3dScene.valid = false;
+            active3dScene.hasVehicleCaster = false;
+            shadowReadyAfterCmd = 0ull;
+            return;
+        }
+
+        const FboKey colorKey{active3dScene.fbp, std::max<uint32_t>(active3dScene.fbw, 1u), active3dScene.psm};
+        auto colorIt = fboTargets.find(colorKey);
+        if (colorIt == fboTargets.end() || colorIt->second.colorTex == 0u)
+        {
+            if (s_shadowLog && (s_shadowSkipCount++ % 120u) == 0u)
+                std::fprintf(stderr, "[shadow] skip reason=no_color fbp=0x%x fbw=%u psm=0x%x\n",
+                             active3dScene.fbp, active3dScene.fbw, active3dScene.psm);
+            frameShadowCasters.clear();
+            active3dScene.valid = false;
+            active3dScene.hasVehicleCaster = false;
+            shadowReadyAfterCmd = 0ull;
+            return;
+        }
+        const FboEntry &colorEntry = colorIt->second;
+        const DepthKey depthKey{active3dScene.zbp, colorEntry.scaledWidth, colorEntry.scaledHeight};
+        auto depthIt = depthTargets.find(depthKey);
+        if (depthIt == depthTargets.end() || depthIt->second == 0u)
+        {
+            if (s_shadowLog && (s_shadowSkipCount++ % 120u) == 0u)
+                std::fprintf(stderr, "[shadow] skip reason=no_depth zbp=0x%x size=%ux%u\n",
+                             active3dScene.zbp, colorEntry.scaledWidth, colorEntry.scaledHeight);
+            frameShadowCasters.clear();
+            active3dScene.valid = false;
+            active3dScene.hasVehicleCaster = false;
+            shadowReadyAfterCmd = 0ull;
+            return;
+        }
+        const GLuint sceneDepthTex = depthIt->second;
+
+        float invVp[16]{};
+        if (!invertMat4ColMajor(active3dScene.vp, invVp))
+        {
+            if (s_shadowLog && (s_shadowSkipCount++ % 120u) == 0u)
+                std::fprintf(stderr, "[shadow] skip reason=singular_vp\n");
+            frameShadowCasters.clear();
+            active3dScene.valid = false;
+            active3dScene.hasVehicleCaster = false;
+            shadowReadyAfterCmd = 0ull;
+            return;
+        }
+
+        float sunDir[3] = {params.sunDir[0], params.sunDir[1], params.sunDir[2]};
+        float ambientRgb[3] = {params.ambientRgb[0], params.ambientRgb[1], params.ambientRgb[2]};
+        {
+            std::lock_guard<std::mutex> lock(shadowLightingMutex);
+            if (hasLatestShadowLighting)
+            {
+                sunDir[0] = latestShadowSunDir[0];
+                sunDir[1] = latestShadowSunDir[1];
+                sunDir[2] = latestShadowSunDir[2];
+                ambientRgb[0] = latestShadowAmbient[0];
+                ambientRgb[1] = latestShadowAmbient[1];
+                ambientRgb[2] = latestShadowAmbient[2];
+            }
+        }
+
+        float focusPos[3] = {params.focusPos[0], params.focusPos[1], params.focusPos[2]};
+        {
+            auto unprojectCenter = [&](float dNorm, float outP[3]) -> bool {
+                const float zMax = 1.0f / std::max(active3dScene.invZMax, 1e-12f);
+                const float cz = active3dScene.isXyzf2 ? (dNorm * zMax) : (dNorm * zMax * (1.0f / 16.0f));
+                const float cx = static_cast<float>(colorEntry.width) * 0.5f + active3dScene.ofx;
+                const float cy = static_cast<float>(colorEntry.height) * 0.5f + active3dScene.ofy;
+                const float wx = invVp[0] * cx + invVp[4] * cy + invVp[8] * cz + invVp[12];
+                const float wy = invVp[1] * cx + invVp[5] * cy + invVp[9] * cz + invVp[13];
+                const float wz = invVp[2] * cx + invVp[6] * cy + invVp[10] * cz + invVp[14];
+                const float ww = invVp[3] * cx + invVp[7] * cy + invVp[11] * cz + invVp[15];
+                if (std::fabs(ww) < 1e-6f || !std::isfinite(ww))
+                    return false;
+                const float invW = 1.0f / ww;
+                outP[0] = wx * invW;
+                outP[1] = wy * invW;
+                outP[2] = wz * invW;
+                return std::isfinite(outP[0]) && std::isfinite(outP[1]) && std::isfinite(outP[2]);
+            };
+            float pNear[3]{}, pFar[3]{};
+            if (unprojectCenter(0.85f, pNear) && unprojectCenter(0.45f, pFar))
+            {
+                float dx = pFar[0] - pNear[0];
+                float dy = pFar[1] - pNear[1];
+                float dz = pFar[2] - pNear[2];
+                const float dLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (dLen > 1e-3f)
+                {
+                    dx /= dLen; dy /= dLen; dz /= dLen;
+                    focusPos[0] = pNear[0] + dx * 18.0f;
+                    focusPos[1] = pNear[1] + dy * 18.0f;
+                    focusPos[2] = pNear[2] + dz * 18.0f;
+                }
+                else
+                {
+                    focusPos[0] = pFar[0];
+                    focusPos[1] = pFar[1];
+                    focusPos[2] = pFar[2];
+                }
+            }
+        }
+
+        float lightVp[16]{};
+        float rayDir[3]{};
+        const float radius = (params.shadowRadius > 5.0f) ? params.shadowRadius : 45.0f;
+        buildShadowLightVp(focusPos, sunDir, radius, shadowMapRes, lightVp, rayDir);
+
+        // 1. Directional Shadow-Map Depth Pass
+        glBindFramebuffer(GL_FRAMEBUFFER, shadowMapFbo);
+        glViewport(0, 0, static_cast<GLsizei>(shadowMapRes), static_cast<GLsizei>(shadowMapRes));
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LESS);
+        glDepthMask(GL_TRUE);
+        glClearDepth(1.0);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.5f, 2.5f);
+
+        glUseProgram(shadowDepthProgram);
+        glUniformMatrix4fv(locShadowLightVp, 1, GL_FALSE, lightVp);
+        glBindVertexArray(vu1Vao);
+        if (glPrimitiveRestartIndex)
+        {
+            glEnable(GL_PRIMITIVE_RESTART);
+            glPrimitiveRestartIndex(0xFFFFFFFFu);
+        }
+        for (const ShadowCasterDraw &caster : frameShadowCasters)
+        {
+            if (caster.indexCount == 0u)
+                continue;
+            glUniformMatrix4fv(locShadowModel, 1, GL_FALSE, caster.model);
+            glDrawElements(GL_TRIANGLE_STRIP,
+                           static_cast<GLsizei>(caster.indexCount),
+                           GL_UNSIGNED_INT,
+                           reinterpret_cast<const void *>(static_cast<uintptr_t>(caster.eboOffsetBytes)));
+        }
+        if (glPrimitiveRestartIndex)
+            glDisable(GL_PRIMITIVE_RESTART);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+
+        // 2. Deferred Screen-Space Shadow Receiver Pass (color-only FBO, samples scene depth)
+        glBindFramebuffer(GL_FRAMEBUFFER, shadowReceiveFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorEntry.colorTex, 0);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glViewport(0, 0, static_cast<GLsizei>(colorEntry.scaledWidth), static_cast<GLsizei>(colorEntry.scaledHeight));
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+        glUseProgram(shadowReceiveProgram);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, sceneDepthTex);
+        glUniform1i(locShadowRecvSceneDepth, 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, shadowMapTex);
+        glUniform1i(locShadowRecvMap, 1);
+        glActiveTexture(GL_TEXTURE0);
+
+        glUniformMatrix4fv(locShadowRecvInvVp, 1, GL_FALSE, invVp);
+        glUniformMatrix4fv(locShadowRecvLightVp, 1, GL_FALSE, lightVp);
+        glUniform2f(locShadowRecvFbSize, static_cast<float>(colorEntry.width), static_cast<float>(colorEntry.height));
+        glUniform2f(locShadowRecvOfxy, active3dScene.ofx, active3dScene.ofy);
+        glUniform1f(locShadowRecvZMax, 1.0f / std::max(active3dScene.invZMax, 1e-12f));
+        glUniform1f(locShadowRecvIsXyzf2, active3dScene.isXyzf2 ? 1.0f : 0.0f);
+        glUniform3f(locShadowRecvSunDir, rayDir[0], rayDir[1], rayDir[2]);
+        glUniform3f(locShadowRecvAmbientRgb, ambientRgb[0], ambientRgb[1], ambientRgb[2]);
+        glUniform1f(locShadowRecvStrength, params.shadowStrength);
+        glUniform1f(locShadowRecvTexelSize, 1.0f / static_cast<float>(shadowMapRes));
+
+        glBindVertexArray(emptyVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0u);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, 0u);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, 0u);
+
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDisable(GL_BLEND);
+        glClearDepth(0.0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+        rtStateCache.invalidateTarget();
+
+        if (s_shadowLog && (s_shadowPassCount++ % 120u) == 0u)
+        {
+            std::fprintf(stderr,
+                         "[shadow] pass casters=%zu focus=(%.1f,%.1f,%.1f) sun=(%.2f,%.2f,%.2f) amb=(%.2f,%.2f,%.2f) fb=%ux%u zbp=0x%x\n",
+                         frameShadowCasters.size(),
+                         focusPos[0], focusPos[1], focusPos[2],
+                         rayDir[0], rayDir[1], rayDir[2],
+                         ambientRgb[0], ambientRgb[1], ambientRgb[2],
+                         colorEntry.width, colorEntry.height, active3dScene.zbp);
+
+            float dCenter = 0.0f;
+            glBindFramebuffer(GL_FRAMEBUFFER, shadowReceiveFbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, sceneDepthTex, 0);
+            glReadPixels(static_cast<GLint>(colorEntry.scaledWidth / 2u),
+                         static_cast<GLint>(colorEntry.scaledHeight / 2u),
+                         1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &dCenter);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0u, 0);
+
+            float smBuf[64]{};
+            glBindFramebuffer(GL_FRAMEBUFFER, shadowMapFbo);
+            const GLint smOff = static_cast<GLint>(shadowMapRes / 2u) - 4;
+            glReadPixels(smOff, smOff, 8, 8, GL_DEPTH_COMPONENT, GL_FLOAT, smBuf);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+            float smMin = smBuf[0], smMax = smBuf[0];
+            for (int i = 1; i < 64; ++i)
+            {
+                if (smBuf[i] < smMin) smMin = smBuf[i];
+                if (smBuf[i] > smMax) smMax = smBuf[i];
+            }
+
+            const float zMax = 1.0f / std::max(active3dScene.invZMax, 1e-12f);
+            const float clipZOverW = active3dScene.isXyzf2 ? (dCenter * zMax) : (dCenter * zMax * (1.0f / 16.0f));
+            const float cx = static_cast<float>(colorEntry.width) * 0.5f + active3dScene.ofx;
+            const float cy = static_cast<float>(colorEntry.height) * 0.5f + active3dScene.ofy;
+            const float wx = invVp[0] * cx + invVp[4] * cy + invVp[8] * clipZOverW + invVp[12];
+            const float wy = invVp[1] * cx + invVp[5] * cy + invVp[9] * clipZOverW + invVp[13];
+            const float wz = invVp[2] * cx + invVp[6] * cy + invVp[10] * clipZOverW + invVp[14];
+            const float ww = invVp[3] * cx + invVp[7] * cy + invVp[11] * clipZOverW + invVp[15];
+            const float invW = (std::fabs(ww) > 1e-6f) ? (1.0f / ww) : 0.0f;
+            const float wpx = wx * invW, wpy = wy * invW, wpz = wz * invW;
+            const float lx = lightVp[0] * wpx + lightVp[4] * wpy + lightVp[8] * wpz + lightVp[12];
+            const float ly = lightVp[1] * wpx + lightVp[5] * wpy + lightVp[9] * wpz + lightVp[13];
+            const float lz = lightVp[2] * wpx + lightVp[6] * wpy + lightVp[10] * wpz + lightVp[14];
+            const float lw = lightVp[3] * wpx + lightVp[7] * wpy + lightVp[11] * wpz + lightVp[15];
+            const float invLw = (std::fabs(lw) > 1e-6f) ? (1.0f / lw) : 0.0f;
+            const float sUvX = (lx * invLw) * 0.5f + 0.5f;
+            const float sUvY = (ly * invLw) * 0.5f + 0.5f;
+            const float sD = (lz * invLw) * 0.5f + 0.5f;
+            const auto &c0 = frameShadowCasters.front();
+            const auto &cL = frameShadowCasters.back();
+            std::fprintf(stderr,
+                         "[shadow] diag dCenter=%.6f sm=[%.4f..%.4f] isXyzf2=%d ofxy=(%.1f,%.1f) zMax=%.1f "
+                         "wPos=(%.1f,%.1f,%.1f) sUv=(%.3f,%.3f) sD=%.4f m0=(%.1f,%.1f,%.1f,%.1f) mLast=(%.1f,%.1f,%.1f,%.1f)\n",
+                         dCenter, smMin, smMax, active3dScene.isXyzf2 ? 1 : 0,
+                         active3dScene.ofx, active3dScene.ofy, zMax,
+                         wpx, wpy, wpz, sUvX, sUvY, sD,
+                         c0.model[12], c0.model[13], c0.model[14], c0.model[15],
+                         cL.model[12], cL.model[13], cL.model[14], cL.model[15]);
+        }
+
+        frameShadowCasters.clear();
+        active3dScene.valid = false;
+        active3dScene.hasVehicleCaster = false;
+        shadowReadyAfterCmd = 0ull;
+    }
+
     bool RenderPresent(const GSPresentationRequest &request, int hostWidth, int hostHeight)
     {
         if (!EnsureGlInitialized())
@@ -6176,6 +6900,15 @@ struct GSGlBackend::Impl
         const bool oddField = fieldMode && ((request.vsyncTick & 1ull) != 0ull);
 
         const GSFrameReg df1 = decodeDisplayFrame(request.dispfb1);
+        if (active3dScene.valid && active3dScene.fbp == df1.fbp)
+        {
+            if (active3dScene.hasVehicleCaster && !frameShadowCasters.empty())
+                TryRunDynamicShadowPass();
+            frameShadowCasters.clear();
+            active3dScene.valid = false;
+            active3dScene.hasVehicleCaster = false;
+            shadowReadyAfterCmd = 0ull;
+        }
         const GSFrameReg df2 = decodeDisplayFrame(request.dispfb2);
         const GSDisplayReadOrigin org1 = decodeDisplayReadOrigin(request.dispfb1);
         const GSDisplayReadOrigin org2 = decodeDisplayReadOrigin(request.dispfb2);
@@ -6433,6 +7166,9 @@ struct GSGlBackend::Impl
                 rtPerfWinStart = now;
             }
         }
+        frameShadowCasters.clear();
+        active3dScene.valid = false;
+        active3dScene.hasVehicleCaster = false;
         return true;
     }
 
@@ -8419,8 +9155,14 @@ namespace msae_gs
             impl->FlushOpenDraw();
         }
 
+        const size_t prevVu1Cursor = impl->vu1VboCursor;
+        const size_t prevEboCursor = impl->eboCursor;
         impl->EnsurePersistentVu1VboSpace(vtxBytes, /*drainBeforeWrap=*/true);
         impl->EnsurePersistentEboSpace(idxBytes, /*drainBeforeWrap=*/true);
+        if (impl->vu1VboCursor < prevVu1Cursor || impl->eboCursor < prevEboCursor)
+        {
+            impl->frameShadowCasters.clear();
+        }
         if (!impl->openDrawValid || impl->openDrawMode != OpenDrawMode::GpuVu1Strip)
         {
             impl->EnsurePersistentVu1BatchUboSpace(impl->vu1BatchUboStride, /*drainBeforeWrap=*/true);
@@ -8490,6 +9232,51 @@ namespace msae_gs
         impl->directVboTriangles.fetch_add(keptTris, std::memory_order_relaxed);
         impl->vu1VboCursor += vtxBytes;
         impl->eboCursor += static_cast<size_t>(emittedIdx) * sizeof(uint32_t);
+        if (msae_gs::glDynamicShadowsEnabled() && ctx.frame.fbw >= 8u)
+        {
+            if ((hdr.shadowFlags & 0x04u) != 0u && !ctx.zbuf.zmask)
+            {
+                impl->active3dScene.valid = true;
+                impl->active3dScene.fbp = ctx.frame.fbp;
+                impl->active3dScene.fbw = ctx.frame.fbw;
+                impl->active3dScene.psm = GSGlBackend::Impl::canonicalColorPsm(ctx.frame.psm);
+                impl->active3dScene.zbp = ctx.zbuf.zbp;
+                impl->active3dScene.ofx = bd.gsOffsetZ[0];
+                impl->active3dScene.ofy = bd.gsOffsetZ[1];
+                impl->active3dScene.invZMax = bd.gsOffsetZ[2];
+                impl->active3dScene.isXyzf2 = isXyzf2;
+                std::memcpy(impl->active3dScene.vp, hdr.vp, sizeof(hdr.vp));
+                if ((hdr.shadowFlags & 0x01u) != 0u)
+                    impl->active3dScene.hasVehicleCaster = true;
+            }
+            const bool isVeh = (hdr.shadowFlags & 0x01u) != 0u;
+            const bool isWorld = ((hdr.shadowFlags & 0x02u) != 0u) && impl->shadowWorldCastersEnabled;
+            if (isVeh || isWorld)
+            {
+                const size_t casterIdxStart = firstIdx + (coalescing ? 1ull : 0ull);
+                const uint32_t casterIdxCount = emittedIdx - (coalescing ? 1u : 0u);
+                if (casterIdxCount >= 3u)
+                {
+                    GSGlBackend::Impl::ShadowCasterDraw sc{};
+                    sc.eboOffsetBytes = casterIdxStart * sizeof(uint32_t);
+                    sc.indexCount = casterIdxCount;
+                    std::memcpy(sc.model, hdr.model, sizeof(sc.model));
+                    impl->frameShadowCasters.push_back(sc);
+                }
+            }
+            static const bool s_chunkLog = []() -> bool
+            {
+                const char *v = std::getenv("MSAE_SHADOW_LOG");
+                return v != nullptr && v[0] == '1';
+            }();
+            static uint32_t s_chunkCount = 0u;
+            if (s_chunkLog && hdr.shadowFlags != 0u && (s_chunkCount++ % 5000u) == 0u)
+            {
+                std::fprintf(stderr, "[shadow] chunk flags=0x%x fbp=0x%x fbw=%u zmask=%d casters=%zu\n",
+                             hdr.shadowFlags, ctx.frame.fbp, ctx.frame.fbw,
+                             ctx.zbuf.zmask ? 1 : 0, impl->frameShadowCasters.size());
+            }
+        }
         if (!coalescing)
         {
             impl->vu1BatchUboCursor += impl->vu1BatchUboStride;
@@ -8562,5 +9349,69 @@ namespace msae_gs
         auto *impl = static_cast<GSGlBackend *>(backend)->implPtr();
         if (impl)
             impl->DrainRawGifOnRenderThread();
+    }
+
+    bool glDynamicShadowsEnabled()
+    {
+        static const bool s_on = []()
+        {
+            if (const char *v = std::getenv("MSAE_DYNAMIC_SHADOWS"))
+            {
+                return v[0] != '\0' && v[0] != '0';
+            }
+            return true;
+        }();
+        return s_on;
+    }
+
+    void glUpdateShadowLighting(const float sunDir[3], const float ambientRgb[3])
+    {
+        auto *impl = GSGlBackend::Impl::s_activeGlImpl;
+        if (!impl || !sunDir || !ambientRgb)
+            return;
+        const float lenSq = sunDir[0] * sunDir[0] + sunDir[1] * sunDir[1] + sunDir[2] * sunDir[2];
+        const bool validSun = std::isfinite(lenSq) && lenSq >= 0.01f && lenSq <= 16.0f;
+        const bool validAmb = std::isfinite(ambientRgb[0]) && std::isfinite(ambientRgb[1]) && std::isfinite(ambientRgb[2]);
+        std::lock_guard<std::mutex> lock(impl->shadowLightingMutex);
+        if (validSun)
+        {
+            impl->latestShadowSunDir[0] = sunDir[0];
+            impl->latestShadowSunDir[1] = sunDir[1];
+            impl->latestShadowSunDir[2] = sunDir[2];
+            impl->hasLatestShadowLighting = true;
+        }
+        if (validAmb)
+        {
+            impl->latestShadowAmbient[0] = ambientRgb[0];
+            impl->latestShadowAmbient[1] = ambientRgb[1];
+            impl->latestShadowAmbient[2] = ambientRgb[2];
+        }
+    }
+
+    bool glEnqueueDynamicShadowPass(GS *gs, const DynamicShadowParams &params)
+    {
+        if (!glDynamicShadowsEnabled() || !gs)
+            return false;
+        auto *impl = GSGlBackend::Impl::s_activeGlImpl;
+        if (!impl || !impl->glInitialized.load(std::memory_order_acquire))
+            return false;
+        std::lock_guard<std::mutex> lock(impl->shadowLightingMutex);
+        impl->latestShadowParams = params;
+        impl->hasShadowParams = true;
+        impl->lastShadowParamsTime = std::chrono::steady_clock::now();
+        static const bool s_enqueueLog = []() -> bool
+        {
+            const char *v = std::getenv("MSAE_SHADOW_LOG");
+            return v != nullptr && v[0] == '1';
+        }();
+        static uint32_t s_enqueueCount = 0u;
+        if (s_enqueueLog && (s_enqueueCount++ % 120u) == 0u)
+        {
+            std::fprintf(stderr, "[shadow] enqueue veh=%u focus=(%.1f,%.1f,%.1f) sun=(%.2f,%.2f,%.2f)\n",
+                         params.vehicleCount,
+                         params.focusPos[0], params.focusPos[1], params.focusPos[2],
+                         params.sunDir[0], params.sunDir[1], params.sunDir[2]);
+        }
+        return true;
     }
 } // namespace msae_gs

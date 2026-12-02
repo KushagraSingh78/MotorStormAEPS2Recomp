@@ -2289,7 +2289,57 @@ namespace
                       snap.entries[0].submittedVertCount == 12u,
                   "shadows_158E98_live", "projects ground tris, submits blob shadow, and records snapshot");
         }
-    }
+        }
+
+        void testCameraEnhancementsModule()
+        {
+            auto approx = [](float a, float b, float tol) -> bool {
+                return std::fabs(a - b) <= tol;
+            };
+            const float alpha30 = msae::decomp::cameractrl::computeExpSmoothingFactor(0.30f, 1.0f / 30.0f);
+            check(approx(alpha30, 0.30f, 1e-4f), "cam_exp_smooth_30hz", "matches 0.30 at 30 Hz");
+
+            const float alpha120 = msae::decomp::cameractrl::computeExpSmoothingFactor(0.30f, 1.0f / 120.0f);
+            const float fourSteps120 = 1.0f - std::pow(1.0f - alpha120, 4.0f);
+            check(approx(fourSteps120, 0.30f, 1e-4f), "cam_exp_smooth_120hz", "4 steps at 120 Hz match 1 step at 30 Hz");
+
+            // FOV smoothing parity at 30 Hz vs 120 Hz
+            float fov30 = 1.0f;
+            fov30 = msae::decomp::cameractrl::stepSmoothedFovRadSmooth(fov30, 1.4f, 40.0f, 1.0f / 30.0f);
+            float fov120 = 1.0f;
+            for (int i = 0; i < 4; ++i)
+                fov120 = msae::decomp::cameractrl::stepSmoothedFovRadSmooth(fov120, 1.4f, 40.0f, 1.0f / 120.0f);
+            check(approx(fov30, fov120, 1e-4f), "cam_fov_smooth_parity", "120 Hz FOV smoothing matches 30 Hz");
+
+            // Shake smoothing scales by shakeScale and keeps frequency invariant across 30/120 Hz
+            float ox1 = 0.0f, oy1 = 0.0f, ca1 = 0.0f, ta1 = 1.0f;
+            float ph1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const float freqs[4] = {0.5f, 0.4f, 0.25f, 0.2f};
+            msae::decomp::cameractrl::tickCameraShakeSmooth(ox1, oy1, ca1, ta1, ph1, freqs, 0.0f, 1.0f, 1.0f / 30.0f, 0.5f);
+            float ox2 = 0.0f, oy2 = 0.0f, ca2 = 0.0f, ta2 = 1.0f;
+            float ph2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int i = 0; i < 4; ++i)
+                msae::decomp::cameractrl::tickCameraShakeSmooth(ox2, oy2, ca2, ta2, ph2, freqs, 0.0f, 1.0f, 1.0f / 120.0f, 0.5f);
+            check(approx(ph1[0], ph2[0], 1e-4f) && approx(ca1, ca2, 0.025f) && approx(ta1, ta2, 1e-4f),
+                  "cam_shake_smooth_parity", "120 Hz shake phase/amp matches 30 Hz");
+
+            // Smooth right-stick orbit: deadzone, deflection, pitch clamp, and auto-center
+            float yaw = 0.0f, yv = 0.0f, pitch = 0.0f, pv = 0.0f, idle = 0.0f;
+            msae::decomp::cameractrl::stepSmoothOrbitState(yaw, yv, pitch, pv, idle, 0.05f, -0.05f, 20.0f, 1.0f / 60.0f);
+            check(approx(yaw, 0.0f, 1e-6f) && approx(pitch, 0.0f, 1e-6f),
+                  "cam_orbit_deadzone", "ignores micro stick jitter inside deadzone");
+
+            for (int i = 0; i < 60; ++i)
+                msae::decomp::cameractrl::stepSmoothOrbitState(yaw, yv, pitch, pv, idle, 1.0f, 1.0f, 20.0f, 1.0f / 60.0f);
+            check(yaw > 0.5f && pitch <= 0.4801f && pitch > 0.2f,
+                  "cam_orbit_deflect_clamp", "rotates smoothly and clamps pitch");
+
+            const float peakYaw = yaw;
+            for (int i = 0; i < 180; ++i)
+                msae::decomp::cameractrl::stepSmoothOrbitState(yaw, yv, pitch, pv, idle, 0.0f, 0.0f, 20.0f, 1.0f / 60.0f);
+            check(std::fabs(yaw) < peakYaw * 0.25f,
+                  "cam_orbit_autocenter", "auto-centers smoothly after idle while moving");
+        }
 } // namespace
 
 int main()
@@ -2310,6 +2360,7 @@ int main()
     testCameraCtrlModule();
     testLightingModule();
     testShadowsModule();
+    testCameraEnhancementsModule();
 
     if (g_failures == 0)
     {

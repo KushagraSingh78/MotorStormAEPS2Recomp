@@ -1691,20 +1691,40 @@ uint32_t EeScheduler::invocationStackTop()
     {
         throw std::logic_error("EE invocation stack requested without a current guest context");
     }
-    const size_t depth = owner ? owner->invocations.size() : 0u;
-    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(owner->id)) << 32u) |
-                         static_cast<uint32_t>(depth);
-    const auto existing = m_invocationStackTops.find(key);
-    if (existing != m_invocationStackTops.end())
+
+    constexpr uint32_t kInvocationStackSize = 0x2000u;
+    auto isSlotInUse = [&](uint32_t candTop) -> bool {
+        const uint32_t candBase = (candTop >= (kInvocationStackSize - 0x10u))
+                                      ? (candTop - (kInvocationStackSize - 0x10u))
+                                      : 0u;
+        for (const auto &entry : m_threads)
+        {
+            for (const GuestInvocation &inv : entry.second.invocations)
+            {
+                if (inv.kind == GuestInvocationKind::HleCall)
+                    continue;
+                const uint32_t sp = getRegU32(&inv.context, 29);
+                if (sp >= candBase && sp <= candTop)
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    for (const auto &slot : m_invocationStackTops)
     {
-        return existing->second;
+        if (!isSlotInUse(slot.second))
+        {
+            return slot.second;
+        }
     }
-    constexpr uint32_t kInvocationStackSize = 0x4000u;
+
     const uint32_t top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
     if (top == 0u)
     {
         throw std::runtime_error("EE invocation stack space exhausted");
     }
+    const uint64_t key = static_cast<uint64_t>(m_invocationStackTops.size());
     m_invocationStackTops.emplace(key, top);
     return top;
 }

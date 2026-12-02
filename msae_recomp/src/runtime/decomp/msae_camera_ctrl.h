@@ -60,6 +60,32 @@ namespace msae::decomp::cameractrl
 
     void orthonormalizeHorizontalBasis(float cols[3][4]);
 
+    // Modern framerate-independent camera enhancements (opt-out via MSAE_CAM_SMOOTH=0 / MSAE_CAM_ORBIT=0).
+    float computeExpSmoothingFactor(float baseRateAt30Hz, float dtSec);
+
+    void tickCameraShakeSmooth(float &outX,
+                               float &outY,
+                               float &curAmp,
+                               float &targetAmp,
+                               float phases[4],
+                               const float freqSteps[4],
+                               float baseAmp,
+                               float maxAmp,
+                               float dtSec,
+                               float shakeScale);
+
+    float stepSmoothedFovRadSmooth(float curFovRad, float targetFovRad, float fwdSpeed, float dtSec);
+
+    void stepSmoothOrbitState(float &yawRad,
+                              float &yawVel,
+                              float &pitchRad,
+                              float &pitchVel,
+                              float &idleSec,
+                              float normRx,
+                              float normRy,
+                              float fwdSpeed,
+                              float dtSec);
+
     // Register upstream gameplay camera controller hooks on PS2Runtime when
     // MSAE_DECOMP_CAMERA_CTRL (or explicit MSAE_DECOMP_ALL=1) is enabled.
     void installHooks(PS2Runtime &runtime);

@@ -63,6 +63,10 @@ namespace ps2_vu1_hle
             bool emptySkipEnabled = false;
             uint64_t emptySeen = 0;
             uint64_t emptyModelMatch = 0;
+
+            float lastOverlayAVp[16] = {};
+            float lastOverlayAModel[16] = {};
+            bool hasOverlayAShadowMatrices = false;
             uint64_t emptyModelMismatch = 0;
             uint64_t emptySkipped = 0;
             uint32_t emptyPendingX = 0;
@@ -1962,6 +1966,12 @@ namespace ps2_vu1_hle
                 gpuHdr.uvBiasY = g56a[1];
                 gpuHdr.fogScale = g28a[2];
                 gpuHdr.fogBias = g28a[3];
+                if (state().hasOverlayAShadowMatrices)
+                {
+                    std::memcpy(gpuHdr.model, state().lastOverlayAModel, sizeof(gpuHdr.model));
+                    std::memcpy(gpuHdr.vp, state().lastOverlayAVp, sizeof(gpuHdr.vp));
+                    gpuHdr.shadowFlags = 0x06u; // world caster + valid VP
+                }
 
                 const __m128i rgbaByteMask = _mm_set1_epi32(0xFF);
                 for (uint32_t k = 0u; k < count; ++k)
@@ -2459,6 +2469,17 @@ namespace ps2_vu1_hle
                 const __m128 m16 = loadQ(vuData, 16u), m17 = loadQ(vuData, 17u), m18 = loadQ(vuData, 18u), m19 = loadQ(vuData, 19u);
                 const __m128 m4 = loadQ(vuData, 4u), m5 = loadQ(vuData, 5u), m6 = loadQ(vuData, 6u), m7 = loadQ(vuData, 7u);
 
+                State &hs = state();
+                _mm_storeu_ps(&hs.lastOverlayAVp[0], m4);
+                _mm_storeu_ps(&hs.lastOverlayAVp[4], m5);
+                _mm_storeu_ps(&hs.lastOverlayAVp[8], m6);
+                _mm_storeu_ps(&hs.lastOverlayAVp[12], m7);
+                _mm_storeu_ps(&hs.lastOverlayAModel[0], _mm_set_ps(0.0f, 0.0f, 0.0f, 1.0f));
+                _mm_storeu_ps(&hs.lastOverlayAModel[4], _mm_set_ps(0.0f, 0.0f, 1.0f, 0.0f));
+                _mm_storeu_ps(&hs.lastOverlayAModel[8], _mm_set_ps(0.0f, 1.0f, 0.0f, 0.0f));
+                _mm_storeu_ps(&hs.lastOverlayAModel[12], v20);
+                hs.hasOverlayAShadowMatrices = true;
+
                 storeQ(vuData, 84u, m12);
                 storeQ(vuData, 85u, m13);
                 storeQ(vuData, 86u, m14);
@@ -2487,6 +2508,17 @@ namespace ps2_vu1_hle
                 const __m128 m8 = loadQ(vuData, 8u), m9 = loadQ(vuData, 9u), m10 = loadQ(vuData, 10u), m11 = loadQ(vuData, 11u);
                 const __m128 m16 = loadQ(vuData, 16u), m17 = loadQ(vuData, 17u), m18 = loadQ(vuData, 18u), m19 = loadQ(vuData, 19u);
                 const __m128 m4 = loadQ(vuData, 4u), m5 = loadQ(vuData, 5u), m6 = loadQ(vuData, 6u), m7 = loadQ(vuData, 7u);
+
+                State &hs = state();
+                _mm_storeu_ps(&hs.lastOverlayAVp[0], m4);
+                _mm_storeu_ps(&hs.lastOverlayAVp[4], m5);
+                _mm_storeu_ps(&hs.lastOverlayAVp[8], m6);
+                _mm_storeu_ps(&hs.lastOverlayAVp[12], m7);
+                _mm_storeu_ps(&hs.lastOverlayAModel[0], v17);
+                _mm_storeu_ps(&hs.lastOverlayAModel[4], v18);
+                _mm_storeu_ps(&hs.lastOverlayAModel[8], v19);
+                _mm_storeu_ps(&hs.lastOverlayAModel[12], v20);
+                hs.hasOverlayAShadowMatrices = true;
 
                 storeQ(vuData, 84u, mat4Mul4(m12, m13, m14, m15, v17));
                 storeQ(vuData, 85u, mat4Mul4(m12, m13, m14, m15, v18));
@@ -2573,8 +2605,26 @@ namespace ps2_vu1_hle
             return ov != 0;
         static const bool s_direct = []()
         {
-            const char *v = std::getenv("MSAE_DIRECT_VBO");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
+            if (const char *v = std::getenv("MSAE_DIRECT_VBO"))
+                return v[0] != '\0' && v[0] != '0';
+            if (const char *gs = std::getenv("MSAE_GS_BACKEND"))
+            {
+                if (std::strcmp(gs, "cpu") == 0)
+                    return false;
+            }
+            if (const char *ds = std::getenv("MSAE_DYNAMIC_SHADOWS"))
+            {
+                if (ds[0] == '0' && ds[1] == '\0')
+                    return false;
+            }
+            if (const char *dd = std::getenv("MSAE_DECOMP_DIFF"))
+            {
+                if (dd[0] != '\0' && dd[0] != '0')
+                    return false;
+            }
+            if (kernelHleDiffEnabled())
+                return false;
+            return true;
         }();
         return s_direct;
     }

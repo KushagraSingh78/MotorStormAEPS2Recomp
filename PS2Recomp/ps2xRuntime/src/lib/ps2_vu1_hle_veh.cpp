@@ -25,6 +25,10 @@ namespace ps2_vu1_hle
         constexpr uint64_t kOverlayBPrefixHash = 0x22f130cf314ae9f2ull;
         constexpr uint64_t kOverlayBFullHash = 0xa446fbbbee287bb2ull;
 
+        thread_local float t_vehVp[16] = {};
+        thread_local float t_vehModel[16] = {};
+        thread_local bool t_hasVehShadowMatrices = false;
+
         uint64_t fnv1a64(const uint8_t *data, size_t size)
         {
             uint64_t hash = 0xcbf29ce484222325ull;
@@ -1424,6 +1428,12 @@ namespace ps2_vu1_hle
             directBuf.gpuHdr.uvBiasY = g98a[1];
             directBuf.gpuHdr.fogScale = g28a[2];
             directBuf.gpuHdr.fogBias = g28a[3];
+            if (t_hasVehShadowMatrices)
+            {
+                std::memcpy(directBuf.gpuHdr.model, t_vehModel, sizeof(directBuf.gpuHdr.model));
+                std::memcpy(directBuf.gpuHdr.vp, t_vehVp, sizeof(directBuf.gpuHdr.vp));
+                directBuf.gpuHdr.shadowFlags = 0x05u; // vehicle caster + valid VP
+            }
 
             const __m128 colMax = _mm_set1_ps(255.0f);
             const __m128 zero = _mm_setzero_ps();
@@ -1896,10 +1906,20 @@ namespace ps2_vu1_hle
             const __m128 m16 = loadQ(vuData, 16u), m17 = loadQ(vuData, 17u), m18 = loadQ(vuData, 18u), m19 = loadQ(vuData, 19u);
             const __m128 m4 = loadQ(vuData, 4u), m5 = loadQ(vuData, 5u), m6 = loadQ(vuData, 6u), m7 = loadQ(vuData, 7u);
 
+            _mm_storeu_ps(&t_vehVp[0], m4);
+            _mm_storeu_ps(&t_vehVp[4], m5);
+            _mm_storeu_ps(&t_vehVp[8], m6);
+            _mm_storeu_ps(&t_vehVp[12], m7);
+
             if (ls.vi[2] != 0)
             {
                 // 0x06a8: translation-only concat using q59
                 const __m128 v20 = loadQ(vuData, 59u);
+                _mm_storeu_ps(&t_vehModel[0], _mm_set_ps(0.0f, 0.0f, 0.0f, 1.0f));
+                _mm_storeu_ps(&t_vehModel[4], _mm_set_ps(0.0f, 0.0f, 1.0f, 0.0f));
+                _mm_storeu_ps(&t_vehModel[8], _mm_set_ps(0.0f, 1.0f, 0.0f, 0.0f));
+                _mm_storeu_ps(&t_vehModel[12], v20);
+                t_hasVehShadowMatrices = true;
                 storeQ(vuData, 84u, m12);
                 storeQ(vuData, 85u, m13);
                 storeQ(vuData, 86u, m14);
@@ -1925,6 +1945,11 @@ namespace ps2_vu1_hle
                 // 0x0480: full 4x4 concat with object world matrix q56..59
                 ls.vi[14] = 0x90;
                 const __m128 v17 = loadQ(vuData, 56u), v18 = loadQ(vuData, 57u), v19 = loadQ(vuData, 58u), v20 = loadQ(vuData, 59u);
+                _mm_storeu_ps(&t_vehModel[0], v17);
+                _mm_storeu_ps(&t_vehModel[4], v18);
+                _mm_storeu_ps(&t_vehModel[8], v19);
+                _mm_storeu_ps(&t_vehModel[12], v20);
+                t_hasVehShadowMatrices = true;
 
                 storeQ(vuData, 84u, mat4Mul4(m12, m13, m14, m15, v17));
                 storeQ(vuData, 85u, mat4Mul4(m12, m13, m14, m15, v18));
@@ -2276,7 +2301,19 @@ namespace ps2_vu1_hle
             {
                 return all[0] != '\0' && all[0] != '0';
             }
-            return false;
+            if (const char *ds = std::getenv("MSAE_DYNAMIC_SHADOWS"))
+            {
+                if (ds[0] == '0' && ds[1] == '\0')
+                    return false;
+            }
+            if (const char *dd = std::getenv("MSAE_DECOMP_DIFF"))
+            {
+                if (dd[0] != '\0' && dd[0] != '0')
+                    return false;
+            }
+            if (kernelHleDiffEnabled())
+                return false;
+            return true;
         }();
         return s_on;
     }
