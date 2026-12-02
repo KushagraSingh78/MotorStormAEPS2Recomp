@@ -3280,9 +3280,11 @@ struct GSGlBackend::Impl
             if (neededBytes > 0ull && neededBytes <= static_cast<uint64_t>(sizeBytes))
             {
                 calcPageSpan(dbp, dbw, dpsm, dsax + rrw, dsay + rrh, dedupStartPage, dedupPages);
-                const bool overlapsFbo = (fboSpanMinPage <= fboSpanMaxPage) &&
-                                         (dedupStartPage < fboSpanMaxPage) &&
-                                         ((dedupStartPage + dedupPages) > fboSpanMinPage);
+                const bool wrapsVram = (fboSpanMaxPage > kPageCount) || ((dedupStartPage + dedupPages) > kPageCount);
+                const bool overlapsFbo = wrapsVram ||
+                                         ((fboSpanMinPage <= fboSpanMaxPage) &&
+                                          (dedupStartPage < fboSpanMaxPage) &&
+                                          ((dedupStartPage + dedupPages) > fboSpanMinPage));
                 if (!overlapsFbo)
                 {
                     dedupUsedBytes = static_cast<uint32_t>(neededBytes);
@@ -4176,6 +4178,8 @@ struct GSGlBackend::Impl
         uint32_t wStart = 0u, wPages = 1u;
         calcPageSpan(dbp, effBw, dpsm, x0 + w, y0 + h, wStart, wPages);
         if (fboSpanMinPage <= fboSpanMaxPage &&
+            fboSpanMaxPage <= kPageCount &&
+            (wStart + wPages) <= kPageCount &&
             (wStart >= fboSpanMaxPage || (wStart + wPages) <= fboSpanMinPage))
         {
             return;

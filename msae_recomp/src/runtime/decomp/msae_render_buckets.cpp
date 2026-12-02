@@ -134,7 +134,7 @@ namespace msae::decomp::buckets
 
         bool vramResidencyBypassEnabled()
         {
-            static const bool enabled = !diffVerifyEnabled() && subToggleEnabled("MSAE_VRAM_RESIDENCY", true);
+            static const bool enabled = !diffVerifyEnabled() && subToggleEnabled("MSAE_VRAM_RESIDENCY", false);
             return enabled;
         }
 

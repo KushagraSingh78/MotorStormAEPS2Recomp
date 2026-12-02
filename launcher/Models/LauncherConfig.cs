@@ -140,6 +140,7 @@ public sealed class LauncherConfig
             "MSAE_FPS_LOG",
             "MSAE_PAD_LOG",
             "MSAE_INPUT_LOG",
+            "MSAE_VRAM_RESIDENCY",
             "MSAE_FOV_DEG"
         ];
         foreach (string key in varsToRemove)
@@ -177,7 +178,6 @@ public sealed class LauncherConfig
         env["MSAE_DIRECT_STRIP"] = "1";
         env["MSAE_GL_UBO_STATE"] = "1";
         env["MSAE_GL_MULTIDRAW"] = "1";
-        env["MSAE_VRAM_RESIDENCY"] = "1";
 
         env["MSAE_DECOMP_ALL"] = "1";
         env["MSAE_DECOMP_BUCKETS"] = "1";
