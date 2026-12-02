@@ -1058,7 +1058,7 @@ namespace
     void installAsyncVif1IrqHandler(PS2Runtime &runtime)
     {
         const char *e = std::getenv("MSAE_ASYNC_VIF1");
-        if (!e || e[0] == '\0' || e[0] == '0')
+        if (e && e[0] == '0' && e[1] == '\0')
             return;
         const uint8_t *rdram = runtime.memory().getRDRAM();
         for (uint32_t i = 0; i < sizeof(kVif1IrqHandlerCode) / sizeof(kVif1IrqHandlerCode[0]); ++i)

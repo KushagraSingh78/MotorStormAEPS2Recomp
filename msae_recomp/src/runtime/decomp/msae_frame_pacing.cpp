@@ -49,6 +49,47 @@ namespace msae::decomp::framepacing
             return getRegU32(&sub, 2);
         }
 
+        // Inline 1:1 port of sub_00289E68 -> sub_0028A288 (GS VRAM ring flush).
+        void flushVramRing289E68Inline(uint8_t *rdram, uint32_t vramRing)
+        {
+            if (vramRing == 0u)
+                return;
+            const uint32_t curTag = readU32(rdram, vramRing + 0x18u);
+            if (curTag != 0u)
+            {
+                const uint32_t prevTag = readU32(rdram, vramRing + 0x1Cu);
+                if (prevTag != 0u)
+                {
+                    writeU64(rdram, prevTag, readU64(rdram, prevTag) | 0x8000ull);
+                    const uint32_t tag = readU32(rdram, vramRing + 0x18u);
+                    writeU32(rdram, tag, readU32(rdram, tag) | 0x80000000u);
+                }
+            }
+            const uint32_t nextIdx = (readU32(rdram, vramRing + 0x14u) + 1u) & 1u;
+            const uint16_t nextEpoch = static_cast<uint16_t>(readU16(rdram, vramRing + 0x20u) + 1u);
+            writeU32(rdram, vramRing + 0x18u, 0u);
+            writeU16(rdram, vramRing + 0x20u, nextEpoch);
+            writeU32(rdram, vramRing + 0x1Cu, 0u);
+            writeU32(rdram, vramRing + 0x14u, nextIdx);
+            const uint32_t nextBase = readU32(rdram, vramRing + 0x04u + (nextIdx << 2));
+            writeU32(rdram, vramRing + 0x0Cu, nextBase);
+        }
+
+        // Inline 1:1 port of sub_002BAAD0 (DMA buffer headroom check for idx=0, addBytes=32).
+        bool dmaCheck0Inline(const uint8_t *rdram, uint32_t dmaBuf, uint32_t addBytes)
+        {
+            if ((addBytes & 0xFu) != 0u)
+                return false;
+            const uint32_t base = readU32(rdram, dmaBuf + 0x00u);
+            const uint32_t cur = readU32(rdram, dmaBuf + 0x10u);
+            const uint32_t cap = readU32(rdram, dmaBuf + 0x18u);
+            if ((cap - 0x400u) < (cur - base))
+                return false;
+            if (addBytes == 0u)
+                return true;
+            return ((cur + addBytes) - base) <= cap;
+        }
+
         // 0x2841E0(alarmId, ticks, threadId): HSync alarm callback waking the sleeping EE thread.
         void hook2841E0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
@@ -128,7 +169,7 @@ namespace msae::decomp::framepacing
                 return;
             }
 
-            call1Arg(0x289E68u, readU32(rdram, 0x0032C1F0u), rdram, ctx, runtime);
+            flushVramRing289E68Inline(rdram, readU32(rdram, 0x0032C1F0u));
 
             const uint32_t gsCtx = readU32(rdram, 0x0032C1E8u);
             if (gsCtx != 0u)
@@ -181,8 +222,7 @@ namespace msae::decomp::framepacing
                     copyGuestQword(rdram, dstUncached + 16u, curGsCtx + 0x650u);
                     writeU32(rdram, curGsCtx + 0x484u, dstUncached + 24u);
 
-                    const uint32_t kickOk =
-                        call3ArgRet(0x2BAAD0u, curDmaBuf, 0u, 32u, rdram, ctx, runtime);
+                    const uint32_t kickOk = dmaCheck0Inline(rdram, curDmaBuf, 32u) ? 1u : 0u;
                     if (kickOk == 0u)
                     {
                         call1Arg(0x2A4AE0u, 0x0031E9B8u, rdram, ctx, runtime);
@@ -205,7 +245,9 @@ namespace msae::decomp::framepacing
                     }
 
                     const uint32_t gsCtxNow = readU32(rdram, 0x0032C1E8u);
-                    call1Arg(0x2BABF8u, gsCtxNow, rdram, ctx, runtime);
+                    // Inline 1:1 port of sub_002BABF8 (reset GS dirty flags).
+                    writeU16(rdram, gsCtxNow + 0x45Cu, 0xFFFFu);
+                    writeU32(rdram, gsCtxNow + 0x458u, 0xFFFFFFFFu);
 
                     const uint16_t flags = readU16(rdram, gsCtxNow + 0x45Eu);
                     writeU16(rdram, gsCtxNow + 0x45Eu, static_cast<uint16_t>(flags | 0x2u));

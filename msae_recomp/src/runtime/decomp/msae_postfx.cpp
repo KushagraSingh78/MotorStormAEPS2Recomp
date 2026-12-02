@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 
 namespace msae::decomp::postfx
 {
@@ -62,26 +63,43 @@ namespace msae::decomp::postfx
                 const int32_t height = 16 - skipY;
                 writeU32(rdram, 0x32B998u + (vp << 2), 0u);
 
-                if (width > 0)
+                if (width > 0 && height > 0)
                 {
-                    for (int32_t x = 0; x < width; ++x)
+                    const uint32_t buf = readU32(rdram, 0x32B988u);
+                    const uint32_t curVp = readU32(rdram, 0x32B98Cu);
+                    uint32_t zeroCount = 0u;
+                    if (width == 16 && height == 16)
                     {
-                        if (height > 0)
+                        const __m128i z = _mm_setzero_si128();
+                        for (int32_t y = 0; y < 16; ++y)
                         {
-                            const uint32_t buf = readU32(rdram, 0x32B988u);
-                            const uint32_t curVp = readU32(rdram, 0x32B98Cu);
+                            const uint8_t *rowPtr = rdram + ((buf + static_cast<uint32_t>(y) * 0x20u) & kRdramMask);
+                            const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(rowPtr));
+                            const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(rowPtr + 16));
+                            const uint32_t m0 = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi16(lo, z))) & 0x5555u;
+                            const uint32_t m1 = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi16(hi, z))) & 0x5555u;
+                            uint32_t m = m0 | (m1 << 16u);
+                            while (m != 0u)
+                            {
+                                ++zeroCount;
+                                m &= (m - 1u);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (int32_t x = 0; x < width; ++x)
+                        {
                             uint32_t colOff = static_cast<uint32_t>(x) << 1;
                             for (int32_t y = 0; y < height; ++y)
                             {
                                 if (readU16(rdram, buf + colOff) == 0u)
-                                {
-                                    const uint32_t cntAddr = 0x32B998u + (curVp << 2);
-                                    writeU32(rdram, cntAddr, readU32(rdram, cntAddr) + 1u);
-                                }
+                                    ++zeroCount;
                                 colOff += 0x20u;
                             }
                         }
                     }
+                    writeU32(rdram, 0x32B998u + (curVp << 2), zeroCount);
                 }
             }
             else

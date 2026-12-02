@@ -641,6 +641,13 @@ namespace ps2_vu1_hle
             // memory side-effects identically.
             const uint32_t outCount = count + 1u;
             float lastQ = ls.q;
+            auto dot3Sse = [](__m128 a, __m128 b) noexcept -> float
+            {
+                const __m128 prod = _mm_mul_ps(a, b);
+                const __m128 y = _mm_shuffle_ps(prod, prod, _MM_SHUFFLE(1, 1, 1, 1));
+                const __m128 z = _mm_shuffle_ps(prod, prod, _MM_SHUFFLE(2, 2, 2, 2));
+                return _mm_cvtss_f32(_mm_add_ss(_mm_add_ss(prod, y), z));
+            };
             for (uint32_t k = 0u; k < outCount; ++k)
             {
                 const __m128 pos = loadQ(vuData, top + 2u + k);
@@ -649,16 +656,12 @@ namespace ps2_vu1_hle
                 const __m128 vp = mat4Mul3PlusW(m0, m1, m2, m3, pos);
                 const __m128 vn = mat4Mul4(m0, m1, m2, m3, norm);
 
-                alignas(16) float vpa[4];
-                _mm_store_ps(vpa, _mm_mul_ps(vp, vp));
-                const float r2 = (vpa[0] + vpa[1]) + vpa[2];
+                const float r2 = dot3Sse(vp, vp);
                 const float invLen = vuRsqrt1Over(r2);
                 lastQ = invLen;
 
                 const __m128 vDir = _mm_mul_ps(vp, _mm_set1_ps(invLen));
-                alignas(16) float vdn[4];
-                _mm_store_ps(vdn, _mm_mul_ps(vDir, vn));
-                const float dot = (vdn[0] + vdn[1]) + vdn[2];
+                const float dot = dot3Sse(vDir, vn);
                 const float twoDot = dot + dot;
                 const __m128 refl = _mm_sub_ps(_mm_mul_ps(vn, _mm_set1_ps(twoDot)), vDir);
 
@@ -1424,32 +1427,29 @@ namespace ps2_vu1_hle
 
             const __m128 colMax = _mm_set1_ps(255.0f);
             const __m128 zero = _mm_setzero_ps();
+            const __m128i rgbaByteMask = _mm_set1_epi32(0xFF);
             for (uint32_t k = 0u; k < count; ++k)
             {
-                alignas(16) float posArr[4], uvArr[4];
-                alignas(16) uint32_t rgbaArr[4];
-                _mm_store_ps(posArr, clampFltMax(loadQ(vuData, top + 2u + k)));
-                _mm_store_ps(uvArr, loadQ(vuData, top + 170u + k));
-                __m128 colIn = loadQ(vuData, top + 58u + k);
+                const __m128 posV = clampFltMax(loadQ(vuData, top + 2u + k));
+                const __m128 uvV = loadQ(vuData, top + 170u + k);
+                __m128i rgbaI = _mm_castps_si128(loadQ(vuData, top + 58u + k));
                 if (modulateColor)
                 {
-                    const __m128 scaled = _mm_min_ps(_mm_max_ps(_mm_mul_ps(colIn, g97), zero), colMax);
-                    colIn = _mm_castsi128_ps(_mm_cvttps_epi32(scaled));
+                    const __m128 scaled = _mm_min_ps(_mm_max_ps(_mm_mul_ps(_mm_castsi128_ps(rgbaI), g97), zero), colMax);
+                    rgbaI = _mm_cvttps_epi32(scaled);
                 }
-                _mm_store_si128(reinterpret_cast<__m128i *>(rgbaArr), _mm_castps_si128(colIn));
+                rgbaI = _mm_and_si128(rgbaI, rgbaByteMask);
+                const __m128i p16 = _mm_packs_epi32(rgbaI, rgbaI);
+                const uint32_t packedRgba = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(p16, p16)));
 
                 const uint16_t rawPosW = readU16(vuData, top + 2u + k, 3u);
                 directBuf.adcWords[k] = static_cast<uint32_t>(rawPosW);
                 msae_gs::GpuVu1RawVertex &gv = directBuf.gpuVerts[k];
-                gv.px = posArr[0];
-                gv.py = posArr[1];
-                gv.pz = posArr[2];
-                gv.u = uvArr[0];
-                gv.v = uvArr[1];
-                gv.r = static_cast<uint8_t>(rgbaArr[0] & 0xFFu);
-                gv.g = static_cast<uint8_t>(rgbaArr[1] & 0xFFu);
-                gv.b = static_cast<uint8_t>(rgbaArr[2] & 0xFFu);
-                gv.a = static_cast<uint8_t>(rgbaArr[3] & 0xFFu);
+                static_assert(offsetof(msae_gs::GpuVu1RawVertex, u) == offsetof(msae_gs::GpuVu1RawVertex, px) + 12u,
+                              "GpuVu1RawVertex px..u layout");
+                _mm_storeu_ps(&gv.px, posV);
+                _mm_storel_pi(reinterpret_cast<__m64 *>(&gv.u), uvV);
+                std::memcpy(&gv.r, &packedRgba, sizeof(packedRgba));
                 gv.adc = static_cast<uint8_t>((rawPosW >> 15u) & 1u);
                 gv.pad0 = 0u;
                 gv.pad1 = 0u;

@@ -171,7 +171,7 @@ namespace
         bool requested = []()
         {
             const char *e = std::getenv("MSAE_ASYNC_VIF1");
-            return e != nullptr && e[0] != '\0' && e[0] != '0';
+            return !(e != nullptr && e[0] == '0' && e[1] == '\0');
         }();
         // -1 = follow MSAE_ASYNC_VIF1 env (default), 0 = forced off, 1 = forced on (for tests).
         std::atomic<int> forceMode{-1};

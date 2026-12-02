@@ -22,6 +22,122 @@ namespace msae::decomp::buckets
         PS2Runtime::RecompiledFunction g_orig289E88 = nullptr;
         PS2Runtime::RecompiledFunction g_orig289FF0 = nullptr;
 
+        // Inline 1:1 port of sub_002BAAD0 (DMA buffer headroom check).
+        bool dmaCommitCheckInline(const uint8_t *rdram, uint32_t dmaObj, uint32_t idx, uint32_t addBytes)
+        {
+            if (idx >= 2u || (addBytes & 0xFu) != 0u)
+                return false;
+            if (idx == 0u)
+            {
+                const uint32_t base = readU32(rdram, dmaObj + 0x00u);
+                const uint32_t cur = readU32(rdram, dmaObj + 0x10u);
+                const uint32_t cap = readU32(rdram, dmaObj + 0x18u);
+                const uint32_t used = cur - base;
+                if ((cap - 0x400u) < used)
+                    return false;
+            }
+            else
+            {
+                const uint32_t slot = dmaObj + (idx << 2);
+                const uint32_t base = readU32(rdram, slot + 0x00u);
+                const uint32_t cur = readU32(rdram, slot + 0x10u);
+                const uint32_t cap = readU32(rdram, slot + 0x18u);
+                const uint32_t used = cur - base;
+                if ((cap - 0x400u) < used)
+                    return false;
+            }
+            if (addBytes == 0u)
+                return true;
+            const uint32_t slot = dmaObj + (idx << 2);
+            const uint32_t base = readU32(rdram, slot + 0x00u);
+            const uint32_t cur = readU32(rdram, slot + 0x10u) + addBytes;
+            const uint32_t cap = readU32(rdram, slot + 0x18u);
+            return (cur - base) <= cap;
+        }
+
+        // Inline 1:1 port of sub_0028A288 (GS VRAM ring flush & epoch bump).
+        void vramRingFlushInline(uint8_t *rdram, uint32_t vramRing)
+        {
+            const uint32_t curTag = readU32(rdram, vramRing + 0x18u);
+            if (curTag != 0u)
+            {
+                const uint32_t prevTag = readU32(rdram, vramRing + 0x1Cu);
+                if (prevTag != 0u)
+                {
+                    writeU64(rdram, prevTag, readU64(rdram, prevTag) | 0x8000ull);
+                    const uint32_t tag = readU32(rdram, vramRing + 0x18u);
+                    writeU32(rdram, tag, readU32(rdram, tag) | 0x80000000u);
+                }
+            }
+            const uint32_t nextIdx = (readU32(rdram, vramRing + 0x14u) + 1u) & 1u;
+            const uint16_t nextEpoch = static_cast<uint16_t>(readU16(rdram, vramRing + 0x20u) + 1u);
+            writeU32(rdram, vramRing + 0x18u, 0u);
+            writeU16(rdram, vramRing + 0x20u, nextEpoch);
+            writeU32(rdram, vramRing + 0x1Cu, 0u);
+            writeU32(rdram, vramRing + 0x14u, nextIdx);
+            const uint32_t nextBase = readU32(rdram, vramRing + 0x04u + (nextIdx << 2));
+            writeU32(rdram, vramRing + 0x0Cu, nextBase);
+        }
+
+        struct VramResidencyTracker
+        {
+            static constexpr uint32_t kMaxPages = 512u;
+            uint32_t lastVramRing = 0u;
+            std::array<uint32_t, kMaxPages> ownerTex{};
+            std::array<uint32_t, kMaxPages> ownerHdr{};
+
+            void reset(uint32_t vramRing)
+            {
+                lastVramRing = vramRing;
+                ownerTex.fill(0u);
+                ownerHdr.fill(0u);
+            }
+
+            bool isResident(uint32_t vramRing, uint16_t pageBase, uint32_t pages, uint32_t tex, uint32_t hdr)
+            {
+                if (vramRing != lastVramRing)
+                {
+                    reset(vramRing);
+                    return false;
+                }
+                if (pages == 0u || static_cast<uint32_t>(pageBase) + pages > kMaxPages)
+                    return false;
+                for (uint32_t p = 0u; p < pages; ++p)
+                {
+                    const uint32_t idx = static_cast<uint32_t>(pageBase) + p;
+                    if (ownerTex[idx] != tex || ownerHdr[idx] != hdr)
+                        return false;
+                }
+                return true;
+            }
+
+            void markResident(uint32_t vramRing, uint16_t pageBase, uint32_t pages, uint32_t tex, uint32_t hdr)
+            {
+                if (vramRing != lastVramRing)
+                    reset(vramRing);
+                if (pages == 0u || static_cast<uint32_t>(pageBase) + pages > kMaxPages)
+                    return;
+                for (uint32_t p = 0u; p < pages; ++p)
+                {
+                    const uint32_t idx = static_cast<uint32_t>(pageBase) + p;
+                    ownerTex[idx] = tex;
+                    ownerHdr[idx] = hdr;
+                }
+            }
+        };
+
+        VramResidencyTracker &vramResidency()
+        {
+            static VramResidencyTracker tracker;
+            return tracker;
+        }
+
+        bool vramResidencyBypassEnabled()
+        {
+            static const bool enabled = !diffVerifyEnabled() && subToggleEnabled("MSAE_VRAM_RESIDENCY", true);
+            return enabled;
+        }
+
         void callGuestQsort(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime,
                             uint32_t baseAddr, uint32_t count, uint32_t elemSize, uint32_t cmpAddr)
         {
@@ -738,16 +854,7 @@ namespace msae::decomp::buckets
             const uint32_t startUncached = readU32(rdram, curDmaObj + 0x14u) | 0x20000000u;
             const uint32_t writtenBytes = dst - startUncached;
 
-            uint32_t commitOk = 0u;
-            {
-                R5900Context sub = *ctx;
-                setRegU32(&sub, 29, frameSp);
-                setRegU32(&sub, 4, curDmaObj);
-                setRegU32(&sub, 5, 1u);
-                setRegU32(&sub, 6, writtenBytes);
-                callGuestAddress(0x2BAAD0u, rdram, &sub, runtime);
-                commitOk = getRegU32(&sub, 2);
-            }
+            const uint32_t commitOk = dmaCommitCheckInline(rdram, curDmaObj, 1u, writtenBytes) ? 1u : 0u;
 
             if (commitOk == 0u)
             {
@@ -802,19 +909,30 @@ namespace msae::decomp::buckets
             uint32_t flushed = 0u;
             uint32_t neededPages = 0u;
 
+            const bool residencyOn = vramResidencyBypassEnabled();
+            VramResidencyTracker &resTracker = vramResidency();
+            const uint16_t curEpoch = readU16(rdram, vramRing + 0x20u);
+
             for (uint32_t s = 0u; s < 2u; ++s)
             {
                 const uint32_t tex = readU32(rdram, mat + 0x40u + (s << 2));
                 if (tex == 0u)
                     continue;
-                if (readU16(rdram, tex + 0x22u) == readU16(rdram, vramRing + 0x20u))
+                if (readU16(rdram, tex + 0x22u) == curEpoch)
                     continue;
                 const uint32_t hdr = readU32(rdram, tex + 0x14u);
                 if (hdr == 0u)
                     continue;
                 if ((readU16(rdram, hdr + 0x26u) & 0x100u) != 0u)
                 {
-                    neededPages += readU8(rdram, hdr + 0x2Cu);
+                    const uint32_t texPages = static_cast<uint32_t>(readU8(rdram, hdr + 0x2Cu));
+                    const uint16_t prevPageBase = readU16(rdram, tex + 0x20u);
+                    if (residencyOn && resTracker.isResident(vramRing, prevPageBase, texPages, tex, hdr))
+                    {
+                        writeU16(rdram, tex + 0x22u, curEpoch);
+                        continue;
+                    }
+                    neededPages += texPages;
                 }
             }
 
@@ -824,27 +942,26 @@ namespace msae::decomp::buckets
             const uint32_t ringCursor = readU32(rdram, vramRing + 0x0Cu);
             if ((ringBase + ringSize - ringCursor) < neededPages)
             {
-                R5900Context sub = *ctx;
-                setRegU32(&sub, 29, frameSp);
-                setRegU32(&sub, 4, vramRing);
-                callGuestAddress(0x28A288u, rdram, &sub, runtime);
+                vramRingFlushInline(rdram, vramRing);
                 flushed = 1u;
             }
 
+            const uint16_t postEpoch = readU16(rdram, vramRing + 0x20u);
             for (uint32_t s = 0u; s < 2u; ++s)
             {
                 const uint32_t tex = readU32(rdram, mat + 0x40u + (s << 2));
                 if (tex == 0u)
                     continue;
-                if (readU16(rdram, tex + 0x22u) == readU16(rdram, vramRing + 0x20u))
+                if (readU16(rdram, tex + 0x22u) == postEpoch)
                     continue;
                 const uint32_t hdr = readU32(rdram, tex + 0x14u);
                 if (hdr == 0u)
                     continue;
                 if ((readU16(rdram, hdr + 0x26u) & 0x100u) != 0u)
                 {
-                    writeU16(rdram, tex + 0x22u, readU16(rdram, vramRing + 0x20u));
-                    writeU16(rdram, tex + 0x20u, readU16(rdram, vramRing + 0x0Cu));
+                    const uint16_t newPageBase = readU16(rdram, vramRing + 0x0Cu);
+                    writeU16(rdram, tex + 0x22u, postEpoch);
+                    writeU16(rdram, tex + 0x20u, newPageBase);
                     R5900Context sub = *ctx;
                     setRegU32(&sub, 29, frameSp);
                     run289FF0Body(rdram, &sub, runtime, vramRing, tex);
@@ -853,6 +970,10 @@ namespace msae::decomp::buckets
                     const uint32_t pages = (hdrAfter != 0u && (readU16(rdram, hdrAfter + 0x26u) & 0x100u) != 0u)
                                                ? static_cast<uint32_t>(readU8(rdram, hdrAfter + 0x2Cu))
                                                : 0u;
+                    if (residencyOn && pages > 0u)
+                    {
+                        resTracker.markResident(vramRing, newPageBase, pages, tex, hdrAfter);
+                    }
                     writeU32(rdram, vramRing + 0x0Cu, readU32(rdram, vramRing + 0x0Cu) + pages);
                 }
             }
@@ -873,35 +994,82 @@ namespace msae::decomp::buckets
             finishHookReturn(ctx);
         }
 
-        template <typename KeyT, typename Cmp>
-        void sortBucketImpl(uint32_t *items, const KeyT *keys, uint32_t count, Cmp cmp)
+        template <typename KeyT, bool Descending>
+        void sortBucketImpl(uint32_t *items, const KeyT *keys, uint32_t count)
         {
             if (!items || !keys || count < 2u)
                 return;
+
+            auto makeSortKey = [](KeyT k) noexcept -> uint32_t
+            {
+                if constexpr (std::is_floating_point_v<KeyT>)
+                {
+                    if (std::isnan(k))
+                        return Descending ? 0u : 0xFFFFFFFFu;
+                    uint32_t bits = 0u;
+                    std::memcpy(&bits, &k, sizeof(bits));
+                    const uint32_t mask = (bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+                    uint32_t ordered = bits ^ mask;
+                    return Descending ? ~ordered : ordered;
+                }
+                else
+                {
+                    const uint32_t u = static_cast<uint32_t>(k);
+                    return Descending ? ~u : u;
+                }
+            };
+
             struct SortEntry
             {
                 uint32_t item;
-                KeyT key;
-                uint32_t origIdx;
+                uint32_t sortKey;
             };
             thread_local std::vector<SortEntry> entries;
+            thread_local std::vector<SortEntry> scratch;
             entries.resize(count);
             for (uint32_t i = 0u; i < count; ++i)
-                entries[i] = SortEntry{items[i], keys[i], i};
-            std::sort(entries.begin(), entries.end(), [&](const SortEntry &a, const SortEntry &b) {
-                if constexpr (std::is_floating_point_v<KeyT>)
+                entries[i] = SortEntry{items[i], makeSortKey(keys[i])};
+
+            if (count <= 24u)
+            {
+                for (uint32_t i = 1u; i < count; ++i)
                 {
-                    const bool aNan = std::isnan(a.key);
-                    const bool bNan = std::isnan(b.key);
-                    if (aNan != bNan)
-                        return !aNan; // Place finite keys before NaN for strict weak ordering.
-                    if (aNan && bNan)
-                        return a.origIdx < b.origIdx;
+                    const SortEntry cur = entries[i];
+                    uint32_t j = i;
+                    while (j > 0u && entries[j - 1u].sortKey > cur.sortKey)
+                    {
+                        entries[j] = entries[j - 1u];
+                        --j;
+                    }
+                    entries[j] = cur;
                 }
-                if (a.key != b.key)
-                    return cmp(a.key, b.key);
-                return a.origIdx < b.origIdx;
-            });
+            }
+            else
+            {
+                scratch.resize(count);
+                SortEntry *src = entries.data();
+                SortEntry *dst = scratch.data();
+                for (uint32_t shift = 0u; shift < 32u; shift += 8u)
+                {
+                    uint32_t counts[256]{};
+                    for (uint32_t i = 0u; i < count; ++i)
+                        ++counts[(src[i].sortKey >> shift) & 0xFFu];
+                    uint32_t offsets[256];
+                    uint32_t sum = 0u;
+                    for (uint32_t b = 0u; b < 256u; ++b)
+                    {
+                        offsets[b] = sum;
+                        sum += counts[b];
+                    }
+                    for (uint32_t i = 0u; i < count; ++i)
+                    {
+                        const uint32_t bucket = (src[i].sortKey >> shift) & 0xFFu;
+                        dst[offsets[bucket]++] = src[i];
+                    }
+                    std::swap(src, dst);
+                }
+            }
+
             for (uint32_t i = 0u; i < count; ++i)
                 items[i] = entries[i].item;
         }
@@ -915,17 +1083,17 @@ namespace msae::decomp::buckets
 
     void sortBucketMaterialDesc(uint32_t *items, const uint32_t *keys, uint32_t count)
     {
-        sortBucketImpl(items, keys, count, [](uint32_t a, uint32_t b) { return a > b; });
+        sortBucketImpl<uint32_t, true>(items, keys, count);
     }
 
     void sortBucketCamDistDesc(uint32_t *items, const float *camDists, uint32_t count)
     {
-        sortBucketImpl(items, camDists, count, [](float a, float b) { return a > b; });
+        sortBucketImpl<float, true>(items, camDists, count);
     }
 
     void sortBucketCamDistAsc(uint32_t *items, const float *camDists, uint32_t count)
     {
-        sortBucketImpl(items, camDists, count, [](float a, float b) { return a < b; });
+        sortBucketImpl<float, false>(items, camDists, count);
     }
 
     uint64_t encodeGsTex0(uint16_t basePage,

@@ -15,7 +15,7 @@ namespace ps2_multistream_hle
 {
     namespace
     {
-        constexpr uint32_t kRdramMask = 0x1FFFFFFFu;
+        constexpr uint32_t kRdramMask = PS2_RAM_MASK;
         constexpr uint32_t kCore0Eea = 0x001FFFFFu;
         constexpr uint32_t kCore1Eea = 0x001DFFFFu;
         constexpr uint32_t kIopReportedFreeMem = 0x00100000u;
@@ -845,13 +845,22 @@ namespace ps2_multistream_hle
             cursor += static_cast<uint32_t>(nParams);
         }
 
-        // Phase 2: Execute validated batch atomically and populate exact MultiStream reply struct.
+        // Phase 2: Execute validated batch atomically.
+        // In live runtime (runtime != nullptr), shadow the batch into HostMultiStreamState
+        // and let STREAM.IRX execute + write the authoritative reply packet so real CD/PAK
+        // reads, stream positions, and SPU2 synthesis stay 100% synchronized.
+        const bool needsIopStreamSync = (runtime != nullptr);
         {
             std::lock_guard<std::mutex> lock(st.mutex);
             for (const ParsedCommand &cmd : commands)
             {
                 executeCommandLocked(st, runtime, cmd);
                 ++st.commandsExecuted;
+            }
+            if (needsIopStreamSync)
+            {
+                ++st.fallbackCalls;
+                return false;
             }
             ++st.batchesHandled;
             writeReplyPacketLocked(st, rdram, request.receive.address, request.receive.size);

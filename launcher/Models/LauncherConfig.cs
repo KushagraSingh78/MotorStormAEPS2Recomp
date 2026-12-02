@@ -125,7 +125,7 @@ public sealed class LauncherConfig
     {
         Normalize();
 
-        // Clear debug, autopad, prototype, and boot-stalling decomp flags.
+        // Clear debug, autopad, and prototype diff flags.
         string[] varsToRemove =
         [
             "MSAE_AUTOPAD",
@@ -140,8 +140,6 @@ public sealed class LauncherConfig
             "MSAE_FPS_LOG",
             "MSAE_PAD_LOG",
             "MSAE_INPUT_LOG",
-            "MSAE_DECOMP_ALL",
-            "MSAE_DECOMP_BUCKETS",
             "MSAE_FOV_DEG"
         ];
         foreach (string key in varsToRemove)
@@ -170,7 +168,7 @@ public sealed class LauncherConfig
             env["MSAE_MAX_FPS"] = FpsCap;
         }
 
-        // Verified safe optimization & decomp flags (never enable stalling ALL/BUCKETS/VOICES/MUSIC)
+        // Full verified optimization & native decomp flag set
         env["MSAE_ASYNC_VIF1"] = AsyncVif1 ? "1" : "0";
         env["MSAE_VU1_HLE_KERNEL"] = "1";
         env["MSAE_VU1_HLE_CARD2"] = "1";
@@ -179,15 +177,21 @@ public sealed class LauncherConfig
         env["MSAE_DIRECT_STRIP"] = "1";
         env["MSAE_GL_UBO_STATE"] = "1";
         env["MSAE_GL_MULTIDRAW"] = "1";
+        env["MSAE_VRAM_RESIDENCY"] = "1";
 
+        env["MSAE_DECOMP_ALL"] = "1";
+        env["MSAE_DECOMP_BUCKETS"] = "1";
+        env["MSAE_DECOMP_FRAMEPACING"] = "1";
+        env["MSAE_DECOMP_VEHSKIN"] = "1";
+        env["MSAE_DECOMP_SOUNDBANK"] = "1";
         env["MSAE_DECOMP_COLLISION"] = "1";
         env["MSAE_DECOMP_CAMERA"] = "1";
         env["MSAE_DECOMP_CULLING"] = "1";
         env["MSAE_DECOMP_POSTFX"] = "1";
         env["MSAE_DECOMP_AUDIO3D"] = "1";
         env["MSAE_DECOMP_REVERB"] = "1";
-        env["MSAE_DECOMP_VOICES"] = "0";
-        env["MSAE_DECOMP_MUSIC"] = "0";
+        env["MSAE_DECOMP_VOICES"] = "1";
+        env["MSAE_DECOMP_MUSIC"] = "1";
 
         // Visual enhancements
         if (GfxEnhance)

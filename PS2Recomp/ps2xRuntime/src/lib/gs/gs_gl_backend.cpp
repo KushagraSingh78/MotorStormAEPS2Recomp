@@ -1431,6 +1431,25 @@ struct GSGlBackend::Impl
     std::array<uint64_t, kPageCount> pageHash{};
     std::array<uint64_t, kPageCount> pageHashGen{};
 
+    struct UploadContentCacheEntry
+    {
+        uint32_t dbp = 0u;
+        uint32_t dbw = 0u;
+        uint16_t dsax = 0u;
+        uint16_t dsay = 0u;
+        uint16_t rrw = 0u;
+        uint16_t rrh = 0u;
+        uint32_t usedBytes = 0u;
+        uint8_t dpsm = 0u;
+        bool valid = false;
+        uint64_t payloadHash = 0ull;
+        uint64_t maxPageGen = 0ull;
+    };
+    static constexpr size_t kUploadContentCacheSize = 256u;
+    std::array<UploadContentCacheEntry, kUploadContentCacheSize> uploadContentCache{};
+    uint32_t fboSpanMinPage = UINT32_MAX;
+    uint32_t fboSpanMaxPage = 0u;
+
     std::array<uint16_t, 512> clut{};
 
     struct LocalToHostCacheEntry
@@ -1724,6 +1743,9 @@ struct GSGlBackend::Impl
         for (auto &kv : fboTargets)
             glDeleteTextures(1, &kv.second.colorTex);
         fboTargets.clear();
+        fboSpanMinPage = UINT32_MAX;
+        fboSpanMaxPage = 0u;
+        uploadContentCache.fill(UploadContentCacheEntry{});
         for (auto &kv : depthTargets)
             glDeleteRenderbuffers(1, &kv.second);
         depthTargets.clear();
@@ -3195,6 +3217,97 @@ struct GSGlBackend::Impl
         const uint32_t dbw = std::max<uint32_t>(activeTransfer.bitbltbuf.dbw, 1u);
         const uint8_t dpsm = activeTransfer.bitbltbuf.dpsm;
         const uint32_t dsax = activeTransfer.trxpos.dsax;
+        const uint32_t dsay = activeTransfer.trxpos.dsay;
+
+        // Fast-path dedup for single-call complete non-FBO texture/CLUT uploads:
+        // if the exact same payload was already unswizzled to these VRAM pages and
+        // no other write touched those pages since, skip unswizzle + MarkPagesDirty.
+        uint32_t dedupUsedBytes = 0u;
+        uint64_t dedupHash = 0ull;
+        uint32_t dedupStartPage = 0u, dedupPages = 0u;
+        size_t dedupSlot = 0u;
+        bool dedupEligible = false;
+        auto hashBytes64 = [](const uint8_t *p, uint32_t n) noexcept -> uint64_t
+        {
+            uint64_t h = 0xcbf29ce484222325ull;
+            uint32_t i = 0u;
+            for (; i + 8u <= n; i += 8u)
+            {
+                uint64_t w = 0ull;
+                std::memcpy(&w, p + i, 8u);
+                h ^= w;
+                h *= 0x100000001b3ull;
+            }
+            for (; i < n; ++i)
+            {
+                h ^= static_cast<uint64_t>(p[i]);
+                h *= 0x100000001b3ull;
+            }
+            return h ^ (h >> 33u);
+        };
+        if (activeTransferState.copiedPixels == 0u &&
+            (fboSpanMinPage > fboSpanMaxPage || activeTransfer.bitbltbuf.dbp == 0u || true))
+        {
+            uint64_t neededBytes = 0ull;
+            switch (dpsm)
+            {
+            case GS_PSM_CT32:
+            case GS_PSM_Z32:
+                neededBytes = static_cast<uint64_t>(activeTransferState.totalPixels) * 4ull;
+                break;
+            case GS_PSM_CT24:
+            case GS_PSM_Z24:
+                neededBytes = static_cast<uint64_t>(activeTransferState.totalPixels) * 3ull;
+                break;
+            case GS_PSM_CT16:
+            case GS_PSM_CT16S:
+            case GS_PSM_Z16:
+            case GS_PSM_Z16S:
+                neededBytes = static_cast<uint64_t>(activeTransferState.totalPixels) * 2ull;
+                break;
+            case GS_PSM_T8:
+            case GS_PSM_T8H:
+                neededBytes = static_cast<uint64_t>(activeTransferState.totalPixels);
+                break;
+            case GS_PSM_T4:
+            case GS_PSM_T4HL:
+            case GS_PSM_T4HH:
+                neededBytes = (static_cast<uint64_t>(activeTransferState.totalPixels) + 1ull) / 2ull;
+                break;
+            default:
+                break;
+            }
+            if (neededBytes > 0ull && neededBytes <= static_cast<uint64_t>(sizeBytes))
+            {
+                calcPageSpan(dbp, dbw, dpsm, dsax + rrw, dsay + rrh, dedupStartPage, dedupPages);
+                const bool overlapsFbo = (fboSpanMinPage <= fboSpanMaxPage) &&
+                                         (dedupStartPage < fboSpanMaxPage) &&
+                                         ((dedupStartPage + dedupPages) > fboSpanMinPage);
+                if (!overlapsFbo)
+                {
+                    dedupUsedBytes = static_cast<uint32_t>(neededBytes);
+                    dedupHash = hashBytes64(data, dedupUsedBytes);
+                    dedupSlot = static_cast<size_t>((dbp ^ (static_cast<uint32_t>(dpsm) << 8u) ^ dedupUsedBytes) &
+                                                    (kUploadContentCacheSize - 1u));
+                    const UploadContentCacheEntry &ce = uploadContentCache[dedupSlot];
+                    const uint64_t curGen = MaxPageGen(dedupStartPage, dedupPages);
+                    if (ce.valid &&
+                        ce.dbp == dbp && ce.dbw == dbw && ce.dpsm == dpsm &&
+                        ce.dsax == dsax && ce.dsay == dsay &&
+                        ce.rrw == rrw && ce.rrh == rrh &&
+                        ce.usedBytes == dedupUsedBytes &&
+                        ce.payloadHash == dedupHash &&
+                        ce.maxPageGen == curGen)
+                    {
+                        activeTransferState.copiedPixels = activeTransferState.totalPixels;
+                        activeTransferState.direction = 3u;
+                        activeTransferState.totalPixels = 0u;
+                        return;
+                    }
+                    dedupEligible = true;
+                }
+            }
+        }
         uint32_t curX = activeTransferState.x;
         uint32_t curY = activeTransferState.y;
         const uint32_t maxX = dsax + rrw;
@@ -3436,6 +3549,21 @@ struct GSGlBackend::Impl
         if (activeTransferState.copiedPixels >= activeTransferState.totalPixels)
         {
             FlushPendingUploadTransferDirty();
+            if (dedupEligible)
+            {
+                UploadContentCacheEntry &ce = uploadContentCache[dedupSlot];
+                ce.dbp = dbp;
+                ce.dbw = dbw;
+                ce.dpsm = dpsm;
+                ce.dsax = static_cast<uint16_t>(dsax);
+                ce.dsay = static_cast<uint16_t>(dsay);
+                ce.rrw = static_cast<uint16_t>(rrw);
+                ce.rrh = static_cast<uint16_t>(rrh);
+                ce.usedBytes = dedupUsedBytes;
+                ce.payloadHash = dedupHash;
+                ce.maxPageGen = MaxPageGen(dedupStartPage, dedupPages);
+                ce.valid = true;
+            }
             activeTransferState.direction = 3u;
             activeTransferState.totalPixels = 0u;
         }
@@ -4047,6 +4175,11 @@ struct GSGlBackend::Impl
         const uint32_t fbp = dbp >> 5u;
         uint32_t wStart = 0u, wPages = 1u;
         calcPageSpan(dbp, effBw, dpsm, x0 + w, y0 + h, wStart, wPages);
+        if (fboSpanMinPage <= fboSpanMaxPage &&
+            (wStart >= fboSpanMaxPage || (wStart + wPages) <= fboSpanMinPage))
+        {
+            return;
+        }
 
         for (auto &kv : fboTargets)
         {
@@ -4130,6 +4263,8 @@ struct GSGlBackend::Impl
             entry.scaledHeight = scaledH;
             calcPageSpan(framePageBaseToBlock(fbp), effBw, canonPsm, width, targetH,
                          entry.spanStartPage, entry.spanPages);
+            fboSpanMinPage = std::min(fboSpanMinPage, entry.spanStartPage);
+            fboSpanMaxPage = std::max(fboSpanMaxPage, entry.spanStartPage + entry.spanPages);
             FboEntry seedEntry{};
             seedEntry.colorTex = newTex;
             seedEntry.width = width;

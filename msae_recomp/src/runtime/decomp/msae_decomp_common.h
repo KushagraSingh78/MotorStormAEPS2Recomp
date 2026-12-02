@@ -95,7 +95,7 @@ namespace msae::decomp
 #endif
     inline bool masterDecompEnabled()
     {
-        static const bool enabled = parseEnvBool(std::getenv("MSAE_DECOMP_ALL"), false);
+        static const bool enabled = parseEnvBool(std::getenv("MSAE_DECOMP_ALL"), true);
         return enabled;
     }
 

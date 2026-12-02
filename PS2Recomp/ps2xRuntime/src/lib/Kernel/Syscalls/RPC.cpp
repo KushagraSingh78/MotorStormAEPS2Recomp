@@ -297,7 +297,7 @@ namespace ps2_syscalls
         }
 
         const bool multiStreamBind =
-            (rpcId == ps2_multistream_hle::kMultiStreamSid && ps2_multistream_hle::isEnabled());
+            (runtime == nullptr && rpcId == ps2_multistream_hle::kMultiStreamSid && ps2_multistream_hle::isEnabled());
         if (!serverPtr && (multiStreamBind || PS2IopTransport::canBindRpc(runtime, rpcId)))
         {
             // EE-side servers and HLE routes need a descriptor in guest RAM.
