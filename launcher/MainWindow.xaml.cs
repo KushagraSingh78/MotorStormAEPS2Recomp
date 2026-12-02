@@ -128,10 +128,22 @@ public partial class MainWindow : Window
             SelectRadioByTag(WindowModePanel, _config.WindowMode);
             SelectRadioByTag(GsBackendPanel, _config.GsBackend);
 
+            SelectComboByTag(AaModeCombo, _config.AaMode);
+            SelectComboByTag(FsrModeCombo, _config.FsrMode);
+            FsrSharpnessSlider.Value = _config.FsrSharpness;
+            AnisoEnabledToggle.IsChecked = _config.AnisoEnabled;
+            AnisoLevelSlider.Value = Array.IndexOf(LauncherConfig.ValidAnisoLevels, _config.AnisoLevel) is int idx && idx >= 0
+                ? idx
+                : 3;
+            VSyncToggle.IsChecked = _config.VSync;
+
             GfxEnhanceToggle.IsChecked = _config.GfxEnhance;
             AsyncVif1Toggle.IsChecked = _config.AsyncVif1;
             RumbleToggle.IsChecked = _config.Rumble;
+            ShowFpsToggle.IsChecked = _config.ShowFpsMeter;
             AutoUpdateToggle.IsChecked = _config.AutoUpdateOnStartup;
+
+            UpdateDependentGraphicsControlStates();
 
             PlayIsoPathBox.Text = string.IsNullOrWhiteSpace(_config.IsoPath)
                 ? "(Auto-detect / not explicitly pinned)"
@@ -143,6 +155,37 @@ public partial class MainWindow : Window
         {
             _isSuppressingConfigEvents = false;
         }
+    }
+
+    private static void SelectComboByTag(ComboBox combo, string tagValue)
+    {
+        foreach (object item in combo.Items)
+        {
+            if (item is ComboBoxItem cbi && string.Equals(cbi.Tag?.ToString(), tagValue, StringComparison.OrdinalIgnoreCase))
+            {
+                combo.SelectedItem = cbi;
+                return;
+            }
+        }
+        if (combo.Items.Count > 0)
+            combo.SelectedIndex = 0;
+    }
+
+    private static string? GetSelectedComboTag(ComboBox combo) =>
+        (combo.SelectedItem as ComboBoxItem)?.Tag?.ToString();
+
+    private void UpdateDependentGraphicsControlStates()
+    {
+        bool fsrActive = !string.Equals(_config.FsrMode, "off", StringComparison.OrdinalIgnoreCase);
+        FsrSharpnessPanel.IsEnabled = fsrActive;
+        FsrSharpnessPanel.Opacity = fsrActive ? 1.0 : 0.45;
+        FsrSharpnessValueText.Text = _config.FsrSharpness.ToString("0.00");
+
+        AnisoLevelSlider.IsEnabled = _config.AnisoEnabled;
+        AnisoLevelValueText.Opacity = _config.AnisoEnabled ? 1.0 : 0.5;
+        AnisoLevelValueText.Text = _config.AnisoEnabled
+            ? $"{_config.AnisoLevel}x"
+            : $"Off ({_config.AnisoLevel}x)";
     }
 
     private static void SelectRadioByTag(Panel container, string tagValue)
@@ -179,14 +222,36 @@ public partial class MainWindow : Window
         _config.WindowMode = GetSelectedRadioTag(WindowModePanel) ?? "borderless";
         _config.GsBackend = GetSelectedRadioTag(GsBackendPanel) ?? "gl";
 
+        _config.AaMode = GetSelectedComboTag(AaModeCombo) ?? "off";
+        _config.FsrMode = GetSelectedComboTag(FsrModeCombo) ?? "off";
+        _config.FsrSharpness = Math.Round(FsrSharpnessSlider.Value, 2);
+        _config.AnisoEnabled = AnisoEnabledToggle.IsChecked == true;
+        int anisoIdx = Math.Clamp((int)Math.Round(AnisoLevelSlider.Value), 0, LauncherConfig.ValidAnisoLevels.Length - 1);
+        _config.AnisoLevel = LauncherConfig.ValidAnisoLevels[anisoIdx];
+        _config.VSync = VSyncToggle.IsChecked == true;
+
         _config.GfxEnhance = GfxEnhanceToggle.IsChecked == true;
         _config.AsyncVif1 = AsyncVif1Toggle.IsChecked == true;
         _config.Rumble = RumbleToggle.IsChecked == true;
+        _config.ShowFpsMeter = ShowFpsToggle.IsChecked == true;
         _config.AutoUpdateOnStartup = AutoUpdateToggle.IsChecked == true;
 
+        UpdateDependentGraphicsControlStates();
         _config.Save();
         ActiveSummaryText.Text = _config.BuildSummaryText();
     }
+
+    private void AaModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e) =>
+        SettingControl_Changed(sender, e);
+
+    private void FsrModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e) =>
+        SettingControl_Changed(sender, e);
+
+    private void FsrSharpnessSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e) =>
+        SettingControl_Changed(sender, e);
+
+    private void AnisoLevelSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e) =>
+        SettingControl_Changed(sender, e);
 
     private void BrowseSetupIsoButton_Click(object sender, RoutedEventArgs e)
     {

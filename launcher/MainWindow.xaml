@@ -490,7 +490,7 @@
                                             </Grid>
 
                                             <!-- Graphics Backend -->
-                                            <Grid>
+                                            <Grid Margin="0,0,0,10">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="155" />
                                                     <ColumnDefinition Width="*" />
@@ -500,6 +500,122 @@
                                                     <RadioButton Content="OpenGL (Recommended)" Tag="gl" GroupName="GsBackend" Style="{StaticResource SegmentedRadioButtonStyle}" Checked="SettingControl_Changed" />
                                                     <RadioButton Content="CPU Reference" Tag="cpu" GroupName="GsBackend" Style="{StaticResource SegmentedRadioButtonStyle}" Margin="0" Checked="SettingControl_Changed" />
                                                 </StackPanel>
+                                            </Grid>
+
+                                            <!-- Anti-Aliasing (SMAA) -->
+                                            <Grid Margin="0,0,0,10">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="155" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="Anti-Aliasing" Style="{StaticResource SettingTitleStyle}" />
+                                                <ComboBox x:Name="AaModeCombo"
+                                                          Grid.Column="1"
+                                                          Width="210"
+                                                          HorizontalAlignment="Left"
+                                                          Style="{StaticResource ArcticComboBoxStyle}"
+                                                          SelectionChanged="AaModeCombo_SelectionChanged">
+                                                    <ComboBoxItem Content="Off" Tag="off" />
+                                                    <ComboBoxItem Content="SMAA 2x" Tag="smaa2x" />
+                                                    <ComboBoxItem Content="SMAA 3x" Tag="smaa3x" />
+                                                    <ComboBoxItem Content="SMAA 4x" Tag="smaa4x" />
+                                                </ComboBox>
+                                            </Grid>
+
+                                            <!-- AMD FidelityFX FSR 1.0 -->
+                                            <Grid Margin="0,0,0,10">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="155" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="AMD FSR 1.0" Style="{StaticResource SettingTitleStyle}" />
+                                                <ComboBox x:Name="FsrModeCombo"
+                                                          Grid.Column="1"
+                                                          Width="210"
+                                                          HorizontalAlignment="Left"
+                                                          Style="{StaticResource ArcticComboBoxStyle}"
+                                                          SelectionChanged="FsrModeCombo_SelectionChanged">
+                                                    <ComboBoxItem Content="Off" Tag="off" />
+                                                    <ComboBoxItem Content="FSR 1.0 (EASU + RCAS)" Tag="easu_rcas" />
+                                                    <ComboBoxItem Content="RCAS Only" Tag="rcas" />
+                                                </ComboBox>
+                                            </Grid>
+
+                                            <!-- RCAS Sharpness -->
+                                            <Grid x:Name="FsrSharpnessPanel" Margin="0,0,0,10">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="155" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="46" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="RCAS Sharpness" Style="{StaticResource SettingTitleStyle}" />
+                                                <Slider x:Name="FsrSharpnessSlider"
+                                                        Grid.Column="1"
+                                                        Minimum="0"
+                                                        Maximum="1"
+                                                        TickFrequency="0.05"
+                                                        IsSnapToTickEnabled="True"
+                                                        Style="{StaticResource ArcticSliderStyle}"
+                                                        ValueChanged="FsrSharpnessSlider_ValueChanged" />
+                                                <TextBlock x:Name="FsrSharpnessValueText"
+                                                           Grid.Column="2"
+                                                           Text="0.50"
+                                                           FontFamily="{StaticResource MonoFont}"
+                                                           FontSize="12"
+                                                           Foreground="{StaticResource IceLightBrush}"
+                                                           HorizontalAlignment="Right"
+                                                           VerticalAlignment="Center" />
+                                            </Grid>
+
+                                            <!-- Anisotropic Filtering Toggle + Scale Slider -->
+                                            <Grid Margin="0,0,0,10">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="155" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="58" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="Anisotropic Filtering" Style="{StaticResource SettingTitleStyle}" />
+                                                <CheckBox x:Name="AnisoEnabledToggle"
+                                                          Grid.Column="1"
+                                                          Style="{StaticResource ArcticToggleSwitchStyle}"
+                                                          Margin="0,0,12,0"
+                                                          Checked="SettingControl_Changed"
+                                                          Unchecked="SettingControl_Changed" />
+                                                <Slider x:Name="AnisoLevelSlider"
+                                                        Grid.Column="2"
+                                                        Minimum="0"
+                                                        Maximum="3"
+                                                        TickFrequency="1"
+                                                        IsSnapToTickEnabled="True"
+                                                        Style="{StaticResource ArcticSliderStyle}"
+                                                        ValueChanged="AnisoLevelSlider_ValueChanged" />
+                                                <TextBlock x:Name="AnisoLevelValueText"
+                                                           Grid.Column="3"
+                                                           Text="16x"
+                                                           FontFamily="{StaticResource MonoFont}"
+                                                           FontSize="12"
+                                                           Foreground="{StaticResource IceLightBrush}"
+                                                           HorizontalAlignment="Right"
+                                                           VerticalAlignment="Center" />
+                                            </Grid>
+
+                                            <!-- VSync -->
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="155" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="VSync" Style="{StaticResource SettingTitleStyle}" />
+                                                <CheckBox x:Name="VSyncToggle"
+                                                          Grid.Column="1"
+                                                          Style="{StaticResource ArcticToggleSwitchStyle}"
+                                                          Checked="SettingControl_Changed"
+                                                          Unchecked="SettingControl_Changed">
+                                                    <TextBlock Text="Sync presentation to monitor refresh (MSAE_VSYNC)"
+                                                               Style="{StaticResource SettingSubtleStyle}"
+                                                               VerticalAlignment="Center" />
+                                                </CheckBox>
                                             </Grid>
                                         </StackPanel>
                                     </Border>
@@ -521,7 +637,7 @@
                                                       Unchecked="SettingControl_Changed">
                                                 <StackPanel>
                                                     <TextBlock Text="Visual Enhancements (MSAE_GFX_ENHANCE)" FontWeight="SemiBold" Foreground="{StaticResource IceWhiteBrush}" />
-                                                    <TextBlock Text="16x Anisotropic Filtering, 1.1x FOV, 1.5x draw distance, radial blur off" Style="{StaticResource SettingSubtleStyle}" />
+                                                    <TextBlock Text="1.1x FOV, 1.5x draw distance, exposure/bloom tuning, radial blur off" Style="{StaticResource SettingSubtleStyle}" />
                                                 </StackPanel>
                                             </CheckBox>
 
@@ -538,11 +654,22 @@
 
                                             <CheckBox x:Name="RumbleToggle"
                                                       Style="{StaticResource ArcticToggleSwitchStyle}"
+                                                      Margin="0,0,0,10"
                                                       Checked="SettingControl_Changed"
                                                       Unchecked="SettingControl_Changed">
                                                 <StackPanel>
                                                     <TextBlock Text="Controller Rumble (MSAE_RUMBLE)" FontWeight="SemiBold" Foreground="{StaticResource IceWhiteBrush}" />
                                                     <TextBlock Text="DualShock 2 dual-motor haptics via SDL2 / XInput" Style="{StaticResource SettingSubtleStyle}" />
+                                                </StackPanel>
+                                            </CheckBox>
+
+                                            <CheckBox x:Name="ShowFpsToggle"
+                                                      Style="{StaticResource ArcticToggleSwitchStyle}"
+                                                      Checked="SettingControl_Changed"
+                                                      Unchecked="SettingControl_Changed">
+                                                <StackPanel>
+                                                    <TextBlock Text="Show FPS Meter (MSAE_SHOW_FPS)" FontWeight="SemiBold" Foreground="{StaticResource IceWhiteBrush}" />
+                                                    <TextBlock Text="Live bright green FPS counter in the top-left corner" Style="{StaticResource SettingSubtleStyle}" />
                                                 </StackPanel>
                                             </CheckBox>
                                         </StackPanel>

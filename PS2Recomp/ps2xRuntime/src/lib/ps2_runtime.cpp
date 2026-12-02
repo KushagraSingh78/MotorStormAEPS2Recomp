@@ -111,6 +111,36 @@ namespace
         return "borderless";
     }
 
+    bool parseBoolEnvFlag(const char *name, bool defaultVal)
+    {
+        const char *raw = std::getenv(name);
+        if (!raw || raw[0] == '\0')
+            return defaultVal;
+        if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 ||
+            std::strcmp(raw, "TRUE") == 0 || std::strcmp(raw, "on") == 0 ||
+            std::strcmp(raw, "ON") == 0 || std::strcmp(raw, "yes") == 0 ||
+            std::strcmp(raw, "YES") == 0)
+            return true;
+        if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 ||
+            std::strcmp(raw, "FALSE") == 0 || std::strcmp(raw, "off") == 0 ||
+            std::strcmp(raw, "OFF") == 0 || std::strcmp(raw, "no") == 0 ||
+            std::strcmp(raw, "NO") == 0)
+            return false;
+        return defaultVal;
+    }
+
+    bool isVsyncEnabled()
+    {
+        static const bool s_vsync = parseBoolEnvFlag("MSAE_VSYNC", false);
+        return s_vsync;
+    }
+
+    bool isShowFpsMeterEnabled()
+    {
+        static const bool s_showFps = parseBoolEnvFlag("MSAE_SHOW_FPS", false);
+        return s_showFps;
+    }
+
     HostWindowMode parseHostWindowMode(const char *raw)
     {
         if (!raw || raw[0] == '\0')
@@ -217,9 +247,15 @@ namespace
         }
         }
 
+        if (isVsyncEnabled())
+            SetWindowState(FLAG_VSYNC_HINT);
+        else
+            ClearWindowState(FLAG_VSYNC_HINT);
+
         g_hostDisplay.currentMode = target;
-        std::fprintf(stderr, "[msae][display] mode=%s (%dx%d monitor=%d %dx%d)\n",
-                     hostWindowModeName(target), appliedW, appliedH, mon, monW, monH);
+        std::fprintf(stderr, "[msae][display] mode=%s (%dx%d monitor=%d %dx%d vsync=%d)\n",
+                     hostWindowModeName(target), appliedW, appliedH, mon, monW, monH,
+                     isVsyncEnabled() ? 1 : 0);
         std::fflush(stderr);
     }
 
@@ -1797,7 +1833,7 @@ bool PS2Runtime::initialize(const char *title)
 #if defined(PLATFORM_VITA)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
 #else
-        SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+        SetConfigFlags(FLAG_WINDOW_RESIZABLE | (isVsyncEnabled() ? FLAG_VSYNC_HINT : 0u));
         const bool is4By3Aspect = []() -> bool
         {
             const char *env = std::getenv("MSAE_ASPECT");
@@ -3968,6 +4004,41 @@ void PS2Runtime::run()
                 {
                     m_debugUiDrawCallback(*this, m_debugUiUserData);
                 }
+                if (isShowFpsMeterEnabled())
+                {
+                    static auto s_fpsWinStart = std::chrono::steady_clock::now();
+                    static uint32_t s_fpsWinFrames = 0u;
+                    static double s_displayedFps = 0.0;
+                    static bool s_hasFpsSample = false;
+
+                    ++s_fpsWinFrames;
+                    const auto fpsNow = std::chrono::steady_clock::now();
+                    const double elapsedSec = std::chrono::duration<double>(fpsNow - s_fpsWinStart).count();
+                    if (elapsedSec >= 0.25)
+                    {
+                        const double instantFps = static_cast<double>(s_fpsWinFrames) / elapsedSec;
+                        s_displayedFps = s_hasFpsSample ? (s_displayedFps * 0.35 + instantFps * 0.65) : instantFps;
+                        s_hasFpsSample = true;
+                        s_fpsWinFrames = 0u;
+                        s_fpsWinStart = fpsNow;
+                    }
+
+                    if (s_hasFpsSample || s_fpsWinFrames > 0u)
+                    {
+                        const double fpsToDraw = s_hasFpsSample
+                            ? s_displayedFps
+                            : (elapsedSec > 0.001 ? static_cast<double>(s_fpsWinFrames) / elapsedSec : 0.0);
+                        char fpsBuf[32]{};
+                        std::snprintf(fpsBuf, sizeof(fpsBuf), "%.0f FPS", std::round(fpsToDraw));
+                        constexpr int kFontSize = 20;
+                        const int textW = MeasureText(fpsBuf, kFontSize);
+                        const Rectangle pillRect{12.0f, 10.0f, static_cast<float>(textW + 18), 30.0f};
+                        DrawRectangleRounded(pillRect, 0.32f, 6, Color{8, 12, 18, 180});
+                        DrawRectangleRoundedLinesEx(pillRect, 0.32f, 6, 1.0f, Color{0, 255, 0, 96});
+                        DrawText(fpsBuf, 22, 16, kFontSize, Color{0, 0, 0, 230});
+                        DrawText(fpsBuf, 21, 15, kFontSize, Color{0, 255, 0, 255});
+                    }
+                }
                 const auto tSwap = std::chrono::steady_clock::now();
                 EndDrawing();
                 msae_perf::g_presentSwapNs.fetch_add(msae_perf::nsSince(tSwap),
@@ -3994,7 +4065,16 @@ void PS2Runtime::run()
         // and spin the last 2 ms, which keeps present jitter under a millisecond. A
         // present rate of 0 means uncapped: no wait at all.
         {
-            const int64_t periodNs = ps2_frame_pacing::hostFramePeriodNanoseconds();
+            int64_t periodNs = ps2_frame_pacing::hostFramePeriodNanoseconds();
+            if (isVsyncEnabled() && periodNs > 0)
+            {
+                const int monRefresh = GetMonitorRefreshRate(GetCurrentMonitor());
+                const int64_t capHz = 1000000000LL / periodNs;
+                if (monRefresh > 0 && capHz >= static_cast<int64_t>(monRefresh - 1))
+                {
+                    periodNs = 0;
+                }
+            }
             bool drainedDuringWait = false;
             if (periodNs <= 0)
             {

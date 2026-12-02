@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_gl_backend.h"
+#include "gs_gl_postprocess.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_memory.h"
@@ -1451,6 +1452,7 @@ struct GSGlBackend::Impl
     GLuint gsProgram = 0u;
     GLuint gsVu1Program = 0u;
     GLuint presentProgram = 0u;
+    msae_gs::GlPostProcessPipeline postProcess;
     GLuint vao = 0u;
     GLuint vu1Vao = 0u;
     GLuint vbo = 0u;
@@ -1794,6 +1796,7 @@ struct GSGlBackend::Impl
         if (gsProgram) glDeleteProgram(gsProgram);
         if (gsVu1Program) glDeleteProgram(gsVu1Program);
         if (presentProgram) glDeleteProgram(presentProgram);
+        postProcess.shutdown();
         gsProgram = gsVu1Program = presentProgram = vao = vu1Vao = emptyVao = 0u;
         fallbackWhiteTex = fallbackIdxTex = fallbackClutTex = dateCopyTex = 0u;
         mirrorUploadTex = l2hReadbackTex = l2hDepthReadFbo = mirrorReadFbo = mirrorDrawFbo = 0u;
@@ -3639,6 +3642,8 @@ struct GSGlBackend::Impl
         glUseProgram(presentProgram);
         glUniform1i(pLocCrt1, 0);
         glUniform1i(pLocCrt2, 1);
+
+        postProcess.init();
 
         auto allocPersistentBuf = [&](GLenum target, size_t sizeBytes, GLenum fallbackUsage, GLuint &outBuf, uint8_t *&outPtr)
         {
@@ -6087,7 +6092,19 @@ struct GSGlBackend::Impl
             }
             const GLint vpX = static_cast<GLint>((screenW - dstW) * 0.5f);
             const GLint vpY = static_cast<GLint>((screenH - dstH) * 0.5f);
-            glViewport(vpX, vpY, static_cast<GLsizei>(dstW), static_cast<GLsizei>(dstH));
+
+            const uint32_t dispW = valid1 && valid2 ? std::max(w1, w2) : (valid1 ? w1 : w2);
+            const uint32_t dispH = valid1 && valid2 ? std::max(h1, h2) : (valid1 ? h1 : h2);
+            const int srcW = std::clamp<int>(static_cast<int>(std::max(1u, dispW) * resScale), 1, 4096);
+            const int srcH = std::clamp<int>(static_cast<int>(std::max(1u, dispH) * resScale), 1, 4096);
+
+            const bool usePostProcess = postProcess.isEnabled() &&
+                                        (postProcess.beginSceneCapture(srcW, srcH) != 0u);
+            if (!usePostProcess)
+            {
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                glViewport(vpX, vpY, static_cast<GLsizei>(dstW), static_cast<GLsizei>(dstH));
+            }
 
             float sx1 = 1.0f, sy1 = 1.0f, ox1 = 0.0f, oy1 = 0.0f;
             float sx2 = 1.0f, sy2 = 1.0f, ox2 = 0.0f, oy2 = 0.0f;
@@ -6133,6 +6150,18 @@ struct GSGlBackend::Impl
 
             glBindVertexArray(emptyVao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
+
+            if (usePostProcess)
+            {
+                postProcess.executeAndPresent(
+                    emptyVao,
+                    srcW,
+                    srcH,
+                    vpX,
+                    vpY,
+                    static_cast<int>(dstW),
+                    static_cast<int>(dstH));
+            }
         }
         else
         {
@@ -6140,6 +6169,7 @@ struct GSGlBackend::Impl
         }
 
         // Restore clean GL state for Raylib / ImGui
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glBindVertexArray(0);
         glUseProgram(0);
         glActiveTexture(GL_TEXTURE1);

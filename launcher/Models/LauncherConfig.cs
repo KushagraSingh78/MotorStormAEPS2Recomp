@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -13,6 +14,9 @@ public sealed class LauncherConfig
     public static readonly string[] ValidAspectRatios = ["16:9", "4:3"];
     public static readonly string[] ValidWindowModes = ["borderless", "windowed", "fullscreen"];
     public static readonly string[] ValidBackends = ["gl", "cpu"];
+    public static readonly string[] ValidAaModes = ["off", "smaa2x", "smaa3x", "smaa4x"];
+    public static readonly string[] ValidFsrModes = ["off", "easu_rcas", "rcas"];
+    public static readonly int[] ValidAnisoLevels = [2, 4, 8, 16];
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -27,9 +31,16 @@ public sealed class LauncherConfig
     public string AspectRatio { get; set; } = "16:9";
     public string WindowMode { get; set; } = "borderless";
     public string GsBackend { get; set; } = "gl";
+    public bool VSync { get; set; } = false;
+    public string AaMode { get; set; } = "off";
+    public string FsrMode { get; set; } = "off";
+    public double FsrSharpness { get; set; } = 0.50;
+    public bool AnisoEnabled { get; set; } = true;
+    public int AnisoLevel { get; set; } = 16;
     public bool GfxEnhance { get; set; } = true;
     public bool AsyncVif1 { get; set; } = true;
     public bool Rumble { get; set; } = true;
+    public bool ShowFpsMeter { get; set; } = false;
     public bool AutoUpdateOnStartup { get; set; } = false;
 
     public static string ConfigFilePath =>
@@ -43,9 +54,16 @@ public sealed class LauncherConfig
         AspectRatio = "16:9",
         WindowMode = "borderless",
         GsBackend = "gl",
+        VSync = false,
+        AaMode = "off",
+        FsrMode = "off",
+        FsrSharpness = 0.50,
+        AnisoEnabled = true,
+        AnisoLevel = 16,
         GfxEnhance = true,
         AsyncVif1 = true,
         Rumble = true,
+        ShowFpsMeter = false,
         AutoUpdateOnStartup = false
     };
 
@@ -62,6 +80,15 @@ public sealed class LauncherConfig
             WindowMode = "borderless";
         if (Array.IndexOf(ValidBackends, GsBackend) < 0)
             GsBackend = "gl";
+        if (Array.IndexOf(ValidAaModes, AaMode) < 0)
+            AaMode = "off";
+        if (Array.IndexOf(ValidFsrModes, FsrMode) < 0)
+            FsrMode = "off";
+        if (!double.IsFinite(FsrSharpness))
+            FsrSharpness = 0.50;
+        FsrSharpness = Math.Clamp(FsrSharpness, 0.0, 1.0);
+        if (Array.IndexOf(ValidAnisoLevels, AnisoLevel) < 0)
+            AnisoLevel = 16;
     }
 
     public static LauncherConfig Load()
@@ -122,9 +149,15 @@ public sealed class LauncherConfig
 
         // Graphics & display pacing
         env["MSAE_GS_BACKEND"] = GsBackend;
-        env["MSAE_RES_SCALE"] = ResScale.ToString();
+        env["MSAE_RES_SCALE"] = ResScale.ToString(CultureInfo.InvariantCulture);
         env["MSAE_ASPECT"] = AspectRatio;
         env["MSAE_WINDOW_MODE"] = WindowMode;
+        env["MSAE_VSYNC"] = VSync ? "1" : "0";
+        env["MSAE_AA_MODE"] = AaMode;
+        env["MSAE_FSR_MODE"] = FsrMode;
+        env["MSAE_FSR_SHARPNESS"] = FsrSharpness.ToString("0.00", CultureInfo.InvariantCulture);
+        env["MSAE_ANISO"] = AnisoEnabled ? AnisoLevel.ToString(CultureInfo.InvariantCulture) : "1";
+        env["MSAE_SHOW_FPS"] = ShowFpsMeter ? "1" : "0";
 
         if (string.Equals(FpsCap, "Uncapped", StringComparison.OrdinalIgnoreCase))
         {
@@ -164,7 +197,6 @@ public sealed class LauncherConfig
             env["MSAE_DRAW_DIST_SCALE"] = "1.5";
             env["MSAE_EXPOSURE_BIAS"] = "0.95";
             env["MSAE_BLOOM_SCALE"] = "0.95";
-            env["MSAE_ANISO"] = "16";
             env["MSAE_MOTION_BLUR"] = "0";
         }
         else
@@ -174,7 +206,6 @@ public sealed class LauncherConfig
             env.Remove("MSAE_DRAW_DIST_SCALE");
             env.Remove("MSAE_EXPOSURE_BIAS");
             env.Remove("MSAE_BLOOM_SCALE");
-            env.Remove("MSAE_ANISO");
             env.Remove("MSAE_MOTION_BLUR");
         }
 
