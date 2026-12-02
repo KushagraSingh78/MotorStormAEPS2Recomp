@@ -13,6 +13,7 @@
 //   and logs rate-limited mismatches, with zero overhead when unset.
 
 #include "ps2_runtime.h"
+#include "runtime/ee_scheduler.h"
 
 #include <algorithm>
 #include <atomic>
@@ -110,6 +111,16 @@ namespace msae::decomp
         if (specific && specific[0] != '\0')
             return parseEnvBool(specific, false);
         return masterDecompEnabled() || autoEnable;
+    }
+
+    inline bool subToggleEnabled(const char *envName, bool parentEnabled)
+    {
+        if (!parentEnabled)
+            return false;
+        const char *specific = std::getenv(envName);
+        if (specific && specific[0] != '\0')
+            return parseEnvBool(specific, true);
+        return true;
     }
 
     inline bool gfxEnhanceEnabled()
@@ -376,9 +387,22 @@ namespace msae::decomp
         ctx->r[reg] = _mm_set_epi64x(0, static_cast<int64_t>(value));
     }
 
+    inline bool shouldFallbackToGuestOnCrossThreadNest(PS2Runtime *runtime)
+    {
+        return runtime != nullptr && runtime->eeScheduler().isNestedOnOtherThread();
+    }
+
+    inline void yieldGuestPoll(PS2Runtime *runtime)
+    {
+        if (runtime)
+            runtime->eeScheduler().pollCooperativeYield();
+    }
+
     // Invoke a guest function (un-decompiled callee or original function) through
-    // PS2Runtime::lookupFunction, preserving caller $ra and driving the lifted
-    // basic-block trampoline until it returns to the sentinel return address.
+    // EeScheduler::runNestedCall when the EE scheduler is running, or through a
+    // bounded direct trampoline in standalone unit-test contexts.
+    // Preserves caller $ra and ctx->pc and safely handles eeCheckpointDue(),
+    // IRQ/DMAC/VBlank events, and blocking kernel syscalls (EeDispatcherTransfer).
     inline void callGuestFunction(PS2Runtime::RecompiledFunction fn,
                                   uint32_t entryPc,
                                   uint8_t *rdram,
@@ -388,24 +412,40 @@ namespace msae::decomp
         if (!fn || !ctx || !runtime)
             return;
 
-        constexpr uint32_t kHostCallReturnSentinel = 0x00000004u;
         const __m128i savedRa = ctx->r[31];
         const uint32_t savedPc = ctx->pc;
 
+        if (runtime->eeScheduler().runNestedCall(fn, entryPc, *ctx))
+        {
+            ctx->r[31] = savedRa;
+            ctx->pc = savedPc;
+            return;
+        }
+
+        constexpr uint32_t kHostCallReturnSentinel = 0x00000004u;
         setRegU32(ctx, 31, kHostCallReturnSentinel);
         ctx->pc = entryPc;
 
         PS2Runtime::RecompiledFunction cur = fn;
-        while (ctx->pc != kHostCallReturnSentinel)
+        while (ctx->pc != kHostCallReturnSentinel &&
+               ctx->pc != 0u &&
+               !runtime->isStopRequested())
         {
             if (!cur)
             {
+                if (!runtime->hasFunction(ctx->pc))
+                    break;
                 cur = runtime->lookupFunction(ctx->pc);
                 if (!cur)
                     break;
             }
+            const uint32_t beforePc = ctx->pc;
             cur(rdram, ctx, runtime);
-            if (ctx->pc == kHostCallReturnSentinel)
+            if (ctx->pc == kHostCallReturnSentinel || ctx->pc == 0u || runtime->isStopRequested())
+                break;
+            if (ctx->pc == beforePc)
+                break;
+            if (!runtime->hasFunction(ctx->pc))
                 break;
             cur = runtime->lookupFunction(ctx->pc);
         }
@@ -419,7 +459,7 @@ namespace msae::decomp
                                  R5900Context *ctx,
                                  PS2Runtime *runtime)
     {
-        if (!runtime)
+        if (!runtime || !runtime->hasFunction(addr))
             return false;
         PS2Runtime::RecompiledFunction fn = runtime->lookupFunction(addr);
         if (!fn)

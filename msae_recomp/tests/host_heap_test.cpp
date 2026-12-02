@@ -419,6 +419,194 @@ namespace
         require(mgr.freeSlot(rdram.data(), kMainSelf, slot) == 1u, "legacy free succeeds");
         require(readU32(rdram, slot) == p1, "legacy free preserves *pointerSlot");
     }
+
+    void testHeapInitReinitDestroyAndNestedTeardown()
+    {
+        std::vector<uint8_t> rdram(kRamSize, 0u);
+        initGuestHeapControl(rdram, kMainSelf, kMainStart, kMainSize);
+        msae::HostHeapManager mgr(true, false, kRamSize);
+        const uint32_t slot = 0x001000A0u;
+
+        // Register primary heap via Heap::Heap (0x233B70) hook path.
+        mgr.notifyHeapInit(rdram.data(), kMainSelf, kMainStart, kMainSize);
+        require(mgr.hasHeap(kMainSelf), "primary heap registered by notifyHeapInit");
+        require(mgr.totalFreeBytes(rdram.data(), kMainSelf) == kMainSize,
+                "initial totalFreeBytes equals kMainSize");
+
+        // Create a sub-heap and a nested grandchild sub-heap inside it.
+        const uint32_t subBuf = mgr.alloc(rdram.data(), kMainSelf, 16u, 0x400000u, 0x13CFF8u, true);
+        const uint32_t subSelf = mgr.alloc(rdram.data(), kMainSelf, 16u, 0x60u, 0x13D048u, false);
+        require(subBuf != 0u && subSelf != 0u, "sub-heap backing alloc succeeds");
+        initGuestHeapControl(rdram, subSelf, subBuf, 0x3F0000u);
+        mgr.notifyHeapInit(rdram.data(), subSelf, subBuf, 0x3F0000u);
+
+        // Allocate blocks inside subSelf, then re-initialize subSelf at the EXACT SAME (self, start, size).
+        for (int i = 0; i < 256; ++i)
+        {
+            const uint32_t p = mgr.alloc(rdram.data(), subSelf, 16u, 0x1A0u, 0x2B8170u, false);
+            require(p != 0u, "sub-heap alloc before re-init succeeds");
+        }
+        require(mgr.totalFreeBytes(rdram.data(), subSelf) < 0x3F0000u, "sub-heap free bytes decreased");
+
+        mgr.notifyHeapInit(rdram.data(), subSelf, subBuf, 0x3F0000u);
+        require(mgr.totalFreeBytes(rdram.data(), subSelf) == 0x3F0000u,
+                "same-bounds notifyHeapInit must reset stale allocations without leaking");
+        require(mgr.verifyArenaInvariants(subSelf), "sub-heap invariants valid after same-bounds re-init");
+
+        // Allocate nested grandchild sub-heap inside subSelf.
+        const uint32_t grandBuf = mgr.alloc(rdram.data(), subSelf, 16u, 0x80000u, 0x13CFF8u, true);
+        const uint32_t grandSelf = mgr.alloc(rdram.data(), subSelf, 16u, 0x60u, 0x13D048u, false);
+        require(grandBuf != 0u && grandSelf != 0u, "grandchild sub-heap alloc succeeds");
+        initGuestHeapControl(rdram, grandSelf, grandBuf, 0x70000u);
+        mgr.notifyHeapInit(rdram.data(), grandSelf, grandBuf, 0x70000u);
+        require(mgr.alloc(rdram.data(), grandSelf, 16u, 0x1A0u, 0x2B8170u, false) != 0u,
+                "grandchild allocation succeeds");
+        require(mgr.heapCount() == 3u, "main + sub + grandchild active");
+
+        // Calling Heap::~Heap (0x233DD8) on subSelf tears down BOTH subSelf and nested grandSelf
+        // even before the backing buffer is freed on mainHeap.
+        mgr.notifyHeapDestroy(subSelf);
+        require(!mgr.hasHeap(subSelf), "notifyHeapDestroy removes subSelf");
+        require(!mgr.hasHeap(grandSelf), "notifyHeapDestroy cascades to nested grandchild arena");
+        require(mgr.heapCount() == 1u, "only main heap remains after notifyHeapDestroy");
+
+        // Free subSelf and subBuf back to mainHeap.
+        writeU32(rdram, slot, subBuf);
+        require(mgr.freeSlot(rdram.data(), kMainSelf, slot) == 1u, "free subBuf");
+        writeU32(rdram, slot, subSelf);
+        require(mgr.freeSlot(rdram.data(), kMainSelf, slot) == 1u, "free subSelf");
+        require(mgr.totalFreeBytes(rdram.data(), kMainSelf) == kMainSize,
+                "main heap fully coalesced after destroy + free");
+    }
+
+    void testResizeGetFreeZeroOnFreeGuardRangeAndBootProbeOom()
+    {
+        std::vector<uint8_t> rdram(kRamSize, 0u);
+        initGuestHeapControl(rdram, kMainSelf, kMainStart, kMainSize);
+        msae::HostHeapManager mgr(true, false, kRamSize);
+        const uint32_t slot = 0x001000C0u;
+
+        // Before primary init, totalFreeBytes reads guest bounds cleanly.
+        require(mgr.totalFreeBytes(rdram.data(), kMainSelf) == kMainSize,
+                "pre-init totalFreeBytes reads guest bounds");
+
+        // Allocate 0x1000 block, fill with 0xCC, then shrink via Heap::Resize (0x233660) to 0x205 -> rounds to 0x210.
+        const uint32_t blk = mgr.alloc(rdram.data(), kMainSelf, 16u, 0x1000u, 0x23F204u, false);
+        require(blk != 0u, "alloc for resize succeeds");
+        std::memset(rdram.data() + blk, 0xCC, 0x1000u);
+
+        const uint32_t freeBeforeResize = mgr.totalFreeBytes(rdram.data(), kMainSelf);
+        require(freeBeforeResize == kMainSize - 0x1000u, "free bytes reflect initial alloc");
+
+        const uint32_t ret = mgr.resize(rdram.data(), kMainSelf, blk, 0x205u);
+        require(ret == blk, "resize returns original pointer");
+        const uint32_t freeAfterResize = mgr.totalFreeBytes(rdram.data(), kMainSelf);
+        require(freeAfterResize == kMainSize - 0x210u,
+                "resize returns 16-byte-rounded unused tail (0xDF0 bytes) to freeBlocks");
+        // Kept prefix stays 0xCC; shrunk tail is zeroed.
+        require(rdram[blk + 0x20Fu] == 0xCCu, "kept prefix preserved on resize");
+        require(rdram[blk + 0x210u] == 0u && rdram[blk + 0xFFFu] == 0u, "shrunk tail zeroed on resize");
+
+        // Growing request is a no-op (matches guest Heap::Resize 0x233660).
+        require(mgr.resize(rdram.data(), kMainSelf, blk, 0x800u) == blk, "grow request returns ptr");
+        require(mgr.totalFreeBytes(rdram.data(), kMainSelf) == kMainSize - 0x210u,
+                "grow request does not alter arena free bytes");
+
+        // SubHeap flags & 2 (set at 0x13D080) zeroes freed blocks on 0x233880.
+        const uint32_t subBuf = mgr.alloc(rdram.data(), kMainSelf, 16u, 0x40000u, 0x13CFF8u, true);
+        const uint32_t subSelf = mgr.alloc(rdram.data(), kMainSelf, 16u, 0x60u, 0x13D048u, false);
+        initGuestHeapControl(rdram, subSelf, subBuf, 0x30000u);
+        writeU32(rdram, subSelf + 0x3Cu, 2u); // SubHeap zero-on-free flag
+        mgr.notifyHeapInit(rdram.data(), subSelf, subBuf, 0x30000u);
+
+        const uint32_t zblk = mgr.alloc(rdram.data(), subSelf, 16u, 0x100u, 0x2B8170u, false);
+        require(zblk != 0u, "sub-heap zero-on-free alloc succeeds");
+        std::memset(rdram.data() + zblk, 0xAA, 0x100u);
+        writeU32(rdram, slot, zblk);
+        require(mgr.freeSlot(rdram.data(), subSelf, slot) == 1u, "sub-heap free succeeds");
+        for (uint32_t i = 0u; i < 0x100u; ++i)
+        {
+            require(rdram[zblk + i] == 0u, "flags&2 must zero freed block bytes");
+        }
+
+        // Guard range [+0x08, +0x0C) prevents freeing pointers inside the guarded range.
+        const uint32_t gblk = mgr.alloc(rdram.data(), subSelf, 16u, 0x100u, 0x2B8170u, false);
+        require(gblk != 0u, "guarded alloc succeeds");
+        writeU32(rdram, subSelf + 0x08u, gblk);
+        writeU32(rdram, subSelf + 0x0Cu, gblk + 0x100u);
+        writeU32(rdram, slot, gblk);
+        require(mgr.freeSlot(rdram.data(), subSelf, slot) == 0u,
+                "pointer inside guest guard range [+0x08,+0x0C) must not be freed");
+        require(readU32(rdram, slot) == gblk, "guard-range rejection preserves *pointerSlot");
+        // Clear guard range and free normally.
+        writeU32(rdram, subSelf + 0x08u, 0u);
+        writeU32(rdram, subSelf + 0x0Cu, 0u);
+        require(mgr.freeSlot(rdram.data(), subSelf, slot) == 1u, "free succeeds once guard cleared");
+
+        // Benign boot probe OOM (size=0x1A3EF0, ra=0x113688) on a smaller sub-heap returns 0 cleanly.
+        const uint32_t oomBefore = mgr.oomCount();
+        const uint32_t probe = mgr.alloc(rdram.data(), subSelf, 16u, 0x1A3EF0u, 0x113688u, false);
+        require(probe == 0u, "benign boot probe OOM (0x1a3ef0, ra=0x113688) returns 0 cleanly");
+        require(mgr.oomCount() == oomBefore + 1u, "OOM counter increments cleanly on boot probe");
+        require(mgr.verifyArenaInvariants(subSelf), "subSelf invariants preserved after OOM");
+
+        // Cleanup all allocations and verify main heap coalesces back to 100%.
+        mgr.notifyHeapDestroy(subSelf);
+        for (uint32_t p : {blk, subBuf, subSelf})
+        {
+            writeU32(rdram, slot, p);
+            require(mgr.freeSlot(rdram.data(), kMainSelf, slot) == 1u, "cleanup free succeeds");
+        }
+        require(mgr.totalFreeBytes(rdram.data(), kMainSelf) == kMainSize,
+                "main heap 100% coalesced after resize/guard/probe tests");
+        require(mgr.verifyArenaInvariants(kMainSelf), "main heap invariants hold");
+    }
+
+    void test25RaceTransitionsWithFullLifecycleHooks()
+    {
+        std::vector<uint8_t> rdram(kRamSize, 0u);
+        initGuestHeapControl(rdram, kMainSelf, kMainStart, kMainSize);
+        msae::HostHeapManager mgr(true, false, kRamSize);
+        const uint32_t slot = 0x001000E0u;
+        mgr.notifyHeapInit(rdram.data(), kMainSelf, kMainStart, kMainSize);
+
+        for (int race = 0; race < 25; ++race)
+        {
+            const uint32_t bigBuf = mgr.alloc(rdram.data(), kMainSelf, 16u, 0xB00000u, 0x13CFF8u, true);
+            const uint32_t bigSelf = mgr.alloc(rdram.data(), kMainSelf, 16u, 0x60u, 0x13D048u, false);
+            require(bigBuf != 0u && bigSelf != 0u, "25-race sub-heap alloc must never OOM");
+            initGuestHeapControl(rdram, bigSelf, bigBuf, 0xAE0000u);
+            writeU32(rdram, bigSelf + 0x3Cu, 2u);
+            mgr.notifyHeapInit(rdram.data(), bigSelf, bigBuf, 0xAE0000u);
+
+            // Simulate heavy 0x1a0 object churn + occasional in-place shrink (0x233660)
+            for (int i = 0; i < 2000; ++i)
+            {
+                const uint32_t p = mgr.alloc(rdram.data(), bigSelf, 16u, 0x1A0u, 0x2B8170u, false);
+                require(p != 0u, "0x1a0 alloc inside sub-heap must never OOM across 25 races");
+                if ((i & 63) == 0)
+                {
+                    require(mgr.resize(rdram.data(), bigSelf, p, 0x80u) == p, "in-place shrink succeeds");
+                }
+            }
+            require(mgr.verifyArenaInvariants(bigSelf), "sub-heap invariants hold during race");
+
+            // Full SubHeap::~SubHeap sequence: Heap::~Heap (0x233DD8) -> free bigBuf -> free bigSelf
+            mgr.notifyHeapDestroy(bigSelf);
+            writeU32(rdram, slot, bigBuf);
+            require(mgr.freeSlot(rdram.data(), kMainSelf, slot) == 1u, "free bigBuf");
+            writeU32(rdram, slot, bigSelf);
+            require(mgr.freeSlot(rdram.data(), kMainSelf, slot) == 1u, "free bigSelf");
+            require(mgr.heapCount() == 1u, "no leaked sub-heaps after race teardown");
+        }
+
+        uint64_t totalFree = 0ull, totalLive = 0ull;
+        size_t freeBlocks = 0u, liveAllocs = 0u;
+        require(mgr.verifyArenaInvariants(kMainSelf, &totalFree, &totalLive, &freeBlocks, &liveAllocs),
+                "main heap invariants after 25 races");
+        require(totalFree == kMainSize && totalLive == 0ull && freeBlocks == 1u && liveAllocs == 0u,
+                "zero byte leak across 25 full race lifecycles");
+    }
 }
 
 int main()
@@ -428,7 +616,10 @@ int main()
     test120kRandomizedStress();
     testConcurrentMultiThreadStress();
     testKillSwitchLegacyMode();
-    std::cout << "[host_heap_test] ALL TESTS PASSED (first-fit, fromEnd, sub-heaps x20 races, 120k stress, 8-thread concurrency, kill-switch)"
+    testHeapInitReinitDestroyAndNestedTeardown();
+    testResizeGetFreeZeroOnFreeGuardRangeAndBootProbeOom();
+    test25RaceTransitionsWithFullLifecycleHooks();
+    std::cout << "[host_heap_test] ALL TESTS PASSED (first-fit, fromEnd, sub-heaps x25 races, resize/getFree/zeroOnFree/guard/bootProbeOOM, 120k stress, 8-thread concurrency, kill-switch)"
               << std::endl;
     return 0;
 }

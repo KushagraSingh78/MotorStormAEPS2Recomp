@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -195,17 +196,29 @@ namespace msae::decomp::buckets
         // 0x23E988: Render-bucket dispatch loop (environment, fog override, batch submission).
         void hook23E988(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            if (shouldFallbackToGuestOnCrossThreadNest(runtime) && g_orig23E988)
+            {
+                g_orig23E988(rdram, ctx, runtime);
+                return;
+            }
+
             const uint32_t bucket = getRegU32(ctx, 4);
-            if (readU32(rdram, bucket + 0x14u) == 0u)
+            if (bucket == 0u || readU32(rdram, bucket + 0x14u) == 0u)
             {
                 finishHookReturn(ctx);
                 return;
             }
 
+            // Keep loop index on guest stack inside our own frame so 0x23EB88 can advance it in place.
+            const uint32_t savedSp = getRegU32(ctx, 29);
+            const uint32_t frameBase = savedSp - 0x20u;
+            const uint32_t idxAddr = frameBase + 0x10u;
+
             const uint32_t defaultEnv = readU32(rdram, 0x32C2E0u);
             if (defaultEnv != 0u)
             {
                 R5900Context sub = *ctx;
+                setRegU32(&sub, 29, frameBase);
                 setRegU32(&sub, 4, defaultEnv);
                 callGuestAddress(0x24DA18u, rdram, &sub, runtime);
             }
@@ -215,15 +228,17 @@ namespace msae::decomp::buckets
             int32_t envChanges = 0;
             uint32_t fogOverridden = 0u;
 
-            // Keep loop index on guest stack so 0x23EB88 can advance it in place.
-            const uint32_t savedSp = getRegU32(ctx, 29);
-            const uint32_t idxAddr = savedSp - 0x10u;
             writeU32(rdram, idxAddr, 0u);
 
             while (readU32(rdram, idxAddr) < readU32(rdram, bucket + 0x14u))
             {
+                if (runtime && runtime->isStopRequested())
+                    break;
+
                 const uint32_t curIdx = readU32(rdram, idxAddr);
                 const uint32_t items = readU32(rdram, bucket + 0x08u);
+                if (items == 0u)
+                    break;
                 const uint32_t item = readU32(rdram, items + (curIdx << 2));
                 const uint16_t flags = readU16(rdram, item + 0x4Cu);
                 const uint32_t env = readU32(rdram, item + 0x58u);
@@ -232,7 +247,7 @@ namespace msae::decomp::buckets
                 if (env != 0u && env != curEnv)
                 {
                     R5900Context sub = *ctx;
-                    setRegU32(&sub, 29, idxAddr);
+                    setRegU32(&sub, 29, frameBase);
                     setRegU32(&sub, 4, env);
                     callGuestAddress(0x24DA18u, rdram, &sub, runtime);
                     curEnv = env;
@@ -244,7 +259,7 @@ namespace msae::decomp::buckets
                 if (fogByte < 0xFFu)
                 {
                     R5900Context sub = *ctx;
-                    setRegU32(&sub, 29, idxAddr);
+                    setRegU32(&sub, 29, frameBase);
                     setRegU32(&sub, 4, gsCtx);
                     setRegU32(&sub, 5, 1u);
                     setRegU32(&sub, 6, fogByte);
@@ -254,7 +269,7 @@ namespace msae::decomp::buckets
                 else if (fogOverridden != 0u)
                 {
                     R5900Context sub = *ctx;
-                    setRegU32(&sub, 29, idxAddr);
+                    setRegU32(&sub, 29, frameBase);
                     setRegU32(&sub, 4, gsCtx);
                     setRegU32(&sub, 5, 0u);
                     setRegU32(&sub, 6, 0xFFu);
@@ -270,7 +285,7 @@ namespace msae::decomp::buckets
                     if (itemMat != 0u)
                     {
                         R5900Context sub = *ctx;
-                        setRegU32(&sub, 29, idxAddr);
+                        setRegU32(&sub, 29, frameBase);
                         setRegU32(&sub, 4, itemMat);
                         setRegU32(&sub, 5, 1u);
                         callGuestAddress(0x24E2F8u, rdram, &sub, runtime);
@@ -278,7 +293,7 @@ namespace msae::decomp::buckets
                     else
                     {
                         R5900Context sub = *ctx;
-                        setRegU32(&sub, 29, idxAddr);
+                        setRegU32(&sub, 29, frameBase);
                         setRegU32(&sub, 4, 1u);
                         setRegU32(&sub, 5, 0u);
                         setRegU32(&sub, 6, 0u);
@@ -291,7 +306,7 @@ namespace msae::decomp::buckets
 
                     {
                         R5900Context sub = *ctx;
-                        setRegU32(&sub, 29, idxAddr);
+                        setRegU32(&sub, 29, frameBase);
                         setRegU32(&sub, 4, bucket);
                         setRegU32(&sub, 5, idxAddr);
                         setRegU32(&sub, 6, readU32(rdram, bucket + 0x14u));
@@ -304,7 +319,7 @@ namespace msae::decomp::buckets
                 else
                 {
                     R5900Context sub = *ctx;
-                    setRegU32(&sub, 29, idxAddr);
+                    setRegU32(&sub, 29, frameBase);
                     setRegU32(&sub, 4, bucket);
                     setRegU32(&sub, 5, idxAddr);
                     setRegU32(&sub, 6, readU32(rdram, bucket + 0x14u));
@@ -317,6 +332,7 @@ namespace msae::decomp::buckets
             if (fogOverridden != 0u)
             {
                 R5900Context sub = *ctx;
+                setRegU32(&sub, 29, frameBase);
                 setRegU32(&sub, 4, gsCtx);
                 setRegU32(&sub, 5, 0u);
                 setRegU32(&sub, 6, 0xFFu);
@@ -325,6 +341,7 @@ namespace msae::decomp::buckets
             if (envChanges > 0 && defaultEnv != 0u)
             {
                 R5900Context sub = *ctx;
+                setRegU32(&sub, 29, frameBase);
                 setRegU32(&sub, 4, defaultEnv);
                 callGuestAddress(0x24DA18u, rdram, &sub, runtime);
             }
@@ -397,12 +414,10 @@ namespace msae::decomp::buckets
             writeU64(rdram, tex0Addr, tex0);
 
             // Check 64-bit state word at gsCtx+0x458 for override mask (0x8100ULL << 42).
-            constexpr uint64_t kOverrideMask = 0x8100ull << 42;
-            if ((readU64(rdram, gsCtx + 0x458u) & kOverrideMask) == kOverrideMask)
+            const uint64_t overriddenTex0 = applyGsTex0Override(tex0, readU64(rdram, gsCtx + 0x458u));
+            if (overriddenTex0 != tex0)
             {
-                constexpr uint64_t kClearMask = (static_cast<uint64_t>(0x9FFFFFFFu) << 6) | 0x3Full;
-                constexpr uint64_t kSetBits = 0xC000ull << 21;
-                tex0 = (tex0 & kClearMask) | kSetBits;
+                tex0 = overriddenTex0;
                 writeU64(rdram, tex0Addr, tex0);
             }
             writeU32(rdram, gsCtx + 0x458u, readU32(rdram, gsCtx + 0x458u) | (0x100u << (slot & 31u)));
@@ -417,7 +432,8 @@ namespace msae::decomp::buckets
             if (readU32(rdram, 0x32C7E0u) != 0u)
             {
                 const uint32_t hdr = readU32(rdram, texSlot + 0x14u);
-                const uint64_t mxl = static_cast<uint64_t>(static_cast<uint32_t>(readU8(rdram, hdr + 0x2Au)) - 1u);
+                const uint64_t mxl = static_cast<uint64_t>(
+                    static_cast<int64_t>(static_cast<int32_t>(readU8(rdram, hdr + 0x2Au)) - 1));
                 tex1 |= (mxl << 2);
             }
             if (readU64(rdram, tex1Addr) != tex1)
@@ -652,7 +668,13 @@ namespace msae::decomp::buckets
         void run289FF0Body(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime,
                            uint32_t vramRing, uint32_t texSlot)
         {
+            if (vramRing == 0u || texSlot == 0u)
+                return;
+
             const uint32_t dmaObj = readU32(rdram, vramRing + 0x24u);
+            if (dmaObj == 0u)
+                return;
+
             const uint32_t dmaCur = readU32(rdram, dmaObj + 0x14u);
             const uint32_t dmaBase = readU32(rdram, dmaObj + 0x04u);
             const uint32_t dmaCap = readU32(rdram, dmaObj + 0x1Cu);
@@ -663,15 +685,19 @@ namespace msae::decomp::buckets
             if (avail < 0x400u)
                 return;
 
-            uint32_t dst = dmaCur | 0x20000000u; // uncached alias (masked on RDRAM access)
             const uint32_t texHdr = readU32(rdram, texSlot + 0x14u);
+            if (texHdr == 0u)
+                return;
+
+            uint32_t dst = dmaCur | 0x20000000u; // uncached alias (masked on RDRAM access)
+            const uint32_t frameSp = getRegU32(ctx, 29) - 0x40u;
 
             auto emitPatchedPacket = [&](uint32_t srcAddr, uint32_t dbp)
             {
                 std::memcpy(rdram + (dst & kRdramMask), rdram + (srcAddr & kRdramMask), 128u);
                 const uint64_t q2Lo = readU64(rdram, dst + 32u);
                 const uint64_t patched = (q2Lo & ~0x0000FFFF00000000ull) |
-                                         (static_cast<uint64_t>(dbp & 0xFFFFu) << 32);
+                                         (static_cast<uint64_t>(dbp) << 32);
                 writeU64(rdram, dst + 32u, patched);
                 writeU32(rdram, vramRing + 0x18u, dst + 0x70u);
                 writeU32(rdram, vramRing + 0x1Cu, dst + 0x60u);
@@ -696,10 +722,12 @@ namespace msae::decomp::buckets
 
             // Mip-level upload packets (0 .. mipUploadCount - 1)
             const uint32_t texHdr2 = readU32(rdram, texSlot + 0x14u);
-            const uint32_t mipCount = readU8(rdram, texHdr2 + 0x2Bu);
+            const uint32_t mipCount = (texHdr2 != 0u) ? static_cast<uint32_t>(readU8(rdram, texHdr2 + 0x2Bu)) : 0u;
             for (uint32_t m = 0u; m < mipCount; ++m)
             {
                 const uint32_t hdr = readU32(rdram, texSlot + 0x14u);
+                if (hdr == 0u)
+                    break;
                 const uint32_t src = readU32(rdram, hdr + 0x14u) + (m << 7);
                 const uint32_t pageOff = readU8(rdram, hdr + 0x2Fu + m);
                 const uint32_t dbp = (static_cast<uint32_t>(readU16(rdram, texSlot + 0x20u)) + pageOff) << 5;
@@ -713,6 +741,7 @@ namespace msae::decomp::buckets
             uint32_t commitOk = 0u;
             {
                 R5900Context sub = *ctx;
+                setRegU32(&sub, 29, frameSp);
                 setRegU32(&sub, 4, curDmaObj);
                 setRegU32(&sub, 5, 1u);
                 setRegU32(&sub, 6, writtenBytes);
@@ -723,6 +752,7 @@ namespace msae::decomp::buckets
             if (commitOk == 0u)
             {
                 R5900Context sub = *ctx;
+                setRegU32(&sub, 29, frameSp);
                 setRegU32(&sub, 4, 0x003238D8u);
                 callGuestAddress(0x2A4AE0u, rdram, &sub, runtime);
                 writeU32(rdram, readU32(rdram, vramRing + 0x24u) + 0x2Cu, 0u);
@@ -736,10 +766,12 @@ namespace msae::decomp::buckets
             if (cap < (newCur - base))
             {
                 R5900Context sub = *ctx;
+                setRegU32(&sub, 29, frameSp);
                 setRegU32(&sub, 4, 0x00323940u);
                 callGuestAddress(0x2A4AE0u, rdram, &sub, runtime);
 
                 R5900Context sub2 = *ctx;
+                setRegU32(&sub2, 29, frameSp);
                 setRegU32(&sub2, 4, 0x00323960u);
                 setRegU32(&sub2, 5, readU32(rdram, curDmaObj + 0x14u) - readU32(rdram, curDmaObj + 0x04u));
                 setRegU32(&sub2, 6, readU32(rdram, curDmaObj + 0x1Cu));
@@ -751,8 +783,22 @@ namespace msae::decomp::buckets
         // 0x289E88: GS VRAM ring texture uploader & epoch manager.
         void hook289E88(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            if (shouldFallbackToGuestOnCrossThreadNest(runtime) && g_orig289E88)
+            {
+                g_orig289E88(rdram, ctx, runtime);
+                return;
+            }
+
             const uint32_t vramRing = getRegU32(ctx, 4);
             const uint32_t mat = getRegU32(ctx, 5);
+            if (vramRing == 0u || mat == 0u)
+            {
+                setReturnU32(ctx, 0u);
+                finishHookReturn(ctx);
+                return;
+            }
+
+            const uint32_t frameSp = getRegU32(ctx, 29) - 0x30u;
             uint32_t flushed = 0u;
             uint32_t neededPages = 0u;
 
@@ -764,6 +810,8 @@ namespace msae::decomp::buckets
                 if (readU16(rdram, tex + 0x22u) == readU16(rdram, vramRing + 0x20u))
                     continue;
                 const uint32_t hdr = readU32(rdram, tex + 0x14u);
+                if (hdr == 0u)
+                    continue;
                 if ((readU16(rdram, hdr + 0x26u) & 0x100u) != 0u)
                 {
                     neededPages += readU8(rdram, hdr + 0x2Cu);
@@ -777,6 +825,7 @@ namespace msae::decomp::buckets
             if ((ringBase + ringSize - ringCursor) < neededPages)
             {
                 R5900Context sub = *ctx;
+                setRegU32(&sub, 29, frameSp);
                 setRegU32(&sub, 4, vramRing);
                 callGuestAddress(0x28A288u, rdram, &sub, runtime);
                 flushed = 1u;
@@ -790,14 +839,18 @@ namespace msae::decomp::buckets
                 if (readU16(rdram, tex + 0x22u) == readU16(rdram, vramRing + 0x20u))
                     continue;
                 const uint32_t hdr = readU32(rdram, tex + 0x14u);
+                if (hdr == 0u)
+                    continue;
                 if ((readU16(rdram, hdr + 0x26u) & 0x100u) != 0u)
                 {
                     writeU16(rdram, tex + 0x22u, readU16(rdram, vramRing + 0x20u));
                     writeU16(rdram, tex + 0x20u, readU16(rdram, vramRing + 0x0Cu));
-                    run289FF0Body(rdram, ctx, runtime, vramRing, tex);
+                    R5900Context sub = *ctx;
+                    setRegU32(&sub, 29, frameSp);
+                    run289FF0Body(rdram, &sub, runtime, vramRing, tex);
 
                     const uint32_t hdrAfter = readU32(rdram, tex + 0x14u);
-                    const uint32_t pages = ((readU16(rdram, hdrAfter + 0x26u) & 0x100u) != 0u)
+                    const uint32_t pages = (hdrAfter != 0u && (readU16(rdram, hdrAfter + 0x26u) & 0x100u) != 0u)
                                                ? static_cast<uint32_t>(readU8(rdram, hdrAfter + 0x2Cu))
                                                : 0u;
                     writeU32(rdram, vramRing + 0x0Cu, readU32(rdram, vramRing + 0x0Cu) + pages);
@@ -810,9 +863,16 @@ namespace msae::decomp::buckets
 
         void hook289FF0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            if (shouldFallbackToGuestOnCrossThreadNest(runtime) && g_orig289FF0)
+            {
+                g_orig289FF0(rdram, ctx, runtime);
+                return;
+            }
+
             run289FF0Body(rdram, ctx, runtime, getRegU32(ctx, 4), getRegU32(ctx, 5));
             finishHookReturn(ctx);
         }
+
         template <typename KeyT, typename Cmp>
         void sortBucketImpl(uint32_t *items, const KeyT *keys, uint32_t count, Cmp cmp)
         {
@@ -829,6 +889,15 @@ namespace msae::decomp::buckets
             for (uint32_t i = 0u; i < count; ++i)
                 entries[i] = SortEntry{items[i], keys[i], i};
             std::sort(entries.begin(), entries.end(), [&](const SortEntry &a, const SortEntry &b) {
+                if constexpr (std::is_floating_point_v<KeyT>)
+                {
+                    const bool aNan = std::isnan(a.key);
+                    const bool bNan = std::isnan(b.key);
+                    if (aNan != bNan)
+                        return !aNan; // Place finite keys before NaN for strict weak ordering.
+                    if (aNan && bNan)
+                        return a.origIdx < b.origIdx;
+                }
                 if (a.key != b.key)
                     return cmp(a.key, b.key);
                 return a.origIdx < b.origIdx;
@@ -896,6 +965,21 @@ namespace msae::decomp::buckets
         return val;
     }
 
+    uint64_t applyGsTex0Override(uint64_t tex0, uint64_t gsState458)
+    {
+        // Matches 0x2819E4..0x281A1C:
+        //   lui v0, 0x9fff (sign-extended to 0xFFFFFFFF9FFF0000); ori 0xffff; dsll 6; ori 0x3f
+        //   -> 0xFFFFFFE7FFFFFFFF (clears only TFX bits [36:35], preserving CBP/CPSM/CSM/CSA/CLD).
+        constexpr uint64_t kOverrideMask = 0x8100ull << 42;
+        if ((gsState458 & kOverrideMask) == kOverrideMask)
+        {
+            constexpr uint64_t kClearMask = 0xFFFFFFE7FFFFFFFFull;
+            constexpr uint64_t kSetBits = 0xC000ull << 21; // bits [36:35] = 3
+            return (tex0 & kClearMask) | kSetBits;
+        }
+        return tex0;
+    }
+
     uint32_t encodeVif1UnpackHeader(uint32_t qwordCount, uint32_t vuDestAddr)
     {
         return 0x6C000000u | ((qwordCount & 0xFFu) << 16) | (vuDestAddr & 0x3FFu);
@@ -907,36 +991,50 @@ namespace msae::decomp::buckets
             return;
 
         const bool fullBuckets = moduleToggleEnabled("MSAE_DECOMP_BUCKETS", false);
+        const bool sortEnabled = subToggleEnabled("MSAE_DECOMP_BUCKETS_SORT", true);
+        const bool dispatchEnabled = subToggleEnabled("MSAE_DECOMP_BUCKETS_DISPATCH", fullBuckets);
+        const bool matEnabled = subToggleEnabled("MSAE_DECOMP_BUCKETS_MAT", fullBuckets);
+        const bool vramEnabled = subToggleEnabled("MSAE_DECOMP_BUCKETS_VRAM", fullBuckets);
 
-        g_orig23E6E0 = runtime.lookupFunction(0x23E6E0u);
-        g_orig23E710 = runtime.lookupFunction(0x23E710u);
-        g_orig23E870 = runtime.lookupFunction(0x23E870u);
+        if (sortEnabled)
+        {
+            g_orig23E6E0 = runtime.hasFunction(0x23E6E0u) ? runtime.lookupFunction(0x23E6E0u) : nullptr;
+            g_orig23E710 = runtime.hasFunction(0x23E710u) ? runtime.lookupFunction(0x23E710u) : nullptr;
+            g_orig23E870 = runtime.hasFunction(0x23E870u) ? runtime.lookupFunction(0x23E870u) : nullptr;
 
-        if (g_orig23E6E0)
-            runtime.replaceFunction(0x23E6E0u, hook23E6E0);
-        if (g_orig23E710)
-            runtime.replaceFunction(0x23E710u, hook23E710);
-        if (g_orig23E870)
-            runtime.replaceFunction(0x23E870u, hook23E870);
+            if (g_orig23E6E0)
+                runtime.replaceFunction(0x23E6E0u, hook23E6E0);
+            if (g_orig23E710)
+                runtime.replaceFunction(0x23E710u, hook23E710);
+            if (g_orig23E870)
+                runtime.replaceFunction(0x23E870u, hook23E870);
+        }
 
-        if (!fullBuckets)
-            return;
+        if (dispatchEnabled)
+        {
+            g_orig23E988 = runtime.hasFunction(0x23E988u) ? runtime.lookupFunction(0x23E988u) : nullptr;
+            if (g_orig23E988)
+                runtime.replaceFunction(0x23E988u, hook23E988);
+        }
 
-        g_orig23E988 = runtime.lookupFunction(0x23E988u);
-        g_orig281830 = runtime.lookupFunction(0x281830u);
-        g_orig282168 = runtime.lookupFunction(0x282168u);
-        g_orig289E88 = runtime.lookupFunction(0x289E88u);
-        g_orig289FF0 = runtime.lookupFunction(0x289FF0u);
+        if (matEnabled)
+        {
+            g_orig281830 = runtime.hasFunction(0x281830u) ? runtime.lookupFunction(0x281830u) : nullptr;
+            g_orig282168 = runtime.hasFunction(0x282168u) ? runtime.lookupFunction(0x282168u) : nullptr;
+            if (g_orig281830)
+                runtime.replaceFunction(0x281830u, hook281830);
+            if (g_orig282168)
+                runtime.replaceFunction(0x282168u, hook282168);
+        }
 
-        if (g_orig23E988)
-            runtime.replaceFunction(0x23E988u, hook23E988);
-        if (g_orig281830)
-            runtime.replaceFunction(0x281830u, hook281830);
-        if (g_orig282168)
-            runtime.replaceFunction(0x282168u, hook282168);
-        if (g_orig289E88)
-            runtime.replaceFunction(0x289E88u, hook289E88);
-        if (g_orig289FF0)
-            runtime.replaceFunction(0x289FF0u, hook289FF0);
+        if (vramEnabled)
+        {
+            g_orig289E88 = runtime.hasFunction(0x289E88u) ? runtime.lookupFunction(0x289E88u) : nullptr;
+            g_orig289FF0 = runtime.hasFunction(0x289FF0u) ? runtime.lookupFunction(0x289FF0u) : nullptr;
+            if (g_orig289E88)
+                runtime.replaceFunction(0x289E88u, hook289E88);
+            if (g_orig289FF0)
+                runtime.replaceFunction(0x289FF0u, hook289FF0);
+        }
     }
 } // namespace msae::decomp::buckets

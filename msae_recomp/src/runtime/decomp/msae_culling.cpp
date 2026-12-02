@@ -18,7 +18,7 @@ namespace msae::decomp::culling
         PS2Runtime::RecompiledFunction g_orig26C480 = nullptr;
         PS2Runtime::RecompiledFunction g_orig202E08 = nullptr;
 
-        inline void mat4MulVec4(const float m[16], const float v[4], float out[4])
+        [[maybe_unused]] inline void mat4MulVec4(const float m[16], const float v[4], float out[4])
         {
 #if defined(_M_X64) || defined(__SSE__)
             const __m128 c0 = _mm_loadu_ps(m + 0);

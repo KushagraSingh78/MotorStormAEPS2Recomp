@@ -15,6 +15,7 @@
 
 #include "app_info.h"
 #include "host_heap.h"
+#include "decomp/msae_decomp_common.h"
 #include "decomp/msae_decomp_init.h"
 
 #include "ps2_runtime.h"
@@ -436,6 +437,61 @@ namespace
             getRegU32(ctx, 4),
             getRegU32(ctx, 5));
         setReturnU32(ctx, freed);
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    PS2Runtime::RecompiledFunction g_originalHeapCtor = nullptr;
+    PS2Runtime::RecompiledFunction g_originalHeapDtor = nullptr;
+
+    void hostHeapResize(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)runtime;
+        const uint32_t ptr = hostHeapManager().resize(
+            rdram,
+            getRegU32(ctx, 4),
+            getRegU32(ctx, 5),
+            getRegU32(ctx, 6));
+        setReturnU32(ctx, ptr);
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    void hostHeapGetFree(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)runtime;
+        const uint32_t freeBytes = hostHeapManager().totalFreeBytes(
+            rdram,
+            getRegU32(ctx, 4));
+        setReturnU32(ctx, freeBytes);
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    void hostHeapCtor(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t self = getRegU32(ctx, 4);
+        const uint32_t regionStart = getRegU32(ctx, 5);
+        const uint32_t regionSize = getRegU32(ctx, 6);
+        if (msae::decomp::shouldFallbackToGuestOnCrossThreadNest(runtime) && g_originalHeapCtor)
+        {
+            hostHeapManager().notifyHeapInit(rdram, self, regionStart, regionSize);
+            g_originalHeapCtor(rdram, ctx, runtime);
+            return;
+        }
+        if (g_originalHeapCtor)
+        {
+            msae::decomp::callGuestFunction(g_originalHeapCtor, 0x233B70u, rdram, ctx, runtime);
+        }
+        hostHeapManager().notifyHeapInit(rdram, self, regionStart, regionSize);
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    void hostHeapDtor(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        hostHeapManager().notifyHeapDestroy(getRegU32(ctx, 4));
+        if (g_originalHeapDtor)
+        {
+            g_originalHeapDtor(rdram, ctx, runtime);
+            return;
+        }
         ctx->pc = getRegU32(ctx, 31);
     }
 
@@ -2041,6 +2097,21 @@ int main(int argc, char *argv[])
         runtime.replaceFunction(0x233010u, hostHeapAlloc);
         runtime.replaceFunction(0x233348u, hostHeapAllocFromEnd);
         runtime.replaceFunction(0x233880u, hostHeapFree);
+        if (hostHeapFixEnabled())
+        {
+            runtime.replaceFunction(0x233660u, hostHeapResize);
+            runtime.replaceFunction(0x233AE0u, hostHeapGetFree);
+            g_originalHeapCtor = runtime.hasFunction(0x233B70u) ? runtime.lookupFunction(0x233B70u) : nullptr;
+            if (g_originalHeapCtor)
+            {
+                runtime.replaceFunction(0x233B70u, hostHeapCtor);
+            }
+            g_originalHeapDtor = runtime.hasFunction(0x233DD8u) ? runtime.lookupFunction(0x233DD8u) : nullptr;
+            if (g_originalHeapDtor)
+            {
+                runtime.replaceFunction(0x233DD8u, hostHeapDtor);
+            }
+        }
         runtime.replaceFunction(0x2A7870u, hostSifFreeIopHeap);
         runtime.replaceFunction(0x2A78E8u, hostSifFreeIopHeap);
         runtime.replaceFunction(0x241EA8u, boundedStreamWaitCheck);
