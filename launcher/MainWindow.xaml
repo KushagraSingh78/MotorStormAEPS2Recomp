@@ -849,7 +849,7 @@
                                                 <CheckBox x:Name="TextureReplacementsToggle"
                                                           Grid.Column="1"
                                                           Content="Enable Replacements"
-                                                          Style="{StaticResource ArcticCheckBoxStyle}"
+                                                          Style="{StaticResource ArcticToggleSwitchStyle}"
                                                           Margin="0,0,10,0"
                                                           VerticalAlignment="Center"
                                                           Checked="SettingControl_Changed"
