@@ -259,6 +259,76 @@
         </Setter>
     </Style>
 
+    <!-- Compact Update Bar Buttons & Checkbox -->
+    <Style x:Key="CompactFrostButtonStyle" TargetType="Button" BasedOn="{StaticResource FrostButtonStyle}">
+        <Setter Property="FontSize" Value="11.5" />
+        <Setter Property="Padding" Value="10,4" />
+    </Style>
+
+    <Style x:Key="CompactAmberButtonStyle" TargetType="Button" BasedOn="{StaticResource PrimaryCtaButtonStyle}">
+        <Setter Property="FontFamily" Value="{StaticResource BodyFont}" />
+        <Setter Property="FontSize" Value="11.5" />
+        <Setter Property="FontWeight" Value="Bold" />
+        <Setter Property="Padding" Value="11,4" />
+    </Style>
+
+    <Style x:Key="CompactDangerButtonStyle" TargetType="Button" BasedOn="{StaticResource DangerCtaButtonStyle}">
+        <Setter Property="FontFamily" Value="{StaticResource BodyFont}" />
+        <Setter Property="FontSize" Value="11.5" />
+        <Setter Property="FontWeight" Value="Bold" />
+        <Setter Property="Padding" Value="10,4" />
+    </Style>
+
+    <Style x:Key="CompactCheckBoxStyle" TargetType="CheckBox">
+        <Setter Property="Foreground" Value="{StaticResource MutedIceBrush}" />
+        <Setter Property="FontFamily" Value="{StaticResource BodyFont}" />
+        <Setter Property="FontSize" Value="11.5" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="CheckBox">
+                    <StackPanel Orientation="Horizontal" Background="Transparent">
+                        <Border x:Name="Box"
+                                Width="14"
+                                Height="14"
+                                CornerRadius="3"
+                                Background="#800E1828"
+                                BorderBrush="{StaticResource FrostBorderBrush}"
+                                BorderThickness="1"
+                                VerticalAlignment="Center"
+                                Margin="0,0,5,0">
+                            <TextBlock x:Name="CheckMark"
+                                       Text="✓"
+                                       FontSize="10"
+                                       FontWeight="Bold"
+                                       Foreground="{StaticResource IceWhiteBrush}"
+                                       HorizontalAlignment="Center"
+                                       VerticalAlignment="Center"
+                                       Visibility="Collapsed" />
+                        </Border>
+                        <ContentPresenter VerticalAlignment="Center" />
+                    </StackPanel>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Box" Property="Background" Value="#3338BDF8" />
+                            <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource IceCyanBrush}" />
+                            <Setter TargetName="CheckMark" Property="Visibility" Value="Visible" />
+                            <Setter Property="Foreground" Value="{StaticResource IceWhiteBrush}" />
+                        </Trigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource IceLightBrush}" />
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.45" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <!-- Segmented Option Pill (RadioButton) -->
     <Style x:Key="SegmentedRadioButtonStyle" TargetType="RadioButton">
         <Setter Property="Background" Value="#660E1828" />

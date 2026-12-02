@@ -200,6 +200,7 @@
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock x:Name="SetupStatusText"
                                                Grid.Column="0"
@@ -208,8 +209,17 @@
                                                FontWeight="SemiBold"
                                                Foreground="{StaticResource IceWhiteBrush}"
                                                TextTrimming="CharacterEllipsis" />
-                                    <TextBlock x:Name="SetupPercentText"
+                                    <TextBlock x:Name="SetupElapsedText"
                                                Grid.Column="1"
+                                               Text=""
+                                               FontFamily="{StaticResource MonoFont}"
+                                               FontSize="11.5"
+                                               Foreground="{StaticResource MutedIceBrush}"
+                                               Margin="10,0,0,0"
+                                               VerticalAlignment="Center"
+                                               Visibility="Collapsed" />
+                                    <TextBlock x:Name="SetupPercentText"
+                                               Grid.Column="2"
                                                Text="0%"
                                                FontFamily="{StaticResource HeadingFont}"
                                                FontSize="14"
@@ -266,12 +276,13 @@
                         <Grid x:Name="PlayView" Visibility="Collapsed">
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                                 <RowDefinition Height="*" />
                                 <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
 
                             <!-- Play Header & Active Summary -->
-                            <Grid Grid.Row="0" Margin="0,0,0,14">
+                            <Grid Grid.Row="0" Margin="0,0,0,10">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
@@ -306,8 +317,109 @@
                                 </Border>
                             </Grid>
 
+                            <!-- Compact Auto-Updater Status Bar -->
+                            <Border x:Name="UpdateStatusCard"
+                                    Grid.Row="1"
+                                    Background="{StaticResource GlassPanelBrush}"
+                                    BorderBrush="#337DD3FC"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="12,9"
+                                    Margin="0,0,0,10">
+                                <StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <Ellipse x:Name="UpdateStatusDot"
+                                                 Grid.Column="0"
+                                                 Width="8"
+                                                 Height="8"
+                                                 Fill="{StaticResource IceCyanBrush}"
+                                                 VerticalAlignment="Center"
+                                                 Margin="0,0,8,0" />
+
+                                        <TextBlock x:Name="UpdateStatusText"
+                                                   Grid.Column="1"
+                                                   Text="Ready to check for updates"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{StaticResource IceWhiteBrush}"
+                                                   VerticalAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis" />
+
+                                        <TextBlock x:Name="UpdateElapsedText"
+                                                   Grid.Column="2"
+                                                   Text=""
+                                                   FontFamily="{StaticResource MonoFont}"
+                                                   FontSize="11.5"
+                                                   Foreground="{StaticResource IceLightBrush}"
+                                                   VerticalAlignment="Center"
+                                                   Margin="8,0,8,0"
+                                                   Visibility="Collapsed" />
+
+                                        <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <CheckBox x:Name="AutoUpdateToggle"
+                                                      Content="Auto"
+                                                      Style="{StaticResource CompactCheckBoxStyle}"
+                                                      ToolTip="Automatically pull and rebuild updates on startup"
+                                                      Margin="0,0,8,0"
+                                                      Checked="SettingControl_Changed"
+                                                      Unchecked="SettingControl_Changed" />
+                                            <Button x:Name="CheckUpdatesButton"
+                                                    Content="Check for Updates"
+                                                    Style="{StaticResource CompactFrostButtonStyle}"
+                                                    Click="CheckUpdatesButton_Click" />
+                                            <Button x:Name="UpdateNowButton"
+                                                    Content="Update Now"
+                                                    Style="{StaticResource CompactAmberButtonStyle}"
+                                                    Margin="6,0,0,0"
+                                                    Visibility="Collapsed"
+                                                    Click="UpdateNowButton_Click" />
+                                            <Button x:Name="CancelUpdateButton"
+                                                    Content="Cancel"
+                                                    Style="{StaticResource CompactDangerButtonStyle}"
+                                                    Margin="6,0,0,0"
+                                                    Visibility="Collapsed"
+                                                    Click="CancelUpdateButton_Click" />
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <TextBlock x:Name="UpdateDetailText"
+                                               Text=""
+                                               FontSize="11"
+                                               Foreground="{StaticResource MutedIceBrush}"
+                                               TextWrapping="Wrap"
+                                               Margin="16,4,0,0"
+                                               Visibility="Collapsed" />
+
+                                    <ProgressBar x:Name="UpdateProgressBar"
+                                                 Height="6"
+                                                 Minimum="0"
+                                                 Maximum="100"
+                                                 Value="0"
+                                                 Margin="0,7,0,0"
+                                                 Style="{StaticResource ArcticProgressBarStyle}"
+                                                 Visibility="Collapsed" />
+
+                                    <Expander x:Name="UpdateLogExpander"
+                                              Header="Build Output Log"
+                                              Style="{StaticResource ArcticLogExpanderStyle}"
+                                              IsExpanded="False"
+                                              Margin="0,7,0,0">
+                                        <TextBox x:Name="UpdateLogBox"
+                                                 Height="125"
+                                                 Style="{StaticResource ArcticLogTextBoxStyle}" />
+                                    </Expander>
+                                </StackPanel>
+                            </Border>
+
                             <!-- Settings Panel -->
-                            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,4,0">
+                            <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" Padding="0,0,4,0">
                                 <StackPanel>
                                     <!-- Graphics & Display Card -->
                                     <Border Background="{StaticResource GlassPanelBrush}"
@@ -471,7 +583,7 @@
                             </ScrollViewer>
 
                             <!-- Play Action Footer -->
-                            <Grid Grid.Row="2" Margin="0,14,0,0">
+                            <Grid Grid.Row="3" Margin="0,14,0,0">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="Auto" />

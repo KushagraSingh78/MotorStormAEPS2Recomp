@@ -11,6 +11,7 @@
     <ApplicationTitle>MotorStorm: Arctic Edge Launcher</ApplicationTitle>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests\**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>

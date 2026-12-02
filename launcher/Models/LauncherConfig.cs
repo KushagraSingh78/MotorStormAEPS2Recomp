@@ -30,6 +30,7 @@ public sealed class LauncherConfig
     public bool GfxEnhance { get; set; } = true;
     public bool AsyncVif1 { get; set; } = true;
     public bool Rumble { get; set; } = true;
+    public bool AutoUpdateOnStartup { get; set; } = false;
 
     public static string ConfigFilePath =>
         Path.Combine(AppContext.BaseDirectory, "launcher_config.json");
@@ -44,7 +45,8 @@ public sealed class LauncherConfig
         GsBackend = "gl",
         GfxEnhance = true,
         AsyncVif1 = true,
-        Rumble = true
+        Rumble = true,
+        AutoUpdateOnStartup = false
     };
 
     public void Normalize()

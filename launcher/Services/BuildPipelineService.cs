@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using MotorStormLauncher.Models;
 
 namespace MotorStormLauncher.Services;
 
@@ -160,7 +161,54 @@ public sealed class BuildPipelineService
         Directory.CreateDirectory(Path.Combine(launcherDir, "mc1"));
         log("[stage] Ensured mc0/ and mc1/ memory card directories exist.");
 
+        if (!string.IsNullOrEmpty(toolchain.GitExe) && WorkspaceLocator.IsGitRepository(repoRoot))
+        {
+            string? sha = await TryReadGitHeadShaAsync(toolchain.GitExe, repoRoot, ct);
+            if (!string.IsNullOrWhiteSpace(sha))
+            {
+                new BuildState
+                {
+                    LastBuiltSha = sha,
+                    LastBuiltUtc = DateTimeOffset.UtcNow,
+                    LastBuiltTier = (int)UpdateTier.Tier3FullRecomp
+                }.Save();
+                log($"[stage] Recorded build_state.json -> {sha[..Math.Min(7, sha.Length)]}");
+            }
+        }
+
         progress.Report((100, "Installation & Release build finished!"));
+    }
+
+    private static async Task<string?> TryReadGitHeadShaAsync(string gitExe, string repoRoot, CancellationToken ct)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = gitExe,
+                Arguments = "rev-parse HEAD",
+                WorkingDirectory = repoRoot,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            using var proc = Process.Start(psi);
+            if (proc is null)
+                return null;
+
+            string output = await proc.StandardOutput.ReadToEndAsync(ct);
+            await proc.WaitForExitAsync(ct);
+            if (proc.ExitCode != 0)
+                return null;
+
+            string sha = output.Trim();
+            return string.IsNullOrWhiteSpace(sha) ? null : sha;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static async Task RunProcessAsync(

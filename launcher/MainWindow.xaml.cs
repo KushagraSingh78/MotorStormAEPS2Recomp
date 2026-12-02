@@ -1,11 +1,14 @@
 using System;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using MotorStormLauncher.Models;
 using MotorStormLauncher.Services;
@@ -15,20 +18,59 @@ namespace MotorStormLauncher;
 public partial class MainWindow : Window
 {
     private readonly BuildPipelineService _buildService = new();
+    private readonly AutoUpdaterService _updaterService = new();
+
     private readonly StringBuilder _logBuffer = new();
     private readonly object _logLock = new();
+
+    private readonly StringBuilder _updateLogBuffer = new();
+    private readonly object _updateLogLock = new();
+
+    private readonly DispatcherTimer _setupElapsedTimer;
+    private readonly Stopwatch _setupStopwatch = new();
+
+    private readonly DispatcherTimer _updateElapsedTimer;
+    private readonly Stopwatch _updateStopwatch = new();
 
     private LauncherConfig _config = new();
     private bool _isSuppressingConfigEvents;
     private bool _isBuilding;
+    private bool _isCheckingUpdates;
+    private bool _isUpdating;
     private bool _isIsoValid;
+
     private CancellationTokenSource? _buildCts;
+    private CancellationTokenSource? _updateCheckCts;
+    private CancellationTokenSource? _updateApplyCts;
+    private UpdateCheckResult? _lastCheckResult;
     private Process? _runningGameProcess;
 
     public MainWindow()
     {
         InitializeComponent();
+
+        _setupElapsedTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _setupElapsedTimer.Tick += (_, _) =>
+        {
+            SetupElapsedText.Text = $"Elapsed: {FormatElapsed(_setupStopwatch.Elapsed)}";
+        };
+
+        _updateElapsedTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _updateElapsedTimer.Tick += (_, _) =>
+        {
+            UpdateElapsedText.Text = $"Elapsed: {FormatElapsed(_updateStopwatch.Elapsed)}";
+        };
+
+        Loaded += MainWindow_Loaded;
         LoadInitialState();
+    }
+
+    private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (PlayView.Visibility == Visibility.Visible)
+        {
+            await CheckForUpdatesAsync(isStartup: true);
+        }
     }
 
     private void LoadInitialState()
@@ -72,6 +114,7 @@ public partial class MainWindow : Window
         SetupView.Visibility = Visibility.Collapsed;
         PlayView.Visibility = Visibility.Visible;
         ApplyConfigToUi();
+        RefreshPlayButtonsState();
     }
 
     private void ApplyConfigToUi()
@@ -88,6 +131,7 @@ public partial class MainWindow : Window
             GfxEnhanceToggle.IsChecked = _config.GfxEnhance;
             AsyncVif1Toggle.IsChecked = _config.AsyncVif1;
             RumbleToggle.IsChecked = _config.Rumble;
+            AutoUpdateToggle.IsChecked = _config.AutoUpdateOnStartup;
 
             PlayIsoPathBox.Text = string.IsNullOrWhiteSpace(_config.IsoPath)
                 ? "(Auto-detect / not explicitly pinned)"
@@ -138,6 +182,7 @@ public partial class MainWindow : Window
         _config.GfxEnhance = GfxEnhanceToggle.IsChecked == true;
         _config.AsyncVif1 = AsyncVif1Toggle.IsChecked == true;
         _config.Rumble = RumbleToggle.IsChecked == true;
+        _config.AutoUpdateOnStartup = AutoUpdateToggle.IsChecked == true;
 
         _config.Save();
         ActiveSummaryText.Text = _config.BuildSummaryText();
@@ -207,6 +252,11 @@ public partial class MainWindow : Window
 
         BuildProgressBar.Value = 0;
         SetupPercentText.Text = "0%";
+        SetupElapsedText.Text = "Elapsed: 00:00";
+        SetupElapsedText.Visibility = Visibility.Visible;
+        _setupStopwatch.Restart();
+        _setupElapsedTimer.Start();
+
         BuildLogExpander.IsExpanded = true;
         ClearBuildLog();
 
@@ -221,18 +271,29 @@ public partial class MainWindow : Window
         try
         {
             await _buildService.RunInstallAndBuildAsync(_config.IsoPath, progress, AppendBuildLog, _buildCts.Token);
+            _setupStopwatch.Stop();
+            _setupElapsedTimer.Stop();
+            SetupElapsedText.Text = $"Elapsed: {FormatElapsed(_setupStopwatch.Elapsed)}";
+
             _config.Save();
             ShowPlayView();
-            PlayStatusMessage.Text = "Installation & Release build completed cleanly.";
+            PlayStatusMessage.Text = $"Installation & Release build completed cleanly ({FormatElapsed(_setupStopwatch.Elapsed)}).";
             PlayStatusMessage.Foreground = new SolidColorBrush(Color.FromRgb(0x86, 0xEF, 0xAC));
+            await CheckForUpdatesAsync(isStartup: false);
         }
         catch (OperationCanceledException)
         {
+            _setupStopwatch.Stop();
+            _setupElapsedTimer.Stop();
+            SetupElapsedText.Text = $"Elapsed: {FormatElapsed(_setupStopwatch.Elapsed)}";
             SetupStatusText.Text = "Build cancelled by user.";
             AppendBuildLog("[setup] Build cancelled.");
         }
         catch (Exception ex)
         {
+            _setupStopwatch.Stop();
+            _setupElapsedTimer.Stop();
+            SetupElapsedText.Text = $"Elapsed: {FormatElapsed(_setupStopwatch.Elapsed)}";
             SetupStatusText.Text = $"Build failed: {ex.Message}";
             AppendBuildLog($"[ERROR] {ex}");
         }
@@ -248,6 +309,332 @@ public partial class MainWindow : Window
             InstallStartButton.Style = (Style)FindResource("PrimaryCtaButtonStyle");
             InstallStartButton.IsEnabled = _isIsoValid;
         }
+    }
+
+    private async void CheckUpdatesButton_Click(object sender, RoutedEventArgs e)
+    {
+        await CheckForUpdatesAsync(isStartup: false);
+    }
+
+    private async void UpdateNowButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lastCheckResult is null || _isUpdating || _isCheckingUpdates)
+            return;
+
+        await RunUpdateApplyAsync(_lastCheckResult);
+    }
+
+    private void CancelUpdateButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_isUpdating)
+            return;
+
+        _updateApplyCts?.Cancel();
+        CancelUpdateButton.IsEnabled = false;
+        UpdateStatusText.Text = "Cancelling update...";
+    }
+
+    private async Task CheckForUpdatesAsync(bool isStartup)
+    {
+        if (_isCheckingUpdates || _isUpdating)
+            return;
+
+        _isCheckingUpdates = true;
+        _updateCheckCts?.Cancel();
+        _updateCheckCts?.Dispose();
+        _updateCheckCts = new CancellationTokenSource();
+
+        if (!isStartup)
+            ClearUpdateLog();
+
+        SetUpdateStatusVisual(
+            dotColor: Color.FromRgb(0x38, 0xBD, 0xF8),
+            statusText: "Checking for updates…",
+            detailText: null);
+
+        CheckUpdatesButton.IsEnabled = false;
+        UpdateNowButton.Visibility = Visibility.Collapsed;
+
+        try
+        {
+            UpdateCheckResult result = await _updaterService.CheckForUpdatesAsync(AppendUpdateLog, _updateCheckCts.Token);
+            _lastCheckResult = result;
+            ApplyCheckResultToUi(result);
+
+            bool shouldAutoApply = isStartup &&
+                                   _config.AutoUpdateOnStartup &&
+                                   (result.Status == UpdateCheckStatus.UpdateAvailable || result.Status == UpdateCheckStatus.BuildNeeded) &&
+                                   !result.HasDirtyTrackedFiles &&
+                                   !AutoUpdaterService.IsGameProcessRunning();
+
+            if (shouldAutoApply)
+            {
+                AppendUpdateLog("[updater] Auto-update enabled; starting update automatically...");
+                await RunUpdateApplyAsync(result);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            SetUpdateStatusVisual(
+                dotColor: Color.FromRgb(0x94, 0xA3, 0xB8),
+                statusText: "Update check cancelled",
+                detailText: null);
+        }
+        catch (Exception ex)
+        {
+            AppendUpdateLog($"[updater] [ERROR] {ex.Message}");
+            SetUpdateStatusVisual(
+                dotColor: Color.FromRgb(0xFB, 0xBF, 0x24),
+                statusText: "Update check failed",
+                detailText: ex.Message);
+        }
+        finally
+        {
+            _isCheckingUpdates = false;
+            CheckUpdatesButton.IsEnabled = !_isUpdating;
+            RefreshPlayButtonsState();
+        }
+    }
+
+    private void ApplyCheckResultToUi(UpdateCheckResult result)
+    {
+        switch (result.Status)
+        {
+            case UpdateCheckStatus.UpToDate:
+                SetUpdateStatusVisual(
+                    dotColor: Color.FromRgb(0x22, 0xC5, 0x5E),
+                    statusText: result.StatusSummary,
+                    detailText: result.HasDirtyTrackedFiles ? result.Detail : null,
+                    detailIsWarning: result.HasDirtyTrackedFiles);
+                UpdateNowButton.Visibility = Visibility.Collapsed;
+                break;
+
+            case UpdateCheckStatus.UpdateAvailable:
+            case UpdateCheckStatus.BuildNeeded:
+                SetUpdateStatusVisual(
+                    dotColor: result.HasDirtyTrackedFiles
+                        ? Color.FromRgb(0xFB, 0xBF, 0x24)
+                        : Color.FromRgb(0xFF, 0x7A, 0x18),
+                    statusText: result.StatusSummary,
+                    detailText: result.Detail,
+                    detailIsWarning: result.HasDirtyTrackedFiles);
+                UpdateNowButton.Visibility = Visibility.Visible;
+                break;
+
+            case UpdateCheckStatus.Offline:
+            case UpdateCheckStatus.NoGitRepository:
+                SetUpdateStatusVisual(
+                    dotColor: Color.FromRgb(0x94, 0xA3, 0xB8),
+                    statusText: result.StatusSummary,
+                    detailText: result.Detail);
+                UpdateNowButton.Visibility = Visibility.Collapsed;
+                break;
+
+            case UpdateCheckStatus.MissingToolchain:
+            case UpdateCheckStatus.Error:
+                SetUpdateStatusVisual(
+                    dotColor: Color.FromRgb(0xE1, 0x1D, 0x48),
+                    statusText: result.StatusSummary,
+                    detailText: result.Detail,
+                    detailIsWarning: true);
+                UpdateNowButton.Visibility = Visibility.Collapsed;
+                break;
+        }
+    }
+
+    private async Task RunUpdateApplyAsync(UpdateCheckResult check)
+    {
+        if (_isUpdating)
+            return;
+
+        _isUpdating = true;
+        _updateApplyCts?.Cancel();
+        _updateApplyCts?.Dispose();
+        _updateApplyCts = new CancellationTokenSource();
+
+        ClearUpdateLog();
+        UpdateLogExpander.IsExpanded = true;
+        UpdateProgressBar.Visibility = Visibility.Visible;
+        UpdateProgressBar.IsIndeterminate = false;
+        UpdateProgressBar.Value = 0;
+
+        UpdateElapsedText.Text = "Elapsed: 00:00";
+        UpdateElapsedText.Visibility = Visibility.Visible;
+        _updateStopwatch.Restart();
+        _updateElapsedTimer.Start();
+
+        CheckUpdatesButton.IsEnabled = false;
+        UpdateNowButton.Visibility = Visibility.Collapsed;
+        CancelUpdateButton.Visibility = Visibility.Visible;
+        CancelUpdateButton.IsEnabled = true;
+
+        int tierNum = (int)(check.Classification?.Tier ?? UpdateTier.Tier0NoRebuild);
+        SetUpdateStatusVisual(
+            dotColor: Color.FromRgb(0x38, 0xBD, 0xF8),
+            statusText: $"Updating… (Tier {tierNum})",
+            detailText: check.Classification?.TierDescription);
+
+        RefreshPlayButtonsState();
+
+        var progress = new Progress<(double? Percent, string Status)>(p =>
+        {
+            if (p.Percent is double pct)
+            {
+                UpdateProgressBar.IsIndeterminate = false;
+                UpdateProgressBar.Value = Math.Clamp(pct, 0, 100);
+            }
+            else
+            {
+                UpdateProgressBar.IsIndeterminate = true;
+            }
+
+            UpdateStatusText.Text = $"Updating… ({p.Status})";
+        });
+
+        try
+        {
+            UpdateApplyResult applyResult = await _updaterService.ApplyUpdateAsync(
+                check,
+                PromptToCloseRunningGameAsync,
+                progress,
+                AppendUpdateLog,
+                _updateApplyCts.Token);
+
+            _updateStopwatch.Stop();
+            _updateElapsedTimer.Stop();
+            UpdateElapsedText.Text = $"Elapsed: {FormatElapsed(applyResult.Elapsed)}";
+
+            if (applyResult.Succeeded)
+            {
+                UpdateProgressBar.Value = 100;
+                SetUpdateStatusVisual(
+                    dotColor: Color.FromRgb(0x22, 0xC5, 0x5E),
+                    statusText: applyResult.StatusSummary,
+                    detailText: applyResult.Detail);
+
+                _lastCheckResult = null;
+                UpdateNowButton.Visibility = Visibility.Collapsed;
+                PlayStatusMessage.Text = applyResult.Detail ?? "Update completed cleanly.";
+                PlayStatusMessage.Foreground = new SolidColorBrush(Color.FromRgb(0x86, 0xEF, 0xAC));
+            }
+            else if (applyResult.BlockedByDirtyTree || applyResult.BlockedByRunningGame)
+            {
+                SetUpdateStatusVisual(
+                    dotColor: Color.FromRgb(0xFB, 0xBF, 0x24),
+                    statusText: applyResult.StatusSummary,
+                    detailText: applyResult.Detail,
+                    detailIsWarning: true);
+                UpdateNowButton.Visibility = Visibility.Visible;
+                PlayStatusMessage.Text = applyResult.Detail ?? applyResult.StatusSummary;
+                PlayStatusMessage.Foreground = new SolidColorBrush(Color.FromRgb(0xFD, 0xBA, 0x74));
+            }
+            else if (applyResult.Cancelled)
+            {
+                SetUpdateStatusVisual(
+                    dotColor: Color.FromRgb(0x94, 0xA3, 0xB8),
+                    statusText: "Update cancelled",
+                    detailText: applyResult.Detail);
+                UpdateNowButton.Visibility = _lastCheckResult is not null ? Visibility.Visible : Visibility.Collapsed;
+            }
+            else
+            {
+                SetUpdateStatusVisual(
+                    dotColor: Color.FromRgb(0xE1, 0x1D, 0x48),
+                    statusText: applyResult.StatusSummary,
+                    detailText: applyResult.Detail,
+                    detailIsWarning: true);
+                UpdateNowButton.Visibility = _lastCheckResult is not null ? Visibility.Visible : Visibility.Collapsed;
+            }
+        }
+        finally
+        {
+            _updateStopwatch.Stop();
+            _updateElapsedTimer.Stop();
+            _isUpdating = false;
+
+            _updateApplyCts?.Dispose();
+            _updateApplyCts = null;
+
+            CancelUpdateButton.Visibility = Visibility.Collapsed;
+            UpdateProgressBar.Visibility = Visibility.Collapsed;
+            CheckUpdatesButton.IsEnabled = !_isCheckingUpdates;
+            RefreshPlayButtonsState();
+        }
+    }
+
+    private async Task<bool> PromptToCloseRunningGameAsync()
+    {
+        return await Dispatcher.InvokeAsync(() =>
+        {
+            MessageBoxResult answer = MessageBox.Show(
+                this,
+                "MotorStorm: Arctic Edge (msae_recomp.exe) is currently running.\n\n" +
+                "Please close the game before linking so the build does not fail with LNK1168.\n\n" +
+                "Close the game and click OK to continue, or Cancel to abort the update.",
+                "Close Running Game Before Build",
+                MessageBoxButton.OKCancel,
+                MessageBoxImage.Warning);
+
+            return answer == MessageBoxResult.OK;
+        });
+    }
+
+    private void SetUpdateStatusVisual(
+        Color dotColor,
+        string statusText,
+        string? detailText,
+        bool detailIsWarning = false)
+    {
+        UpdateStatusDot.Fill = new SolidColorBrush(dotColor);
+        UpdateStatusText.Text = statusText;
+
+        if (string.IsNullOrWhiteSpace(detailText))
+        {
+            UpdateDetailText.Text = string.Empty;
+            UpdateDetailText.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            UpdateDetailText.Text = detailText;
+            UpdateDetailText.Foreground = detailIsWarning
+                ? new SolidColorBrush(Color.FromRgb(0xFD, 0xBA, 0x74))
+                : (Brush)FindResource("MutedIceBrush");
+            UpdateDetailText.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void RefreshPlayButtonsState()
+    {
+        bool isGameRunning = _runningGameProcess is not null && !_runningGameProcess.HasExited;
+
+        if (_isUpdating)
+        {
+            PlayButton.IsEnabled = false;
+            PlayButton.Content = "UPDATING...";
+            RebuildSetupButton.IsEnabled = false;
+            InstallStatusBadgeText.Text = "UPDATING";
+            return;
+        }
+
+        if (isGameRunning)
+        {
+            PlayButton.IsEnabled = false;
+            PlayButton.Content = "RUNNING...";
+            RebuildSetupButton.IsEnabled = false;
+            InstallStatusBadgeText.Text = "GAME RUNNING";
+            return;
+        }
+
+        bool hasPlayableBuild = WorkspaceLocator.IsInstalled();
+        PlayButton.IsEnabled = hasPlayableBuild;
+
+        bool hasPendingUpdate = _lastCheckResult is { Status: UpdateCheckStatus.UpdateAvailable };
+        PlayButton.Content = hasPendingUpdate && hasPlayableBuild
+            ? "LAUNCH CURRENT BUILD"
+            : "PLAY";
+
+        RebuildSetupButton.IsEnabled = true;
+        InstallStatusBadgeText.Text = hasPlayableBuild ? "READY TO RACE" : "BUILD NEEDED";
     }
 
     private void ChangePlayIsoButton_Click(object sender, RoutedEventArgs e)
@@ -283,6 +670,9 @@ public partial class MainWindow : Window
 
     private void RebuildSetupButton_Click(object sender, RoutedEventArgs e)
     {
+        if (_isUpdating)
+            return;
+
         ShowSetupView(allowBackToPlay: true);
     }
 
@@ -293,13 +683,16 @@ public partial class MainWindow : Window
 
     private async void PlayButton_Click(object sender, RoutedEventArgs e)
     {
+        if (_isUpdating)
+            return;
+
         if (_runningGameProcess is not null && !_runningGameProcess.HasExited)
             return;
 
-        string exePath = WorkspaceLocator.LocalExePath;
-        string elfPath = WorkspaceLocator.LocalElfPath;
+        string? exePath = WorkspaceLocator.ResolvePlayableExePath();
+        string? elfPath = WorkspaceLocator.ResolvePlayableElfPath();
 
-        if (!File.Exists(exePath) || !File.Exists(elfPath))
+        if (string.IsNullOrEmpty(exePath) || string.IsNullOrEmpty(elfPath) || !File.Exists(exePath) || !File.Exists(elfPath))
         {
             PlayStatusMessage.Text = "Executable or SCES_555.73 missing. Returning to Setup.";
             ShowSetupView(allowBackToPlay: false);
@@ -312,7 +705,7 @@ public partial class MainWindow : Window
         {
             FileName = exePath,
             Arguments = $"\"{elfPath}\"",
-            WorkingDirectory = WorkspaceLocator.LauncherDir,
+            WorkingDirectory = WorkspaceLocator.ResolveGameWorkingDirectory(),
             UseShellExecute = false
         };
         _config.ApplyEnvironmentVariables(psi.Environment);
@@ -323,10 +716,7 @@ public partial class MainWindow : Window
             if (_runningGameProcess is null)
                 throw new InvalidOperationException("Failed to start msae_recomp.exe.");
 
-            PlayButton.IsEnabled = false;
-            PlayButton.Content = "RUNNING...";
-            RebuildSetupButton.IsEnabled = false;
-            InstallStatusBadgeText.Text = "GAME RUNNING";
+            RefreshPlayButtonsState();
             PlayStatusMessage.Text = "Launched MotorStorm: Arctic Edge.";
             PlayStatusMessage.Foreground = (Brush)FindResource("IceLightBrush");
 
@@ -353,10 +743,7 @@ public partial class MainWindow : Window
         {
             _runningGameProcess?.Dispose();
             _runningGameProcess = null;
-            PlayButton.IsEnabled = true;
-            PlayButton.Content = "PLAY";
-            RebuildSetupButton.IsEnabled = true;
-            InstallStatusBadgeText.Text = "READY TO RACE";
+            RefreshPlayButtonsState();
         }
     }
 
@@ -410,6 +797,41 @@ public partial class MainWindow : Window
         });
     }
 
+    private void ClearUpdateLog()
+    {
+        lock (_updateLogLock)
+        {
+            _updateLogBuffer.Clear();
+        }
+        UpdateLogBox.Clear();
+    }
+
+    private void AppendUpdateLog(string line)
+    {
+        string text;
+        lock (_updateLogLock)
+        {
+            _updateLogBuffer.AppendLine(line);
+            if (_updateLogBuffer.Length > 120_000)
+                _updateLogBuffer.Remove(0, _updateLogBuffer.Length - 100_000);
+            text = _updateLogBuffer.ToString();
+        }
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            UpdateLogBox.Text = text;
+            UpdateLogBox.ScrollToEnd();
+        });
+    }
+
+    private static string FormatElapsed(TimeSpan elapsed)
+    {
+        if (elapsed.TotalHours >= 1)
+            return elapsed.ToString(@"hh\:mm\:ss");
+
+        return elapsed.ToString(@"mm\:ss");
+    }
+
     private void MinimizeButton_Click(object sender, RoutedEventArgs e)
     {
         WindowState = WindowState.Minimized;
@@ -417,8 +839,21 @@ public partial class MainWindow : Window
 
     private void CloseButton_Click(object sender, RoutedEventArgs e)
     {
+        Close();
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
         if (_isBuilding)
             _buildCts?.Cancel();
-        Close();
+        if (_isCheckingUpdates)
+            _updateCheckCts?.Cancel();
+        if (_isUpdating)
+            _updateApplyCts?.Cancel();
+
+        _setupElapsedTimer.Stop();
+        _updateElapsedTimer.Stop();
+
+        base.OnClosing(e);
     }
 }

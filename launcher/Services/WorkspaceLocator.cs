@@ -26,8 +26,63 @@ public static class WorkspaceLocator
 
     public static string LocalToolsDir => Path.Combine(LauncherDir, "tools");
 
+    public static string GetRepoBuiltExePath(string repoRoot) =>
+        Path.Combine(repoRoot, "msae_recomp", "build", "Release", "msae_recomp.exe");
+
+    public static string GetRepoElfPath(string repoRoot) =>
+        Path.Combine(repoRoot, "game_data", "SCES_555.73");
+
+    public static string? ResolvePlayableExePath()
+    {
+        if (File.Exists(LocalExePath))
+            return LocalExePath;
+
+        string? repoRoot = FindRepoRoot();
+        if (!string.IsNullOrEmpty(repoRoot))
+        {
+            string repoExe = GetRepoBuiltExePath(repoRoot);
+            if (File.Exists(repoExe))
+                return repoExe;
+        }
+
+        return null;
+    }
+
+    public static string? ResolvePlayableElfPath()
+    {
+        if (File.Exists(LocalElfPath))
+            return LocalElfPath;
+
+        string? repoRoot = FindRepoRoot();
+        if (!string.IsNullOrEmpty(repoRoot))
+        {
+            string repoElf = GetRepoElfPath(repoRoot);
+            if (File.Exists(repoElf))
+                return repoElf;
+        }
+
+        return null;
+    }
+
+    public static string ResolveGameWorkingDirectory()
+    {
+        if (File.Exists(LocalExePath))
+            return LauncherDir;
+
+        return FindRepoRoot() ?? LauncherDir;
+    }
+
     public static bool IsInstalled() =>
-        File.Exists(LocalExePath) && File.Exists(LocalElfPath);
+        !string.IsNullOrEmpty(ResolvePlayableExePath()) && !string.IsNullOrEmpty(ResolvePlayableElfPath());
+
+    public static bool IsGitRepository(string? dirPath)
+    {
+        if (string.IsNullOrWhiteSpace(dirPath) || !Directory.Exists(dirPath))
+            return false;
+
+        string gitPath = Path.Combine(dirPath, ".git");
+        return Directory.Exists(gitPath) || File.Exists(gitPath);
+    }
 
     public static bool IsRepoRoot(string? dirPath)
     {
@@ -186,6 +241,7 @@ public static class WorkspaceLocator
             Path.Combine(programFiles, "Microsoft Visual Studio", "2022", "Community", "Common7", "IDE", "CommonExtensions", "Microsoft", "CMake", "CMake", "bin", "cmake.exe"),
             Path.Combine(programFiles, "Microsoft Visual Studio", "2022", "Professional", "Common7", "IDE", "CommonExtensions", "Microsoft", "CMake", "CMake", "bin", "cmake.exe"),
             Path.Combine(programFiles, "Microsoft Visual Studio", "2022", "Enterprise", "Common7", "IDE", "CommonExtensions", "Microsoft", "CMake", "CMake", "bin", "cmake.exe"),
+            Path.Combine(programFiles, "Microsoft Visual Studio", "2022", "BuildTools", "Common7", "IDE", "CommonExtensions", "Microsoft", "CMake", "CMake", "bin", "cmake.exe"),
             Path.Combine(programFilesX86, "Microsoft Visual Studio", "2022", "BuildTools", "Common7", "IDE", "CommonExtensions", "Microsoft", "CMake", "CMake", "bin", "cmake.exe")
         ];
 
