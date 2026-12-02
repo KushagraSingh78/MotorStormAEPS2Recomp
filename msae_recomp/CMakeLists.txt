@@ -176,10 +176,13 @@ set(MSAE_DECOMP_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_collision.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_culling.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_decomp_init.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_frame_pacing.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_music_stream.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_postfx.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_render_buckets.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_reverb.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_sound_bank.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_vehicle_skin.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_voice_mixer.cpp"
 )
 

@@ -1,11 +1,14 @@
 #include "MiniTest.h"
 #include "ps2x/iop/ps2_path.h"
+#include "runtime/ps2_multistream_hle.h"
 #include "../../ps2xIOP/src/emulator/core/iop_memory.h"
 #include "../../ps2xIOP/tests/iop_compat_test_support.h"
 
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace ps2x::iop
@@ -389,6 +392,152 @@ void register_ps2_iop_tests()
 
             mem.reset();
             ps2x::iop::resetSpu2AudioConfigFromEnv();
+        });
+
+        tc.Run("MultiStream V7.1 HLE dispatches voice/reverb/stream batches, builds reply struct, and falls back atomically", [](TestCase &t)
+        {
+            ps2_multistream_hle::reset();
+
+            // Verify default toggle is OFF when env is unset.
+            ps2_multistream_hle::setEnabledOverrideForTests(-1);
+            const char *env = std::getenv("MSAE_MULTISTREAM_HLE");
+            const bool expectedEnv = (env != nullptr && env[0] != '\0' && env[0] != '0');
+            t.Equals(ps2_multistream_hle::isEnabled(), expectedEnv, "MSAE_MULTISTREAM_HLE must default OFF");
+
+            // Exact STREAM.IRX reverb work-area byte sizes (Core 0 Hall & Room).
+            t.Equals(ps2_multistream_hle::reverbWorkAreaBytes(1u), 0x026C0u, "SD_REV_MODE_ROOM size");
+            t.Equals(ps2_multistream_hle::reverbWorkAreaBytes(5u), 0x0ADE0u, "SD_REV_MODE_HALL size");
+            t.Equals(ps2_multistream_hle::reverbWorkAreaBytes(99u), 0u, "out-of-range reverb mode returns 0");
+
+            ps2_multistream_hle::setEnabledOverrideForTests(1);
+
+            constexpr size_t kTestRdramSize = 32u * 1024u * 1024u;
+            std::vector<uint8_t> rdram(kTestRdramSize, 0u);
+            constexpr uint32_t kSendAddr = 0x00120000u;
+            constexpr uint32_t kRecvAddr = 0x00130000u;
+            constexpr uint32_t kRecvSize = 0x00001000u;
+
+            auto writeBatch = [&](const std::vector<uint16_t> &words) -> uint32_t
+            {
+                std::memcpy(rdram.data() + kSendAddr, words.data(), words.size() * sizeof(uint16_t));
+                return static_cast<uint32_t>(words.size() * sizeof(uint16_t));
+            };
+
+            // Build a realistic MultiStream V7.1 'H' batch:
+            //   1. SND_INIT_SPU (0x07)
+            //   2. SND_ENABLE_FX (0x13): core=0, mode=5 (HALL), depthL=0x0666, depthR=0x0666, delay=0, fb=0
+            //   3. SND_FX_ALL_CHANS_ON (0x16): core=0
+            //   4. SND_PATCH_SFX (0x1C): sfxId=7, spuAddr=0x00018000
+            //   5. SND_PLAY_SFX_LOOP (0x39): sfxId=7, chan=3, volL=0x2000, volR=0x1800, pitch=0x0C00, flags=0, extra=0
+            //   6. SND_SET_VOL_SMOOTH (0x60): chan=3, volL=0x2800, volR=0x2400
+            //   7. SND_SET_PITCH (0x03): chan=3, pitch=0x0E00
+            //   8. SND_DISABLE_KON (0x2F): chan=44
+            //   9. SND_PLAY_STREAM (0x01): fileId=11, chan=44, volL=0x3FFF, volR=0, pitch=0x0EB3, flags=0, mode=0
+            //  10. SND_FX_CHAN_OFF (0x19): chan=44
+            //  11. SND_ALLOW_KON (0x2E): chan=44
+            //  12. SND_PAUSE_SPU_CHANS (0x65): 44..44
+            //  13. SND_TRANS_IOP_TO_SPU (0x34): iopSrc=0x40000, spuDst=0x5010, size=0x2000
+            //  14. SND_SET_SPU_START_ADDRESS (0x0E): 0x7010
+            const std::vector<uint16_t> batch = {
+                0x0048u, 14u,
+                0x0007u, 0u,
+                0x0013u, 6u, 0u, 5u, 0x0666u, 0x0666u, 0u, 0u,
+                0x0016u, 1u, 0u,
+                0x001Cu, 4u, 7u, 0u, 0x8000u, 0x0001u,
+                0x0039u, 8u, 7u, 0u, 3u, 0x2000u, 0x1800u, 0x0C00u, 0u, 0u,
+                0x0060u, 3u, 3u, 0x2800u, 0x2400u,
+                0x0003u, 2u, 3u, 0x0E00u,
+                0x002Fu, 1u, 44u,
+                0x0001u, 8u, 11u, 0u, 44u, 0x3FFFu, 0u, 0x0EB3u, 0u, 0u,
+                0x0019u, 1u, 44u,
+                0x002Eu, 1u, 44u,
+                0x0065u, 2u, 44u, 44u,
+                0x0034u, 6u, 0x0000u, 0x0004u, 0x5010u, 0x0000u, 0x2000u, 0x0000u,
+                0x000Eu, 2u, 0x7010u, 0x0000u,
+            };
+
+            ps2x::iop::RpcRequest req{};
+            req.sid = ps2_multistream_hle::kMultiStreamSid;
+            req.function = 0u;
+            req.send = {kSendAddr, writeBatch(batch)};
+            req.receive = {kRecvAddr, kRecvSize};
+
+            ps2x::iop::RpcResult res{};
+            t.IsTrue(ps2_multistream_hle::tryHandleRpc(nullptr, rdram.data(), req, res),
+                     "valid MultiStream batch must be handled by HLE");
+            t.IsTrue(res.handled, "RpcResult.handled must be true");
+            t.Equals(res.resultAddress, kRecvAddr, "RpcResult.resultAddress must point to receive buffer");
+
+            const auto v3 = ps2_multistream_hle::getVoiceSnapshot(3u);
+            t.Equals(static_cast<uint32_t>(v3.status), static_cast<uint32_t>(ps2_multistream_hle::VoiceStatus::Playing),
+                     "voice 3 must be playing");
+            t.IsTrue(v3.reverbSend, "voice 3 must have Core 0 reverb send enabled");
+            t.Equals(v3.volL, uint16_t{0x2800u}, "voice 3 smooth volL updated");
+            t.Equals(v3.volR, uint16_t{0x2400u}, "voice 3 smooth volR updated");
+            t.Equals(v3.pitch, uint16_t{0x0E00u}, "voice 3 pitch updated");
+            t.Equals(v3.spuStartAddr, 0x00018000u, "voice 3 resolved patched SPU2 address");
+
+            const auto v44 = ps2_multistream_hle::getVoiceSnapshot(44u);
+            t.Equals(static_cast<uint32_t>(v44.status), static_cast<uint32_t>(ps2_multistream_hle::VoiceStatus::Paused),
+                     "stream voice 44 must be paused after SND_PAUSE_SPU_CHANS");
+            t.IsFalse(v44.reverbSend, "music stream voice 44 must remain dry after SND_FX_CHAN_OFF");
+
+            const auto rev0 = ps2_multistream_hle::getReverbSnapshot(0u);
+            t.IsTrue(rev0.enabled, "Core 0 reverb enabled");
+            t.Equals(rev0.mode, uint16_t{5u}, "Core 0 Hall mode");
+            t.Equals(rev0.esa, 0x001F5220u, "Core 0 Hall ESA matches 0x1FFFFF + 1 - 0xADE0");
+
+            // Verify exact MultiStream reply packet words in RDRAM.
+            auto readReplyWord = [&](uint32_t idx) -> uint32_t
+            {
+                uint32_t w = 0u;
+                std::memcpy(&w, rdram.data() + kRecvAddr + idx * 4u, sizeof(w));
+                return w;
+            };
+            t.Equals(readReplyWord(0u), 1u, "reply[0] must report 1 active stream (ch 44) and spuDmaBusy=0");
+            const uint32_t streamHdr = readReplyWord(1u);
+            t.Equals((streamHdr >> 4) & 0x3Fu, 44u, "stream entry channel index must be 44");
+            t.Equals((streamHdr >> 16) & 0xFFFFu, 11u, "stream entry fileId must be 11");
+            const uint32_t base = 1u + 9u;
+            t.Equals(readReplyWord(base + 0u), 1u, "heartbeat incremented to 1");
+            t.Equals(readReplyWord(base + 4u), 0x7010u, "SPU2 cursor advanced to 0x7010");
+            const uint32_t voiceWord0 = readReplyWord(base + 5u);
+            const uint32_t voiceWord2 = readReplyWord(base + 7u);
+            t.Equals((voiceWord0 >> (30u - 3u * 2u)) & 0x3u, 1u, "packed 2-bit status for voice 3 == Playing (1)");
+            t.Equals((voiceWord2 >> (30u - (44u - 32u) * 2u)) & 0x3u, 2u, "packed 2-bit status for voice 44 == Paused (2)");
+
+            // Atomic fallback: unknown opcode in batch must NOT mutate voice 3 pitch or increment heartbeat!
+            const std::vector<uint16_t> badBatch = {
+                0x0048u, 2u,
+                0x0003u, 2u, 3u, 0x0123u, // valid command first
+                0x007Fu, 0u,              // unknown opcode -> must abort whole batch cleanly
+            };
+            req.send = {kSendAddr, writeBatch(badBatch)};
+            ps2x::iop::RpcResult fbRes{};
+            t.IsFalse(ps2_multistream_hle::tryHandleRpc(nullptr, rdram.data(), req, fbRes),
+                      "batch with unknown opcode must fall back to IOP");
+            t.Equals(ps2_multistream_hle::getVoiceSnapshot(3u).pitch, uint16_t{0x0E00u},
+                     "atomic fallback must not partially execute prior commands in rejected batch");
+
+            // rpcFunc == 1 (async CD/file streaming 0x13460) must fall back cleanly to IOP.
+            req.function = 1u;
+            t.IsFalse(ps2_multistream_hle::tryHandleRpc(nullptr, rdram.data(), req, fbRes),
+                      "rpcFunc=1 async streaming service must fall back to IOP");
+
+            // Non-MultiStream SID must never be intercepted.
+            req.sid = 0x80000701u;
+            req.function = 0u;
+            t.IsFalse(ps2_multistream_hle::tryHandleRpc(nullptr, rdram.data(), req, fbRes),
+                      "non-MultiStream SID must pass through untouched");
+
+            const auto stats = ps2_multistream_hle::getStatsSnapshot();
+            t.Equals(stats.batchesHandled, uint64_t{1u}, "1 batch handled");
+            t.Equals(stats.commandsExecuted, uint64_t{14u}, "14 subcommands executed");
+            t.Equals(stats.fallbackCalls, uint64_t{2u}, "2 MultiStream fallback calls recorded");
+            t.Equals(stats.dmaTransfers, uint64_t{1u}, "1 SPU DMA transfer recorded");
+
+            ps2_multistream_hle::setEnabledOverrideForTests(-1);
+            ps2_multistream_hle::reset();
         });
 
     });
