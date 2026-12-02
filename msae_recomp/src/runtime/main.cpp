@@ -2122,7 +2122,8 @@ int main(int argc, char *argv[])
             runtime.replaceFunction(0x2A8DD8u, hostGetTimerSystemTime);
         }
         installAsyncVif1IrqHandler(runtime);
-        if (skinAuditEnabled() || skinDiffEnabled() || skinNativeEnabled())
+        if (!msae::decomp::moduleToggleEnabled("MSAE_DECOMP_VEHSKIN") &&
+            (skinAuditEnabled() || skinDiffEnabled() || skinNativeEnabled()))
         {
             g_originalSkinA = runtime.lookupFunction(0x286078u);
             if (g_originalSkinA)

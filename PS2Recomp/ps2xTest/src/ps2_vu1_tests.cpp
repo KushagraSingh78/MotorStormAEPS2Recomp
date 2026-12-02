@@ -2197,5 +2197,47 @@ void register_ps2_vu1_tests()
             t.Equals(stats.gpuVu1Vertices, static_cast<uint64_t>(3u), "gpuVu1Vertices counted");
             t.Equals(stats.trianglesEmitted, static_cast<uint64_t>(1u), "fallback triangle emitted on headless GL");
         });
+
+        tc.Run("Card 2 Overlay B covers all 6 entry PCs and rejects non-Overlay-B microcode cleanly on every leg", [](TestCase &t)
+        {
+            const uint32_t overlayBPcs[] = {0x24C0u, 0x2860u, 0x2928u, 0x2B40u, 0x2CB8u, 0x31B0u};
+            for (uint32_t pc : overlayBPcs)
+            {
+                t.IsTrue(ps2_vu1_hle::isOverlayBEntryPc(pc), "Overlay B entry PC must be recognized");
+            }
+            t.IsFalse(ps2_vu1_hle::isOverlayBEntryPc(0x0098u), "internal sprite-strip PC must not be top-level entry");
+            t.IsFalse(ps2_vu1_hle::isOverlayBEntryPc(0x1368u), "internal clipper PC must not be top-level entry");
+
+            Vu1Fixture fx;
+            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+
+            for (uint32_t pc : overlayBPcs)
+            {
+                writeVuInstructionPair(fx.code, pc, 0u, kVuUpperNop);
+                fx.data[65u * 16u + 8u] = 0x20u; // bit 5 (0x0098 path on 0x24C0)
+                VU1State state{};
+                state.pc = pc;
+                state.vi[4] = 0x0020;
+
+                uint32_t kicks = 0u;
+                ps2_vu1_hle::Vu1HleLegContext ctx{};
+                ctx.state = &state;
+                ctx.vuCode = fx.code;
+                ctx.codeSize = PS2_VU1_CODE_SIZE;
+                ctx.codeGeneration = 100ull + pc;
+                ctx.vuData = fx.data;
+                ctx.dataSize = PS2_VU1_DATA_SIZE;
+                ctx.xgkickUser = &kicks;
+                ctx.xgkick = [](void *user, uint32_t)
+                {
+                    ++(*static_cast<uint32_t *>(user));
+                };
+
+                t.IsFalse(ps2_vu1_hle::tryRunOverlayBLeg(ctx),
+                          "non-Overlay-B code hash must cleanly fall back on every leg");
+                t.Equals(kicks, 0u, "fallback must not issue XGKICK");
+                t.Equals(state.pc, pc, "fallback must leave PC intact");
+            }
+        });
     });
 }

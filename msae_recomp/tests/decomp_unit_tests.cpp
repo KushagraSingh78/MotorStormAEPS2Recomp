@@ -7,10 +7,13 @@
 #include "msae_collision.h"
 #include "msae_culling.h"
 #include "msae_decomp_common.h"
+#include "msae_frame_pacing.h"
 #include "msae_music_stream.h"
 #include "msae_postfx.h"
 #include "msae_render_buckets.h"
 #include "msae_reverb.h"
+#include "msae_sound_bank.h"
+#include "msae_vehicle_skin.h"
 #include "msae_voice_mixer.h"
 
 #include <cmath>
@@ -1338,6 +1341,523 @@ namespace
                   "peer thread fell back to g_orig23E988 while main thread held nested hook");
         }
     }
+
+    // =========================================================================
+    // A6: Sound Bank Uploader & Sample/Voice/Stream Table Allocators
+    // =========================================================================
+    namespace soundbank_test
+    {
+        uint32_t g_spuCursor = 0x00005010u;
+        uint32_t g_iopBufAddr = 0x00080000u;
+        uint32_t g_flushCount = 0u;
+        uint32_t g_freeCalls = 0u;
+        uint32_t g_lastSetSpuAddr = 0u;
+
+        void stubFlushCache(uint8_t *, R5900Context *ctx, PS2Runtime *) { msae::decomp::finishHookReturn(ctx); }
+        void stubGetSpuAddr(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            setReturnU32(ctx, g_spuCursor);
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubAllocIopHeap(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            setReturnU32(ctx, g_iopBufAddr);
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubFreeIopHeap(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_freeCalls;
+            setReturnU32(ctx, 0u);
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubEeToIopDma(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            setReturnU32(ctx, 1u);
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubTransIopToSpu(uint8_t *, R5900Context *ctx, PS2Runtime *) { msae::decomp::finishHookReturn(ctx); }
+        void stubFlushRpc(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_flushCount;
+            setReturnU32(ctx, 0u);
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubSetSpuAddr(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            g_lastSetSpuAddr = getRegU32(ctx, 4);
+            g_spuCursor = g_lastSetSpuAddr;
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubPrintf(uint8_t *, R5900Context *ctx, PS2Runtime *) { msae::decomp::finishHookReturn(ctx); }
+        void stubNoop(uint8_t *, R5900Context *ctx, PS2Runtime *) { msae::decomp::finishHookReturn(ctx); }
+    } // namespace soundbank_test
+
+    void testSoundBankModule()
+    {
+        // Core 0 SPU2 budget boundary (Hall reverb ESA = 0x1F5220).
+        uint32_t endAddr = 0u;
+        check(!msae::decomp::soundbank::exceedsCore0SpuBudget(0x001F0000u, 0x521Fu, endAddr) && endAddr == 0x001F521Fu,
+              "soundbank_budget_exact", "0x1F521F must fit inside Core 0 SPU2 RAM");
+        check(msae::decomp::soundbank::exceedsCore0SpuBudget(0x001F0000u, 0x5220u, endAddr) && endAddr == 0x001F5220u,
+              "soundbank_budget_overflow", "0x1F5220 must trigger Core 0 reverb boundary overflow");
+
+        // Sample / Voice / Stream free-slot scanners.
+        std::vector<uint8_t> rdram(0x00200000u, 0u);
+        check(msae::decomp::soundbank::findFreeSampleSlot(rdram.data(), 0u, 4u) == -1,
+              "soundbank_sample_null", "null table returns -1");
+        constexpr uint32_t kSampleTbl = 0x00100000u;
+        msae::decomp::writeU32(rdram.data(), kSampleTbl + 0u, 0x00110000u);
+        msae::decomp::writeU32(rdram.data(), kSampleTbl + 4u, 0x00110040u);
+        msae::decomp::writeU32(rdram.data(), kSampleTbl + 8u, 0u);
+        check(msae::decomp::soundbank::findFreeSampleSlot(rdram.data(), kSampleTbl, 4u) == 2,
+              "soundbank_sample_free", "finds first zero sample slot (index 2)");
+        msae::decomp::writeU32(rdram.data(), kSampleTbl + 8u, 0x00110080u);
+        msae::decomp::writeU32(rdram.data(), kSampleTbl + 12u, 0x001100C0u);
+        check(msae::decomp::soundbank::findFreeSampleSlot(rdram.data(), kSampleTbl, 4u) == -1,
+              "soundbank_sample_full", "full sample table returns -1");
+
+        constexpr uint32_t kVoiceTbl = 0x00101000u;
+        msae::decomp::writeS32(rdram.data(), kVoiceTbl + 0x00u, 3);
+        msae::decomp::writeS32(rdram.data(), kVoiceTbl + 0x40u, -1);
+        check(msae::decomp::soundbank::findFreeVoiceSlot(rdram.data(), kVoiceTbl, 2u) == 1,
+              "soundbank_voice_free", "finds voice slot with field0 == -1");
+
+        constexpr uint32_t kStreamTbl = 0x00102000u;
+        msae::decomp::writeS32(rdram.data(), kStreamTbl + 0x00u + 0x0Cu, -1);
+        msae::decomp::writeS32(rdram.data(), kStreamTbl + 0x00u + 0x10u, 45); // right still active
+        msae::decomp::writeS32(rdram.data(), kStreamTbl + 0x20u + 0x0Cu, -1);
+        msae::decomp::writeS32(rdram.data(), kStreamTbl + 0x20u + 0x10u, -1);
+        check(msae::decomp::soundbank::findFreeStreamSlot(rdram.data(), kStreamTbl, 2u) == 1,
+              "soundbank_stream_free", "requires both +0x0C and +0x10 == -1");
+
+        // Live 0x23FAA0 hook upload flow (happy path + overflow rejection).
+        PS2Runtime runtime;
+        runtime.registerFunction(0x23FAA0u, soundbank_test::stubNoop);
+        runtime.registerFunction(0x23FBE8u, soundbank_test::stubNoop);
+        runtime.registerFunction(0x23FC38u, soundbank_test::stubNoop);
+        runtime.registerFunction(0x23FC90u, soundbank_test::stubNoop);
+        runtime.registerFunction(0x2A2620u, soundbank_test::stubFlushCache);
+        runtime.registerFunction(0x258690u, soundbank_test::stubGetSpuAddr);
+        runtime.registerFunction(0x2A7800u, soundbank_test::stubAllocIopHeap);
+        runtime.registerFunction(0x2A78E8u, soundbank_test::stubFreeIopHeap);
+        runtime.registerFunction(0x257B40u, soundbank_test::stubEeToIopDma);
+        runtime.registerFunction(0x257FC0u, soundbank_test::stubTransIopToSpu);
+        runtime.registerFunction(0x256F70u, soundbank_test::stubFlushRpc);
+        runtime.registerFunction(0x2562C8u, soundbank_test::stubSetSpuAddr);
+        runtime.registerFunction(0x2987C8u, soundbank_test::stubPrintf);
+
+        std::vector<uint8_t> fullRdram(PS2_RAM_SIZE, 0u);
+        msae::decomp::soundbank::installHooks(runtime);
+        if (msae::decomp::soundbank::isEnabled())
+        {
+            soundbank_test::g_spuCursor = 0x00005010u;
+            soundbank_test::g_flushCount = 0u;
+            soundbank_test::g_freeCalls = 0u;
+            soundbank_test::g_lastSetSpuAddr = 0u;
+
+            R5900Context ctx{};
+            msae::decomp::setRegU32(&ctx, 29, 0x01F00000u);
+            msae::decomp::setRegU32(&ctx, 4, 0x00150000u);
+            msae::decomp::setRegU32(&ctx, 5, 0x00004000u);
+            msae::decomp::callGuestAddress(0x23FAA0u, fullRdram.data(), &ctx, &runtime);
+            check(getRegU32(&ctx, 2) == 0x00005010u, "soundbank_23FAA0_ok", "returns starting SPU2 addr");
+            check(soundbank_test::g_flushCount == 3u, "soundbank_23FAA0_flushes", "calls 0x256F70 3 times (2 DMA + 1 cursor)");
+            check(soundbank_test::g_freeCalls == 1u, "soundbank_23FAA0_free", "frees IOP staging heap via 0x2A78E8");
+            check(soundbank_test::g_lastSetSpuAddr == 0x00009010u, "soundbank_23FAA0_cursor", "advances SPU2 cursor");
+
+            // Overflow case
+            soundbank_test::g_spuCursor = 0x001F5000u;
+            msae::decomp::writeU32(fullRdram.data(), 0x0032D2F0u, 0u);
+            msae::decomp::setRegU32(&ctx, 5, 0x00001000u);
+            msae::decomp::callGuestAddress(0x23FAA0u, fullRdram.data(), &ctx, &runtime);
+            check(getRegU32(&ctx, 2) == 0u, "soundbank_23FAA0_oom", "returns 0 on Core 0 overflow");
+            check(msae::decomp::readU32(fullRdram.data(), 0x0032D2F0u) == 0x1000u,
+                  "soundbank_23FAA0_oom_stat", "accumulates overflow bytes at 0x32D2F0");
+        }
+    }
+
+    // =========================================================================
+    // G6: Vehicle Geometry & Skinning Helpers (All 12 Skin A & Skin B Kernels)
+    // =========================================================================
+    void testVehicleSkinModule()
+    {
+        const float blend[4] = {0.5f, 0.5f, 0.5f, 0.0f};
+
+        // --- Skin A Kernel 0: 0x286B00 (float pos-only, 3 vertices exercises AVX2 pair + scalar tail) ---
+        {
+            float src[3 * 8] = {
+                1.0f, 2.0f, 3.0f, 0.0f,  2.0f, -4.0f, 6.0f, 99.0f,
+                -1.0f, 0.5f, 4.0f, 0.0f, 4.0f, 1.0f, -2.0f, 88.0f,
+                0.25f, -0.5f, 1.0f, 0.0f, 1.5f, 2.0f, 0.0f, 77.0f,
+            };
+            const uint32_t sentinelW[3] = {0x00008000u, 0x12345678u, 0x00000001u};
+            for (int i = 0; i < 3; ++i)
+                std::memcpy(&src[i * 8 + 3], &sentinelW[i], 4u);
+
+            uint8_t dstPos[3 * 16] = {};
+            msae::decomp::vehskin::runSkinA_286B00_FloatPos(
+                reinterpret_cast<const uint8_t *>(src), blend, 3u, dstPos);
+
+            float out0[4], out2[4];
+            uint32_t outW[3] = {};
+            std::memcpy(out0, dstPos + 0, 16u);
+            std::memcpy(out2, dstPos + 32, 16u);
+            for (int i = 0; i < 3; ++i)
+                std::memcpy(&outW[i], dstPos + i * 16 + 12, 4u);
+            check(std::fabs(out0[0] - 2.0f) < 1e-6f && std::fabs(out0[1] - 0.0f) < 1e-6f && std::fabs(out0[2] - 6.0f) < 1e-6f,
+                  "vehskin_286B00", "v0 float morph blend");
+            check(std::fabs(out2[0] - 1.0f) < 1e-6f && std::fabs(out2[1] - 0.5f) < 1e-6f && std::fabs(out2[2] - 1.0f) < 1e-6f,
+                  "vehskin_286B00_tail", "v2 scalar tail morph blend");
+            check(outW[0] == sentinelW[0] && outW[1] == sentinelW[1] && outW[2] == sentinelW[2],
+                  "vehskin_286B00_w", "bitwise w lane preserved");
+        }
+
+        // --- Skin A Kernel 1: 0x286BC0 (float pos+norm) ---
+        {
+            float src[16] = {
+                1.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+            };
+            const uint32_t wBits = 0x00008000u;
+            std::memcpy(&src[3], &wBits, 4u);
+            uint8_t dstPos[16] = {}, dstNorm[4] = {};
+            msae::decomp::vehskin::runSkinA_286BC0_FloatPosNorm(
+                reinterpret_cast<const uint8_t *>(src), blend, 1u, dstPos, dstNorm);
+            float outP[4];
+            std::memcpy(outP, dstPos, 16u);
+            check(std::fabs(outP[0] - 2.0f) < 1e-6f, "vehskin_286BC0_pos", "blended float pos");
+            check(static_cast<int8_t>(dstNorm[0]) == 0 && static_cast<int8_t>(dstNorm[1]) == 127 &&
+                      static_cast<int8_t>(dstNorm[2]) == 0 && dstNorm[3] == 0u,
+                  "vehskin_286BC0_norm", "unit +Y normal quantized to (0,127,0,0)");
+        }
+
+        // --- Skin A Kernel 2 & 3: 0x286DD8 (packed pos-only) & 0x2870D0 (packed pos+norm) ---
+        {
+            int16_t srcPosOnly[8] = {4096, 0, -4096, static_cast<int16_t>(0x8000u), 4096, 8192, 0, 0};
+            uint8_t dstP[8] = {};
+            msae::decomp::vehskin::runSkinA_286DD8_PackedPos(
+                reinterpret_cast<const uint8_t *>(srcPosOnly), blend, 1u, dstP);
+            int16_t outP[4];
+            std::memcpy(outP, dstP, 8u);
+            // (1.0 + 0.5*1.0)*4096 >> 4 = 384; (0 + 0.5*2.0)*4096 >> 4 = 256; (-1.0)*4096 >> 4 = -256
+            check(outP[0] == 384 && outP[1] == 256 && outP[2] == -256 &&
+                      static_cast<uint16_t>(outP[3]) == 0x8000u,
+                  "vehskin_286DD8", "packed pos-only morph + origW preserved");
+
+            int16_t srcPosNorm[16] = {
+                4096, 0, 0, 0x0042, 4096, 0, 0, 0,
+                0, 0, 4096, 0, 0, 0, 4096, 0,
+            };
+            uint8_t dstP2[8] = {}, dstN2[4] = {};
+            msae::decomp::vehskin::runSkinA_2870D0_PackedPosNorm(
+                reinterpret_cast<const uint8_t *>(srcPosNorm), blend, 1u, dstP2, dstN2);
+            std::memcpy(outP, dstP2, 8u);
+            check(outP[0] == 384 && outP[3] == 0x0042 &&
+                      static_cast<int8_t>(dstN2[2]) == 127 && dstN2[3] == 0u,
+                  "vehskin_2870D0", "packed pos+norm morph");
+        }
+
+        // --- Skin B (8 kernels): build 2 bone matrices in VU0 data ---
+        // Matrix 0 at q0 (index 0): translation (+2, 0, 0), identity rotation
+        // Matrix 1 at q4 (index 4): translation (0, +4, 0), 90-deg Z rotation (x'=-y, y'=x)
+        alignas(16) float vu0Data[64] = {};
+        // m0 (q0..q3)
+        vu0Data[0] = 1.0f; vu0Data[5] = 1.0f; vu0Data[10] = 1.0f; vu0Data[15] = 1.0f;
+        vu0Data[12] = 2.0f;
+        // m1 (q4..q7): col0=(0,1,0,0), col1=(-1,0,0,0), col2=(0,0,1,0), col3=(0,4,0,1)
+        vu0Data[16 + 1] = 1.0f;
+        vu0Data[16 + 4] = -1.0f;
+        vu0Data[16 + 10] = 1.0f;
+        vu0Data[16 + 13] = 4.0f;
+        vu0Data[16 + 15] = 1.0f;
+
+        // Skin B 0x289210 (packed 2-bone pos-only) & 0x2893B0 (packed 2-bone pos+norm)
+        {
+            uint8_t blk32[32] = {};
+            int16_t p0[4] = {4096, 0, 0, 0x1111};
+            int16_t p1[4] = {0, 4096, 0, 0x2222};
+            uint16_t w[4] = {2048, 2048, 4096, 0}; // v0: 0.5*m0 + 0.5*m1; v1: 1.0*m1
+            std::memcpy(blk32 + 0x00, p0, 8u);
+            std::memcpy(blk32 + 0x08, p1, 8u);
+            std::memcpy(blk32 + 0x10, w, 8u);
+            blk32[0x18] = 0u; blk32[0x19] = 4u; blk32[0x1A] = 4u; blk32[0x1B] = 0u;
+
+            uint8_t dstP[16] = {};
+            msae::decomp::vehskin::runSkinB_289210_Packed2BonePos(blk32, vu0Data, 2u, dstP);
+            int16_t o0[4], o1[4];
+            std::memcpy(o0, dstP, 8u);
+            std::memcpy(o1, dstP + 8, 8u);
+            // v0: m0*(1,0,0)=(3,0,0), m1*(1,0,0)=(0,5,0) -> avg=(1.5, 2.5, 0) -> *256 = (384, 640, 0)
+            // v1: m1*(0,1,0)=(-1,4,0) -> *256 = (-256, 1024, 0)
+            check(o0[0] == 384 && o0[1] == 640 && o0[3] == 0x1111 &&
+                      o1[0] == -256 && o1[1] == 1024 && o1[3] == 0x2222,
+                  "vehskin_289210", "packed 2-bone pos-only");
+
+            uint8_t blk48[48] = {};
+            std::memcpy(blk48, blk32, 32u);
+            int16_t n0[4] = {4096, 0, 0, 0};
+            int16_t n1[4] = {4096, 0, 0, 0};
+            std::memcpy(blk48 + 0x20, n0, 8u);
+            std::memcpy(blk48 + 0x28, n1, 8u);
+            uint8_t dstN[8] = {};
+            msae::decomp::vehskin::runSkinB_2893B0_Packed2BonePosNorm(blk48, vu0Data, 2u, dstP, dstN);
+            check(static_cast<int8_t>(dstN[0]) == 127 && static_cast<int8_t>(dstN[1]) == 0 &&
+                      static_cast<int8_t>(dstN[4]) == 0 && static_cast<int8_t>(dstN[5]) == 127,
+                  "vehskin_2893B0", "packed 2-bone pos+norm rotates v1 normal by m1");
+        }
+
+        // Skin B 0x289618 (packed 4-bone pos-only) & 0x289770 (packed 4-bone pos+norm)
+        {
+            uint8_t v32[32] = {};
+            int16_t pos[4] = {4096, 0, 0, 0x3333};
+            uint16_t w[4] = {2048, 2048, 0, 0};
+            int16_t nrm[4] = {4096, 0, 0, 0};
+            std::memcpy(v32 + 0x00, pos, 8u);
+            std::memcpy(v32 + 0x08, w, 8u);
+            v32[0x10] = 4u; v32[0x11] = 0u; v32[0x12] = 0u; v32[0x13] = 0u;
+            std::memcpy(v32 + 0x18, nrm, 8u);
+
+            uint8_t dstP[8] = {}, dstN[4] = {};
+            msae::decomp::vehskin::runSkinB_289618_Packed4BonePos(v32, vu0Data, 1u, dstP);
+            int16_t o[4];
+            std::memcpy(o, dstP, 8u);
+            check(o[0] == 384 && o[1] == 640 && o[3] == 0x3333, "vehskin_289618", "packed 4-bone pos-only");
+
+            msae::decomp::vehskin::runSkinB_289770_Packed4BonePosNorm(v32, vu0Data, 1u, dstP, dstN);
+            check(static_cast<int8_t>(dstN[0]) == 0 && static_cast<int8_t>(dstN[1]) == 127,
+                  "vehskin_289770", "packed 4-bone pos+norm uses bone 0 rotation");
+        }
+
+        // Skin B 0x289950 (float 2-bone pos-only) & 0x289A38 (float 2-bone pos+norm)
+        {
+            uint8_t blk64[64] = {};
+            float p0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+            float p1[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+            uint32_t w0 = 0x00008000u, w1 = 0x00000001u;
+            std::memcpy(&p0[3], &w0, 4u);
+            std::memcpy(&p1[3], &w1, 4u);
+            float wts[4] = {0.5f, 0.5f, 1.0f, 0.0f};
+            std::memcpy(blk64 + 0x00, p0, 16u);
+            std::memcpy(blk64 + 0x10, p1, 16u);
+            std::memcpy(blk64 + 0x20, wts, 16u);
+            blk64[0x30] = 0u; blk64[0x31] = 4u; blk64[0x32] = 4u; blk64[0x33] = 0u;
+
+            uint8_t dstP[32] = {};
+            msae::decomp::vehskin::runSkinB_289950_Float2BonePos(blk64, vu0Data, 2u, dstP);
+            float out0[4], out1[4];
+            uint32_t ow0 = 0u, ow1 = 0u;
+            std::memcpy(out0, dstP + 0, 16u);
+            std::memcpy(out1, dstP + 16, 16u);
+            std::memcpy(&ow0, dstP + 12, 4u);
+            std::memcpy(&ow1, dstP + 28, 4u);
+            check(std::fabs(out0[0] - 1.5f) < 1e-6f && std::fabs(out0[1] - 2.5f) < 1e-6f && ow0 == w0,
+                  "vehskin_289950_v0", "float 2-bone pos v0 + origW");
+            check(std::fabs(out1[0] + 1.0f) < 1e-6f && std::fabs(out1[1] - 4.0f) < 1e-6f && ow1 == w1,
+                  "vehskin_289950_v1", "float 2-bone pos v1 + origW");
+
+            uint8_t blk80[80] = {};
+            std::memcpy(blk80, blk64, 52u);
+            float n0[3] = {1.0f, 0.0f, 0.0f};
+            float n1[3] = {1.0f, 0.0f, 0.0f};
+            std::memcpy(blk80 + 0x34, n0, 12u);
+            std::memcpy(blk80 + 0x44, n1, 12u);
+            uint8_t dstN[8] = {};
+            msae::decomp::vehskin::runSkinB_289A38_Float2BonePosNorm(blk80, vu0Data, 2u, dstP, dstN);
+            check(static_cast<int8_t>(dstN[0]) == 127 && dstN[3] == 0u &&
+                      static_cast<int8_t>(dstN[5]) == 127 && dstN[7] == 0u,
+                  "vehskin_289A38", "float 2-bone pos+norm qfsrv normals & b3=0");
+        }
+
+        // Skin B 0x289BB8 (float 4-bone pos-only) & 0x289C80 (float 4-bone pos+norm)
+        {
+            uint8_t v48[48] = {};
+            float p[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+            uint32_t origW = 0xCAFEBABEu;
+            std::memcpy(&p[3], &origW, 4u);
+            float wts[4] = {0.5f, 0.5f, 0.0f, 0.0f};
+            float n[3] = {1.0f, 0.0f, 0.0f};
+            std::memcpy(v48 + 0x00, p, 16u);
+            std::memcpy(v48 + 0x10, wts, 16u);
+            v48[0x20] = 4u; v48[0x21] = 0u; v48[0x22] = 0u; v48[0x23] = 0u;
+            std::memcpy(v48 + 0x24, n, 12u);
+
+            uint8_t dstP[16] = {}, dstN[4] = {};
+            msae::decomp::vehskin::runSkinB_289BB8_Float4BonePos(v48, vu0Data, 1u, dstP);
+            float outP[4];
+            uint32_t outW = 0u;
+            std::memcpy(outP, dstP, 16u);
+            std::memcpy(&outW, dstP + 12, 4u);
+            check(std::fabs(outP[0] - 1.5f) < 1e-6f && std::fabs(outP[1] - 2.5f) < 1e-6f && outW == origW,
+                  "vehskin_289BB8", "float 4-bone pos-only + origW");
+
+            msae::decomp::vehskin::runSkinB_289C80_Float4BonePosNorm(v48, vu0Data, 1u, dstP, dstN);
+            check(static_cast<int8_t>(dstN[0]) == 0 && static_cast<int8_t>(dstN[1]) == 127 && dstN[3] == 0u,
+                  "vehskin_289C80", "float 4-bone pos+norm qfsrv normal & b3=0");
+        }
+    }
+
+    // =========================================================================
+    // G7: Frame Sync & Double-Buffer Present (0x2841E0, 0x284208, 0x249B80)
+    // =========================================================================
+    namespace framepacing_test
+    {
+        uint32_t g_wakeupTid = 0u;
+        uint32_t g_setAlarmTicks = 0u;
+        uint32_t g_setAlarmHandler = 0u;
+        uint32_t g_setAlarmArg = 0u;
+        uint32_t g_sleepCalls = 0u;
+        uint32_t g_flipCallbackIdx = 99u;
+        uint32_t g_kickCalls = 0u;
+
+        void stubNoop(uint8_t *, R5900Context *ctx, PS2Runtime *) { msae::decomp::finishHookReturn(ctx); }
+        void stubWakeup(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            g_wakeupTid = getRegU32(ctx, 4);
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubGetTid(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            setReturnU32(ctx, 7u);
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubSetAlarm(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            g_setAlarmTicks = getRegU32(ctx, 4);
+            g_setAlarmHandler = getRegU32(ctx, 5);
+            g_setAlarmArg = getRegU32(ctx, 6);
+            setReturnU32(ctx, 1u);
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubSleep(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_sleepCalls;
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubKickOk(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            ++g_kickCalls;
+            setReturnU32(ctx, 1u);
+            msae::decomp::finishHookReturn(ctx);
+        }
+        void stubFlipCb(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            g_flipCallbackIdx = getRegU32(ctx, 4);
+            msae::decomp::finishHookReturn(ctx);
+        }
+    } // namespace framepacing_test
+
+    void testFramePacingModule()
+    {
+        // Pure helpers.
+        check(msae::decomp::framepacing::computeAlarmHsyncTicks(16u) == 0x0100u,
+              "framepacing_alarm_ticks", "16 << 4 == 0x100");
+        check(msae::decomp::framepacing::computeAlarmHsyncTicks(0x1234u) == 0x2340u,
+              "framepacing_alarm_mask", "masked to 0xFFF0");
+        check(msae::decomp::framepacing::computeDmaBufferAvailBytes(0x1000u, 0x1100u, 0x1000u) == 0x0B00u,
+              "framepacing_dma_avail", "cap - ((cur-base)+1024)");
+        check(msae::decomp::framepacing::computeDmaBufferAvailBytes(0x1000u, 0x1E00u, 0x1000u) == 0u,
+              "framepacing_dma_underflow", "underflow clamps to 0 via 0xF0000000 mask");
+        check(msae::decomp::framepacing::flipDoubleBufferIndex(0u) == 1u &&
+                  msae::decomp::framepacing::flipDoubleBufferIndex(1u) == 0u,
+              "framepacing_flip_idx", "toggles 0 <-> 1");
+
+        // Live hook test for 0x2841E0, 0x284208, 0x249B80.
+        PS2Runtime runtime;
+        runtime.memory().initialize();
+        runtime.registerFunction(0x2841E0u, framepacing_test::stubNoop);
+        runtime.registerFunction(0x284208u, framepacing_test::stubNoop);
+        runtime.registerFunction(0x249B80u, framepacing_test::stubNoop);
+        runtime.registerFunction(0x2A2FF8u, framepacing_test::stubWakeup);
+        runtime.registerFunction(0x2A2290u, framepacing_test::stubGetTid);
+        runtime.registerFunction(0x2A2120u, framepacing_test::stubSetAlarm);
+        runtime.registerFunction(0x2A22C0u, framepacing_test::stubSleep);
+        runtime.registerFunction(0x251330u, framepacing_test::stubNoop);
+        runtime.registerFunction(0x251988u, framepacing_test::stubNoop);
+        runtime.registerFunction(0x251A40u, framepacing_test::stubNoop);
+        runtime.registerFunction(0x289E68u, framepacing_test::stubNoop);
+        runtime.registerFunction(0x10A1A0u, framepacing_test::stubNoop);
+        runtime.registerFunction(0x284BE0u, framepacing_test::stubNoop);
+        runtime.registerFunction(0x27FD38u, framepacing_test::stubNoop);
+        runtime.registerFunction(0x27FC20u, framepacing_test::stubNoop);
+        runtime.registerFunction(0x2BAAD0u, framepacing_test::stubKickOk);
+        runtime.registerFunction(0x2BABF8u, framepacing_test::stubNoop);
+        runtime.registerFunction(0x251328u, framepacing_test::stubFlipCb);
+        runtime.registerFunction(0x249EE8u, framepacing_test::stubNoop);
+
+        msae::decomp::framepacing::installHooks(runtime);
+        if (msae::decomp::framepacing::isEnabled())
+        {
+            uint8_t *rdram = runtime.memory().getRDRAM();
+            // 0x2841E0: iWakeupThread(a2)
+            {
+                framepacing_test::g_wakeupTid = 0u;
+                R5900Context ctx{};
+                msae::decomp::setRegU32(&ctx, 6, 12u);
+                msae::decomp::callGuestAddress(0x2841E0u, rdram, &ctx, &runtime);
+                check(framepacing_test::g_wakeupTid == 12u, "framepacing_2841E0", "wakes threadId in $a2");
+            }
+            // 0x284208: GetThreadId -> SetAlarm((ticks<<4)&0xFFF0, 0x2841E0, tid) -> SleepThread
+            {
+                framepacing_test::g_sleepCalls = 0u;
+                R5900Context ctx{};
+                msae::decomp::setRegU32(&ctx, 4, 20u);
+                msae::decomp::callGuestAddress(0x284208u, rdram, &ctx, &runtime);
+                check(framepacing_test::g_setAlarmTicks == 320u &&
+                          framepacing_test::g_setAlarmHandler == 0x2841E0u &&
+                          framepacing_test::g_setAlarmArg == 7u &&
+                          framepacing_test::g_sleepCalls == 1u,
+                      "framepacing_284208", "schedules SetAlarm with 0x2841E0 and sleeps");
+            }
+            // 0x249B80: full sync, GIF qword copy, uncached pointer patch, double-buffer flip
+            {
+                constexpr uint32_t kDmaBuf = 0x00190000u;
+                constexpr uint32_t kDmaMem = 0x00191000u;
+                constexpr uint32_t kGsCtx = 0x00194000u;
+                msae::decomp::writeU32(rdram, 0x0032C18Cu, 0u); // VBlank clear
+                msae::decomp::writeU32(rdram, 0x0032C188u, 0u);
+                msae::decomp::writeU32(rdram, 0x0032C198u, 0u);
+                msae::decomp::writeU32(rdram, 0x0032C190u, 1u);
+                msae::decomp::writeU32(rdram, 0x0032C1ECu, kDmaBuf);
+                msae::decomp::writeU32(rdram, 0x0032C1E8u, kGsCtx);
+                msae::decomp::writeU32(rdram, 0x0032C170u, 0x001A0000u);
+                msae::decomp::writeU32(rdram, 0x0032C174u, 0x001B0000u);
+                msae::decomp::writeU32(rdram, 0x0032C178u, 0x12345678u);
+                msae::decomp::writeU32(rdram, 0x0032D990u, 0u);
+                msae::decomp::writeU32(rdram, 0x0032C1E0u, 41u);
+
+                msae::decomp::writeU32(rdram, kDmaBuf + 0x00u, kDmaMem);
+                msae::decomp::writeU32(rdram, kDmaBuf + 0x10u, kDmaMem);
+                msae::decomp::writeU32(rdram, kDmaBuf + 0x18u, 0x2000u);
+                msae::decomp::writeU64(rdram, kGsCtx + 0x640u, 0x1122334455667788ull);
+                msae::decomp::writeU64(rdram, kGsCtx + 0x650u, 0xAABBCCDDEEFF0011ull);
+
+                framepacing_test::g_kickCalls = 0u;
+                framepacing_test::g_flipCallbackIdx = 99u;
+                R5900Context ctx{};
+                msae::decomp::setRegU32(&ctx, 4, 0u);
+                msae::decomp::setRegU32(&ctx, 5, 0u);
+                msae::decomp::setRegU32(&ctx, 6, 0u);
+                msae::decomp::callGuestAddress(0x249B80u, rdram, &ctx, &runtime);
+
+                check(framepacing_test::g_kickCalls == 1u, "framepacing_249B80_kick", "kicked 32-byte GIF packet");
+                check(msae::decomp::readU64(rdram, kDmaMem) == 0x1122334455667788ull &&
+                          msae::decomp::readU64(rdram, kDmaMem + 16u) == 0xAABBCCDDEEFF0011ull,
+                      "framepacing_249B80_qwords", "copied 2 qwords from gsCtx+0x640..0x65F");
+                check(msae::decomp::readU32(rdram, kGsCtx + 0x484u) == ((kDmaMem | 0x20000000u) + 24u),
+                      "framepacing_249B80_uncached", "stored uncached cur+24 to gsCtx+0x484");
+                check(msae::decomp::readU32(rdram, kDmaBuf + 0x10u) == kDmaMem + 32u,
+                      "framepacing_249B80_advance", "advanced DMA cursor by 32 bytes");
+                check(msae::decomp::readU32(rdram, 0x0032D990u) == 1u &&
+                          framepacing_test::g_flipCallbackIdx == 1u &&
+                          msae::decomp::readU32(rdram, 0x0032C17Cu) == 0x001B0000u &&
+                          msae::decomp::readU32(rdram, 0x0032C180u) == 0x001A0000u,
+                      "framepacing_249B80_flip", "flipped double-buffer index and pointers");
+                check(msae::decomp::readU32(rdram, 0x0032C1E0u) == 42u &&
+                          msae::decomp::readU32(rdram, 0x0032C18Cu) == 1u,
+                      "framepacing_249B80_counter", "incremented frame counter and armed VBlank flag");
+            }
+        }
+    }
 } // namespace
 
 int main()
@@ -1352,6 +1872,9 @@ int main()
     testVoiceAndReverbModules();
     testGraphicsEnhancements();
     testRuntimeHooksAndScheduler();
+    testSoundBankModule();
+    testVehicleSkinModule();
+    testFramePacingModule();
 
     if (g_failures == 0)
     {

@@ -1503,44 +1503,336 @@ namespace ps2_vu1_hle
             storeQ(vuData, 98u, ls.vf[5]);
         }
 
-        // 0x24c0: Vehicle setup loader -> matrix concat + inverse-world + UV init + mode dispatch.
+        // 0x0098..0x0478: 32px-wide vertical strip rect/sprite emitter (reached from 0x24c0 when vi04 & 0x20).
+        // Supports both untextured (vi04 & 0x40 == 0 -> 0x0290) and textured (vi04 & 0x40 != 0 -> 0x0480).
+        bool runSpriteStrip0098(LocalState &ls, Vu1HleLegContext &ctx, uint32_t top)
+        {
+            uint8_t *vuData = ctx.vuData;
+            const int32_t vi04 = ls.vi[4];
+
+            ls.vi[14] = 0x13;
+            ls.vi[1] = static_cast<int32_t>(top);
+            ls.vi[8] = s16(readU16(vuData, static_cast<uint32_t>(ls.vi[1]), 0u));
+            ls.vi[3] = 2;
+            ls.vi[2] = ls.vi[3] & vi04;
+            ls.vi[5] = 0x7FFF;
+            ls.vi[8] &= ls.vi[5];
+            if (ls.vi[2] != 0)
+            {
+                ls.vi[1] = s16(static_cast<uint32_t>(ls.vi[1] + 1 + ls.vi[8]));
+            }
+
+            ls.vi[3] = 0x40;
+            ls.vi[2] = ls.vi[3] & vi04;
+            int32_t vi11 = ls.vi[1];
+
+            auto ftoi4Vec = [](__m128 v) -> __m128
+            {
+                return _mm_castsi128_ps(_mm_cvttps_epi32(_mm_mul_ps(v, _mm_set1_ps(16.0f))));
+            };
+            auto ftoi4XyKeepZw = [](__m128 v) -> __m128
+            {
+                const __m128i conv = _mm_cvttps_epi32(_mm_mul_ps(v, _mm_set1_ps(16.0f)));
+                const __m128i mask = _mm_set_epi32(0, 0, -1, -1);
+                return _mm_castsi128_ps(_mm_or_si128(
+                    _mm_and_si128(conv, mask),
+                    _mm_andnot_si128(mask, _mm_castps_si128(v))));
+            };
+            auto macZeroX = [](float v) -> bool
+            {
+                uint32_t bits = 0u;
+                std::memcpy(&bits, &v, sizeof(bits));
+                return (bits & 0x7FFFFFFFu) == 0u;
+            };
+            auto macSignX = [](float v) -> bool
+            {
+                uint32_t bits = 0u;
+                std::memcpy(&bits, &v, sizeof(bits));
+                return (bits & 0x80000000u) != 0u;
+            };
+
+            constexpr int kMaxStrips = 128;
+
+            if (ls.vi[2] == 0)
+            {
+                // 0x0110..0x0288: untextured 32px vertical strips (RGBAQ + XYZ2)
+                alignas(16) float f8[4], f9[4];
+                const __m128 vf8 = loadQ(vuData, static_cast<uint32_t>(vi11));
+                vi11 = s16(static_cast<uint32_t>(vi11 + 1));
+                const __m128 vf9 = loadQ(vuData, static_cast<uint32_t>(vi11));
+                vi11 = s16(static_cast<uint32_t>(vi11 + 1));
+                _mm_store_ps(f8, vf8);
+                _mm_store_ps(f9, vf9);
+
+                // Sanity check to prevent runaway loops on invalid/synthetic test data
+                if (!std::isfinite(f8[0]) || !std::isfinite(f8[3]) || !std::isfinite(f9[0]))
+                    return false;
+                if (f9[0] > f8[3] + 32.0f * static_cast<float>(kMaxStrips))
+                    return false;
+
+                int32_t vi10 = s16(readU16(vuData, 32u, 0u));
+                const int32_t vi5 = vi10;
+                const __m128 vf10 = loadQ(vuData, 34u);
+                const __m128 vf11 = loadQ(vuData, static_cast<uint32_t>(vi11 + 1));
+                const __m128 vf12 = loadQ(vuData, 35u);
+
+                float f14[4] = {f8[0], f8[1], f9[2], 0.0f};
+                float f15[4] = {f8[3], f9[1], f9[2], 0.0f};
+                const float initDiff = f8[0] - f8[3];
+
+                storeQ(vuData, static_cast<uint32_t>(vi10++), vf10);
+                storeQ(vuData, static_cast<uint32_t>(vi10++), vf11);
+                storeQ(vuData, static_cast<uint32_t>(vi10++), vf12);
+
+                int32_t vi6 = 0;
+                const int32_t vi7 = static_cast<int32_t>(static_cast<int16_t>(0x8000u));
+                int32_t vi1 = macZeroX(initDiff) ? 8 : 0;
+                int32_t vi2 = ls.vi[2];
+                int32_t outVi4 = vi04;
+
+                bool enterLoop = true;
+                if (vi1 == 0)
+                {
+                    const __m128 vf16 = ftoi4Vec(_mm_loadu_ps(f14));
+                    const __m128 vf17 = ftoi4Vec(_mm_loadu_ps(f15));
+                    vi6 = s16(static_cast<uint32_t>(vi6 + 2));
+                    storeQ(vuData, static_cast<uint32_t>(vi10++), vf16);
+                    storeQ(vuData, static_cast<uint32_t>(vi10++), vf17);
+                    const float rem = f9[0] - f15[0];
+                    vi1 = macZeroX(rem) ? 8 : 0;
+                    if (vi1 != 0)
+                        enterLoop = false;
+                }
+
+                if (enterLoop)
+                {
+                    outVi4 = 0x80;
+                    f14[0] = f15[0];
+                    float f18x = f15[0] + 32.0f;
+                    vi6 = s16(static_cast<uint32_t>(vi6 + 2));
+                    __m128 vf16 = ftoi4Vec(_mm_loadu_ps(f14));
+                    for (int iter = 0; iter < kMaxStrips; ++iter)
+                    {
+                        f15[0] = (f18x < f9[0]) ? f18x : f9[0];
+                        const float diff = f9[0] - f18x;
+                        storeQ(vuData, static_cast<uint32_t>(vi10++), vf16);
+                        const __m128 vf17 = ftoi4Vec(_mm_loadu_ps(f15));
+                        vi1 = macZeroX(diff) ? 8 : 0;
+                        vi2 = macSignX(diff) ? 0x80 : 0;
+                        f14[0] = f15[0];
+                        f18x = f15[0] + 32.0f;
+                        storeQ(vuData, static_cast<uint32_t>(vi10++), vf17);
+                        if (vi1 != 0)
+                            break;
+                        // 0x0240 is the delay slot of IBEQ vi2, vi0, 0x1f0: executes even when not taken.
+                        vf16 = ftoi4Vec(_mm_loadu_ps(f14));
+                        vi6 = s16(static_cast<uint32_t>(vi6 + 2));
+                        if (vi2 != 0)
+                            break;
+                    }
+                    ls.i = 32.0f;
+                }
+
+                vi6 = s16(static_cast<uint32_t>(vi6 | vi7));
+                writeU16(vuData, static_cast<uint32_t>(vi5 + 2), 0u, static_cast<uint16_t>(vi6));
+                const uint16_t oldY = readU16(vuData, 32u, 1u);
+                writeU16(vuData, 32u, 1u, static_cast<uint16_t>(vi5));
+                ctx.xgkick(ctx.xgkickUser, static_cast<uint32_t>(vi5) & 0x3FFu);
+                writeU16(vuData, 32u, 0u, oldY);
+
+                ls.vi[1] = vi1;
+                ls.vi[2] = vi2;
+                ls.vi[3] = 8;
+                ls.vi[4] = outVi4;
+                ls.vi[5] = vi5;
+                ls.vi[6] = vi6;
+                ls.vi[7] = s16(oldY);
+                ls.vi[10] = s16(static_cast<uint32_t>(vi10));
+                ls.vi[11] = vi11;
+                storeLocalState(ls, ctx.state);
+                ctx.state->pc = 0x0290u;
+                ctx.cyclesExecuted = 90ull;
+                return true;
+            }
+            else
+            {
+                // 0x0290..0x0478: textured 32px vertical strips (UV + XYZ2)
+                alignas(16) float f8[4], f9[4], f10[4];
+                const __m128 vf8 = loadQ(vuData, static_cast<uint32_t>(vi11));
+                vi11 = s16(static_cast<uint32_t>(vi11 + 1));
+                const __m128 vf9 = loadQ(vuData, static_cast<uint32_t>(vi11));
+                vi11 = s16(static_cast<uint32_t>(vi11 + 1));
+                const __m128 vf10 = loadQ(vuData, static_cast<uint32_t>(vi11));
+                vi11 = s16(static_cast<uint32_t>(vi11 + 1));
+                _mm_store_ps(f8, vf8);
+                _mm_store_ps(f9, vf9);
+                _mm_store_ps(f10, vf10);
+
+                if (!std::isfinite(f8[0]) || !std::isfinite(f8[3]) || !std::isfinite(f9[0]))
+                    return false;
+                if (f9[0] > f8[3] + 32.0f * static_cast<float>(kMaxStrips))
+                    return false;
+
+                int32_t vi10 = s16(readU16(vuData, 32u, 0u));
+                const int32_t vi5 = vi10;
+                const __m128 vf11 = loadQ(vuData, 34u);
+                const __m128 vf12 = loadQ(vuData, static_cast<uint32_t>(vi11));
+                const __m128 vf13 = loadQ(vuData, 36u);
+
+                const float dxTotal = f9[0] - f8[0];
+                const float qVal = vuDiv1Over(dxTotal);
+                const float initDiff = f8[0] - f8[3];
+                const float du = f10[2] - f10[0];
+                const float duPer32 = (du * qVal) * 32.0f;
+
+                float f14[4] = {f8[0], f8[1], f9[2], 0.0f};
+                float f15[4] = {f8[3], f9[1], f9[2], 0.0f};
+                float f20[4] = {f10[0], f10[1], 0.0f, 0.0f};
+                float f21[4] = {f9[3], f10[3], 0.0f, 0.0f};
+
+                storeQ(vuData, static_cast<uint32_t>(vi10++), vf11);
+                storeQ(vuData, static_cast<uint32_t>(vi10++), vf12);
+                storeQ(vuData, static_cast<uint32_t>(vi10++), vf13);
+
+                uint32_t f8zBits = 0u;
+                std::memcpy(&f8zBits, &f8[2], sizeof(f8zBits));
+                int32_t vi8 = s16(f8zBits & 0xFFFFu);
+                int32_t vi6 = 0;
+                const int32_t vi7 = static_cast<int32_t>(static_cast<int16_t>(0x8000u));
+                int32_t vi1 = macZeroX(initDiff) ? 8 : 0;
+                int32_t vi2 = ls.vi[2];
+                int32_t outVi4 = vi04;
+
+                bool enterLoop = true;
+                if (vi1 == 0)
+                {
+                    const __m128 vf16 = ftoi4Vec(_mm_loadu_ps(f14));
+                    const __m128 vf17 = ftoi4Vec(_mm_loadu_ps(f15));
+                    const __m128 vf22 = ftoi4XyKeepZw(_mm_loadu_ps(f20));
+                    const __m128 vf23 = ftoi4XyKeepZw(_mm_loadu_ps(f21));
+                    vi6 = s16(static_cast<uint32_t>(vi6 + 2));
+                    storeQ(vuData, static_cast<uint32_t>(vi10 + 0), vf22);
+                    storeQ(vuData, static_cast<uint32_t>(vi10 + 1), vf16);
+                    storeQ(vuData, static_cast<uint32_t>(vi10 + 2), vf23);
+                    storeQ(vuData, static_cast<uint32_t>(vi10 + 3), vf17);
+                    const float rem = f9[0] - f15[0];
+                    vi1 = macZeroX(rem) ? 8 : 0;
+                    vi10 = s16(static_cast<uint32_t>(vi10 + 4));
+                    if (vi1 != 0)
+                        enterLoop = false;
+                }
+
+                if (enterLoop)
+                {
+                    vi8 &= 1;
+                    outVi4 = 0x80;
+                    f14[0] = f15[0];
+                    float f18x = f15[0] + 32.0f;
+                    f20[0] = f21[0];
+                    f21[0] = f21[0] + duPer32;
+                    __m128 vf16 = ftoi4Vec(_mm_loadu_ps(f14));
+                    __m128 vf22 = ftoi4XyKeepZw(_mm_loadu_ps(f20));
+                    for (int iter = 0; iter < kMaxStrips; ++iter)
+                    {
+                        f15[0] = (f18x < f9[0]) ? f18x : f9[0];
+                        vi6 = s16(static_cast<uint32_t>(vi6 + 2));
+                        if (vi8 == 0)
+                            f21[0] = (f21[0] < f10[2]) ? f21[0] : f10[2];
+                        else
+                            f21[0] = (f21[0] > f10[2]) ? f21[0] : f10[2];
+                        const float diff = f9[0] - f18x;
+                        storeQ(vuData, static_cast<uint32_t>(vi10 + 0), vf22);
+                        storeQ(vuData, static_cast<uint32_t>(vi10 + 1), vf16);
+                        const __m128 vf17 = ftoi4Vec(_mm_loadu_ps(f15));
+                        const __m128 vf23 = ftoi4XyKeepZw(_mm_loadu_ps(f21));
+                        vi1 = macZeroX(diff) ? 8 : 0;
+                        vi2 = macSignX(diff) ? 0x80 : 0;
+                        f14[0] = f15[0];
+                        f18x = f15[0] + 32.0f;
+                        f20[0] = f21[0];
+                        storeQ(vuData, static_cast<uint32_t>(vi10 + 3), vf17);
+                        storeQ(vuData, static_cast<uint32_t>(vi10 + 2), vf23);
+                        f21[0] = f21[0] + duPer32;
+                        if (vi1 != 0)
+                            break;
+                        vf16 = ftoi4Vec(_mm_loadu_ps(f14));
+                        vf22 = ftoi4XyKeepZw(_mm_loadu_ps(f20));
+                        vi10 = s16(static_cast<uint32_t>(vi10 + 4));
+                        if (vi2 != 0)
+                            break;
+                    }
+                }
+
+                vi6 = s16(static_cast<uint32_t>(vi6 | vi7));
+                writeU16(vuData, static_cast<uint32_t>(vi5 + 2), 0u, static_cast<uint16_t>(vi6));
+                const uint16_t oldY = readU16(vuData, 32u, 1u);
+                writeU16(vuData, 32u, 1u, static_cast<uint16_t>(vi5));
+                ctx.xgkick(ctx.xgkickUser, static_cast<uint32_t>(vi5) & 0x3FFu);
+                writeU16(vuData, 32u, 0u, oldY);
+
+                ls.q = qVal;
+                ls.i = 32.0f;
+                ls.vi[1] = vi1;
+                ls.vi[2] = vi2;
+                ls.vi[3] = 8;
+                ls.vi[4] = outVi4;
+                ls.vi[5] = vi5;
+                ls.vi[6] = vi6;
+                ls.vi[7] = s16(oldY);
+                ls.vi[8] = vi8;
+                ls.vi[10] = s16(static_cast<uint32_t>(vi10));
+                ls.vi[11] = vi11;
+                storeLocalState(ls, ctx.state);
+                ctx.state->pc = 0x0480u;
+                ctx.cyclesExecuted = 120ull;
+                return true;
+            }
+        }
+
+        // 0x24c0: Vehicle setup loader -> matrix concat + inverse-world + UV init + mode dispatch
+        // (and 0x0098 32px sprite-strip emitter when vi04 & 0x20).
         bool runLoaderLeg24c0(Vu1HleLegContext &ctx)
         {
             VU1State *st = ctx.state;
             uint8_t *vuData = ctx.vuData;
 
             const int32_t vi04 = s16(readU16(vuData, 65u, 2u));
-            // Bit 5 (0x20) invokes 0x0098 (screen clear/rect with internal E-bit); keep on JIT.
-            if ((vi04 & 0x20) != 0)
+            const bool isSpriteStrip = ((vi04 & 0x20) != 0);
+            // 0x0098 relies on PS2 4-cycle FMAC flag latency; skip only during JIT-vs-HLE diffing.
+            if (isSpriteStrip && kernelHleDiffEnabled())
                 return false;
 
-            const int32_t vi09 = s16(readU16(vuData, 65u, 3u));
+            int32_t vi09 = 0;
             uint32_t nextPc = 0u;
             int32_t finalVi03 = 0;
-            switch (vi09)
+            if (!isSpriteStrip)
             {
-            case 0:
-                nextPc = 0x2860u;
-                finalVi03 = 1;
-                break;
-            case 1:
-                nextPc = 0x2928u;
-                finalVi03 = 2;
-                break;
-            case 2:
-                nextPc = 0x2b40u;
-                finalVi03 = 3;
-                break;
-            case 3:
-                nextPc = 0x2cb8u;
-                finalVi03 = 8;
-                break;
-            case 8:
-                nextPc = 0x31b0u;
-                finalVi03 = 8;
-                break;
-            default:
-                return false;
+                vi09 = s16(readU16(vuData, 65u, 3u));
+                switch (vi09)
+                {
+                case 0:
+                    nextPc = 0x2860u;
+                    finalVi03 = 1;
+                    break;
+                case 1:
+                    nextPc = 0x2928u;
+                    finalVi03 = 2;
+                    break;
+                case 2:
+                    nextPc = 0x2b40u;
+                    finalVi03 = 3;
+                    break;
+                case 3:
+                    nextPc = 0x2cb8u;
+                    finalVi03 = 8;
+                    break;
+                case 8:
+                    nextPc = 0x31b0u;
+                    finalVi03 = 8;
+                    break;
+                default:
+                    return false;
+                }
             }
 
             LocalState ls;
@@ -1585,6 +1877,11 @@ namespace ps2_vu1_hle
                 writeU16(vuData, 32u, 1u, kickBlock);
                 writeU16(vuData, 32u, 0u, oldY);
                 ls.vi[2] = s16(dstBlock);
+            }
+
+            if (isSpriteStrip)
+            {
+                return runSpriteStrip0098(ls, ctx, top);
             }
 
             // 0x2518..0x2550 (bit 5 known clear)
@@ -1721,6 +2018,72 @@ namespace ps2_vu1_hle
             return true;
         }
 
+        // Cleanly separated Overlay B pipeline stages so unpacked vertices/normals/lighting/env-map
+        // remain decoupled from final MVP transform & gsVu1Program GPU vertex shader offload.
+        struct OverlayBStageDesc
+        {
+            uint32_t entryPc = 0u;
+            uint32_t top = 0u;
+            uint32_t count = 0u;
+            int32_t vi04 = 0;
+            bool usesBodyPrep26b8 = false;
+            bool twoPass = false;
+            bool pass2EnvMap = false;
+            bool modulateColor = false;
+            int32_t clipperVi14 = 0;
+        };
+
+        void runOverlayBStageUnpack(LocalState &ls, uint8_t *vuData, const OverlayBStageDesc &desc)
+        {
+            const bool floatPos = ((desc.vi04 & 16) != 0);
+            const bool hasVertexColor = desc.usesBodyPrep26b8 && ((desc.vi04 & 8) == 0);
+            runUnpacker(ls, vuData, desc.top, desc.count, !floatPos, hasVertexColor);
+        }
+
+        void runOverlayBStageLighting(LocalState &ls, uint8_t *vuData, const OverlayBStageDesc &desc)
+        {
+            if (!desc.usesBodyPrep26b8)
+                return;
+            const bool hasVertexColor = ((desc.vi04 & 8) == 0);
+            runDirLighting(ls, vuData, desc.top, desc.count, hasVertexColor);
+            if ((desc.vi04 & 256) != 0)
+            {
+                runPointLight0da0(ls, vuData, desc.top, desc.count);
+            }
+            ls.vi[2] = s16(readU16(vuData, 96u, 0u));
+        }
+
+        void runOverlayBStageEnvMap(LocalState &ls, uint8_t *vuData, const OverlayBStageDesc &desc)
+        {
+            if (desc.pass2EnvMap)
+            {
+                runEnvMap2270(ls, vuData, desc.top, desc.count);
+            }
+        }
+
+        void runOverlayBStageTransformAndEmit(LocalState &ls,
+                                              Vu1HleLegContext &ctx,
+                                              const OverlayBStageDesc &desc,
+                                              DirectRingBuffer &directBuf)
+        {
+            uint8_t *vuData = ctx.vuData;
+            directBuf.active = checkDirectEligibleTag(ctx, vuData, desc.top, desc.count, directBuf.hdr);
+            const bool canGpuVu1Pass =
+                directBuf.active && !kernelHleDiffEnabled() &&
+                ctx.gpuVu1Chunk != nullptr &&
+                (directBuf.hdr.pre == 0u || (directBuf.hdr.primReg & 0x7u) == 4u) &&
+                desc.count >= 3u && desc.count <= DirectRingBuffer::kMaxVerts;
+            if (canGpuVu1Pass)
+            {
+                prepareGpuVu1VehiclePass(ls, ctx, desc.top, desc.count, desc.modulateColor, directBuf);
+            }
+            else
+            {
+                directBuf.gpuMode = false;
+                runVertexKernel(ls, vuData, desc.top, desc.count, desc.modulateColor, &directBuf);
+            }
+        }
+
         // Body legs: 0x2860 (mode 0), 0x2928 (mode 1), 0x2b40 (mode 2), 0x2cb8 (mode 3), 0x31b0 (mode 8).
         bool runBodyLegOverlayB(Vu1HleLegContext &ctx, uint32_t entryPc)
         {
@@ -1737,18 +2100,29 @@ namespace ps2_vu1_hle
             if (count == 0u || count > 256u)
                 return false;
 
-            const bool usesBodyPrep26b8 = (entryPc == 0x2860u || entryPc == 0x2b40u || entryPc == 0x2cb8u);
-            const bool twoPass = (entryPc != 0x2860u);
-            const bool pass2EnvMap = (entryPc == 0x2928u || entryPc == 0x2cb8u);
-            const bool modulateColor = usesBodyPrep26b8; // 0x1208 vs 0x10d0
-            const int32_t clipperVi14 = modulateColor ? 0x676 : 0x3c7;
+            OverlayBStageDesc desc{};
+            desc.entryPc = entryPc;
+            desc.top = top;
+            desc.count = count;
+            desc.vi04 = vi04;
+            desc.usesBodyPrep26b8 = (entryPc == 0x2860u || entryPc == 0x2b40u || entryPc == 0x2cb8u);
+            desc.twoPass = (entryPc != 0x2860u);
+            desc.pass2EnvMap = (entryPc == 0x2928u || entryPc == 0x2cb8u);
+            desc.modulateColor = desc.usesBodyPrep26b8; // 0x1208 vs 0x10d0
+            desc.clipperVi14 = desc.modulateColor ? 0x676 : 0x3c7;
 
             LocalState ls;
             loadLocalState(ls, st);
+            ls.vi[3] = 4;
             ls.vi[6] = static_cast<int32_t>(top);
             ls.vi[7] = vi07Raw;
+            if (desc.usesBodyPrep26b8)
+            {
+                // BAL vi14, 0x26b8 sets vi14 = (entryPc + 16) / 8 (0x50e, 0x56a, 0x599)
+                ls.vi[14] = static_cast<int32_t>((entryPc + 16u) >> 3);
+            }
 
-            // ---- Frustum cull (0x0870) unless vi04 & 4 ----
+            // ---- Stage 0: Frustum cull (0x0870) unless vi04 & 4 ----
             if ((vi04 & 4) != 0)
             {
                 ls.vi[2] = 2;
@@ -1758,13 +2132,18 @@ namespace ps2_vu1_hle
             }
             else
             {
+                if (!desc.usesBodyPrep26b8)
+                {
+                    // 0x2928 & 0x31b0 load vi14 = 0x10e (0x0870 >> 3) for JALR vi15, vi14
+                    ls.vi[14] = 0x10e;
+                }
                 runFrustumCull0870(ls, vuData, top);
                 ls.vi[10] = 0x7FFF;
                 if (ls.vi[2] == vi05Entry)
                 {
                     // Culled batch: loop back to E-bit stop!
                     ls.vi[4] = s16(readU16(vuData, 65u, 2u));
-                    if (twoPass)
+                    if (desc.twoPass)
                     {
                         // Modes 1/2/3/8 jump back to setupPass1Globals before their E-bit.
                         setupPass1Globals(ls, vuData);
@@ -1781,43 +2160,17 @@ namespace ps2_vu1_hle
                 ls.vi[7] = static_cast<int32_t>(count);
             }
 
-            // ---- Unpack + optional lighting ----
-            if (usesBodyPrep26b8)
-            {
-                const bool normalsOnly = ((vi04 & 8) != 0);
-                const bool floatPos = ((vi04 & 16) != 0);
-                runUnpacker(ls, vuData, top, count, !floatPos, !normalsOnly);
-                runDirLighting(ls, vuData, top, count, !normalsOnly);
-                if ((vi04 & 256) != 0)
-                {
-                    runPointLight0da0(ls, vuData, top, count);
-                }
-                ls.vi[2] = s16(readU16(vuData, 96u, 0u));
-            }
-            else
-            {
-                // 0x2928 & 0x31b0: unpacker 0x2e00 / 0x2ed0 only (no lighting pass)
-                const bool floatPos = ((vi04 & 16) != 0);
-                runUnpacker(ls, vuData, top, count, !floatPos, false);
-            }
+            // ---- Stage 1 & 2: Unpack positions/normals + Lighting ----
+            runOverlayBStageUnpack(ls, vuData, desc);
+            runOverlayBStageLighting(ls, vuData, desc);
 
-            // ---- Pass 1: Vertex kernel -> optional 0x1368 clip -> 0x3120 XGKICK (or GPU VU1 HLE / Direct VBO) ----
+            // ---- Stage 3 (Pass 1): Transform/Emit -> optional 0x1368 clip -> 0x3120 XGKICK ----
+            if (entryPc == 0x31b0u)
+            {
+                ls.vi[14] = 0x21a;
+            }
             DirectRingBuffer directBuf;
-            directBuf.active = checkDirectEligibleTag(ctx, vuData, top, count, directBuf.hdr);
-            const bool canGpuVu1Pass =
-                directBuf.active && !kernelHleDiffEnabled() &&
-                ctx.gpuVu1Chunk != nullptr &&
-                (directBuf.hdr.pre == 0u || (directBuf.hdr.primReg & 0x7u) == 4u) &&
-                count >= 3u && count <= DirectRingBuffer::kMaxVerts;
-            if (canGpuVu1Pass)
-            {
-                prepareGpuVu1VehiclePass(ls, ctx, top, count, modulateColor, directBuf);
-            }
-            else
-            {
-                directBuf.gpuMode = false;
-                runVertexKernel(ls, vuData, top, count, modulateColor, &directBuf);
-            }
+            runOverlayBStageTransformAndEmit(ls, ctx, desc, directBuf);
 
             const int32_t pass1ClipRet =
                 (entryPc == 0x2860u) ? 0x519 :
@@ -1834,38 +2187,29 @@ namespace ps2_vu1_hle
             ls.vi[3] = 128;
             ls.vi[1] = vi04 & 128;
             ls.vi[2] = clipStatus1;
-            if (ls.vi[1] == 0 && ls.vi[2] != 0)
+            if (ls.vi[1] == 0)
             {
-                if (!runSecondaryClip1368(ls, ctx, top, clipperVi14, pass1ClipRet, &directBuf))
+                ls.vi[14] = desc.clipperVi14;
+                if (ls.vi[2] != 0)
                 {
-                    return false;
+                    if (!runSecondaryClip1368(ls, ctx, top, desc.clipperVi14, pass1ClipRet, &directBuf))
+                    {
+                        return false;
+                    }
                 }
             }
             runXgkickSwap3120(ls, ctx, pass1KickRet, &directBuf);
 
-            // ---- Pass 2 (modes 1, 2, 3, 8) ----
-            if (twoPass)
+            // ---- Stage 4 (Pass 2 for modes 1, 2, 3, 8): EnvMap + Transform/Emit + Clip + XGKICK ----
+            if (desc.twoPass)
             {
                 setupPass2Globals(ls, vuData, top);
-                if (pass2EnvMap)
+                runOverlayBStageEnvMap(ls, vuData, desc);
+                if (entryPc == 0x31b0u)
                 {
-                    runEnvMap2270(ls, vuData, top, count);
+                    ls.vi[14] = 0x21a;
                 }
-                directBuf.active = checkDirectEligibleTag(ctx, vuData, top, count, directBuf.hdr);
-                const bool canGpuVu1Pass2 =
-                    directBuf.active && !kernelHleDiffEnabled() &&
-                    ctx.gpuVu1Chunk != nullptr &&
-                    (directBuf.hdr.pre == 0u || (directBuf.hdr.primReg & 0x7u) == 4u) &&
-                    count >= 3u && count <= DirectRingBuffer::kMaxVerts;
-                if (canGpuVu1Pass2)
-                {
-                    prepareGpuVu1VehiclePass(ls, ctx, top, count, modulateColor, directBuf);
-                }
-                else
-                {
-                    directBuf.gpuMode = false;
-                    runVertexKernel(ls, vuData, top, count, modulateColor, &directBuf);
-                }
+                runOverlayBStageTransformAndEmit(ls, ctx, desc, directBuf);
 
                 // Reload vi04 from 65.z in delay slot of Pass 2 kernel call
                 const int32_t vi04Pass2 = s16(readU16(vuData, 65u, 2u));
@@ -1883,11 +2227,20 @@ namespace ps2_vu1_hle
                     (entryPc == 0x2b40u) ? 0x58d :
                     (entryPc == 0x2cb8u) ? 0x5be : 0x674;
 
-                if (ls.vi[1] == 0 && ls.vi[2] != 0)
+                if (ls.vi[1] == 0)
                 {
-                    if (!runSecondaryClip1368(ls, ctx, top, clipperVi14, pass2ClipRet, &directBuf))
+                    ls.vi[14] = desc.clipperVi14;
+                    if (entryPc == 0x31b0u)
                     {
-                        return false;
+                        // 0x3368 sets vi13 = 0x26d (0x1368 >> 3) before IBEQ vi2, vi0
+                        ls.vi[13] = 0x26d;
+                    }
+                    if (ls.vi[2] != 0)
+                    {
+                        if (!runSecondaryClip1368(ls, ctx, top, desc.clipperVi14, pass2ClipRet, &directBuf))
+                        {
+                            return false;
+                        }
                     }
                 }
                 runXgkickSwap3120(ls, ctx, pass2KickRet, &directBuf);
@@ -1905,7 +2258,8 @@ namespace ps2_vu1_hle
 
             storeLocalState(ls, st);
             st->pc = entryPc;
-            ctx.cyclesExecuted = (twoPass ? 320ull : 180ull) + static_cast<uint64_t>(count) * (twoPass ? 85ull : 50ull);
+            ctx.cyclesExecuted = (desc.twoPass ? 320ull : 180ull) +
+                                 static_cast<uint64_t>(count) * (desc.twoPass ? 85ull : 50ull);
             return true;
         }
     } // namespace

@@ -1,6 +1,7 @@
 #include "Common.h"
 #include "RPC.h"
 #include "../../ps2_iop_transport.h"
+#include "runtime/ps2_multistream_hle.h"
 
 namespace ps2_syscalls
 {
@@ -295,7 +296,9 @@ namespace ps2_syscalls
             g_rpc_clients[clientPtr].sid = rpcId;
         }
 
-        if (!serverPtr && PS2IopTransport::canBindRpc(runtime, rpcId))
+        const bool multiStreamBind =
+            (rpcId == ps2_multistream_hle::kMultiStreamSid && ps2_multistream_hle::isEnabled());
+        if (!serverPtr && (multiStreamBind || PS2IopTransport::canBindRpc(runtime, rpcId)))
         {
             // EE-side servers and HLE routes need a descriptor in guest RAM.
             // With an emulated IOP, only publish it after the IRX has actually
@@ -565,7 +568,10 @@ namespace ps2_syscalls
             request.endFunction = endFunction;
             request.endParameter = endParameter;
 
-            iopResult = PS2IopTransport::handleRpc(runtime, rdram, ctx, request);
+            if (!ps2_multistream_hle::tryHandleRpc(runtime, rdram, request, iopResult))
+            {
+                iopResult = PS2IopTransport::handleRpc(runtime, rdram, ctx, request);
+            }
 
             if (iopResult.signalNowaitCompletion &&
                 (mode & kSifRpcModeNowait) != 0u)
