@@ -641,6 +641,17 @@
                                                 </StackPanel>
                                             </CheckBox>
 
+                                            <CheckBox x:Name="HqReflectionsToggle"
+                                                      Style="{StaticResource ArcticToggleSwitchStyle}"
+                                                      Margin="0,0,0,10"
+                                                      Checked="SettingControl_Changed"
+                                                      Unchecked="SettingControl_Changed">
+                                                <StackPanel>
+                                                    <TextBlock Text="High-Quality Reflections (MSAE_HQ_REFLECTIONS)" FontWeight="SemiBold" Foreground="{StaticResource IceWhiteBrush}" />
+                                                    <TextBlock Text="Per-pixel vehicle clear-coat Fresnel, bicubic envmap filtering &amp; live sun glints" Style="{StaticResource SettingSubtleStyle}" />
+                                                </StackPanel>
+                                            </CheckBox>
+
                                             <CheckBox x:Name="AsyncVif1Toggle"
                                                       Style="{StaticResource ArcticToggleSwitchStyle}"
                                                       Margin="0,0,0,10"

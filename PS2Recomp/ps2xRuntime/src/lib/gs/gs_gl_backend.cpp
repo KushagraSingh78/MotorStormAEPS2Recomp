@@ -69,7 +69,7 @@ namespace
     constexpr size_t kGpuStateUboBytes = 4u << 20u;    // 4 MiB persistent GS state UBO ring
     constexpr size_t kGpuVu1BatchUboBytes = 8u << 20u; // 8 MiB persistent VU1 batch UBO ring
     constexpr uint32_t kPrimRestartIdx = 0xFFFFFFFFu;
-    constexpr uint32_t kGpuVu1MaxBatches = 128u;      // 128 * 112B = 14,336B (< 16 KiB GL 3.3 UBO min)
+    constexpr uint32_t kGpuVu1MaxBatches = 96u;       // 96 * 160B = 15,360B (< 16 KiB GL 3.3 UBO min)
     constexpr uint32_t kMaxCoalescedVerts = 65532u;
     constexpr GLenum kGlTextureMaxAnisotropyExt = 0x84FE;
     constexpr GLenum kGlMaxTextureMaxAnisotropyExt = 0x84FF;
@@ -116,7 +116,7 @@ namespace
         uint8_t b;
         uint8_t a;
         uint32_t batchIndex;
-        uint32_t pad;
+        uint32_t packedNormal;
     };
     static_assert(sizeof(GpuVu1Vertex) == 32, "GpuVu1Vertex must stay tightly packed at 32 bytes");
 
@@ -142,9 +142,12 @@ namespace
         float mvp[16]{};
         float uvFog[4]{};       // .xy = uvBiasXY, .z = fogScale, .w = fogBias
         float gsOffsetZ[4]{};   // .xy = ofx/ofy, .z = invZMax, .w = isXyzf2
-        float fogFallback[4]{}; // .x = curFogNorm
+        float fogFallback[4]{}; // .x = curFogNorm, .yzw = worldCamPos
+        float modelRow0[4]{};   // transposed row 0 of vehicle world model matrix
+        float modelRow1[4]{};   // transposed row 1 of vehicle world model matrix
+        float modelRow2[4]{};   // transposed row 2 of vehicle world model matrix
     };
-    static_assert(sizeof(Vu1BatchData) == 112u, "Vu1BatchData must be 112 bytes (std140 mat4 + 3 vec4)");
+    static_assert(sizeof(Vu1BatchData) == 160u, "Vu1BatchData must be 160 bytes (std140 mat4 + 6 vec4)");
 
     struct GlDrawKey
     {
@@ -185,7 +188,7 @@ namespace
         uint8_t fogR = 0u;
         uint8_t fogG = 0u;
         uint8_t fogB = 0u;
-        uint8_t pad1 = 0u;
+        uint8_t isEnvMapRefl = 0u;
         uint64_t clamp = 0ull;
         uint64_t alpha = 0ull;
         uint64_t test = 0ull;
@@ -564,12 +567,15 @@ struct Vu1BatchData
     mat4 mvp;
     vec4 uvFog;       // xy = uvBiasXY, z = fogScale, w = fogBias
     vec4 gsOffsetZ;   // xy = ofx/ofy, z = invZMax, w = isXyzf2
-    vec4 fogFallback; // x = curFogNorm
+    vec4 fogFallback; // x = curFogNorm, yzw = worldCamPos
+    vec4 modelRow0;
+    vec4 modelRow1;
+    vec4 modelRow2;
 };
 
 layout(std140) uniform Vu1BatchBlock
 {
-    Vu1BatchData uBatches[128];
+    Vu1BatchData uBatches[96];
 };
 
 out vec3 vSTQ;
@@ -1030,6 +1036,435 @@ void main()
 }
 )GLSL";
 
+    constexpr const char *kGsVu1ReflVertexShader = R"GLSL(
+#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aUV;
+layout(location = 2) in vec4 aColor;
+layout(location = 3) in uint aBatchIndex;
+layout(location = 4) in uint aPackedNormal;
+
+layout(std140) uniform GsStateBlock
+{
+    vec4 uInvFbSizeAndPad;
+    vec4 uFogColorAndPad;
+    vec4 uTexaParamsAndPad;
+    ivec4 uTexSizes;
+    ivec4 uClampBounds;
+    ivec4 uAlphaParams;
+    ivec4 uWrapAndModes;
+    ivec4 uTexFlags;
+    ivec4 uTfxFlags;
+    ivec4 uAteFlags;
+    ivec4 uMiscFlags;
+    ivec4 uBlendFlags;
+};
+
+struct Vu1BatchData
+{
+    mat4 mvp;
+    vec4 uvFog;       // xy = uvBiasXY, z = fogScale, w = fogBias
+    vec4 gsOffsetZ;   // xy = ofx/ofy, z = invZMax, w = isXyzf2
+    vec4 fogFallback; // x = curFogNorm, yzw = worldCamPos
+    vec4 modelRow0;
+    vec4 modelRow1;
+    vec4 modelRow2;
+};
+
+layout(std140) uniform Vu1BatchBlock
+{
+    Vu1BatchData uBatches[96];
+};
+
+out vec3 vSTQ;
+out vec4 vColor;
+out float vFog;
+out vec3 vWorldPos;
+out vec3 vWorldNormal;
+out vec3 vWorldCamPos;
+
+vec3 unpackSnorm3x10(uint p)
+{
+    int ix = (int(p) << 22) >> 22;
+    int iy = (int(p >> 10u) << 22) >> 22;
+    int iz = (int(p >> 20u) << 22) >> 22;
+    return vec3(float(ix), float(iy), float(iz)) * (1.0 / 511.0);
+}
+
+void main()
+{
+    Vu1BatchData b = uBatches[aBatchIndex];
+    vec4 clip = b.mvp * vec4(aPos, 1.0);
+    float q;
+    if (clip.w == 0.0)
+    {
+        q = ((floatBitsToUint(clip.w) & 0x80000000u) != 0u) ? -3.402823466e+38 : 3.402823466e+38;
+    }
+    else
+    {
+        q = 1.0 / clip.w;
+    }
+    vec2 scFloat = clamp(clip.xy * q * 16.0, vec2(-2147483520.0), vec2(2147483520.0));
+    ivec2 sc16 = ivec2(trunc(scFloat)) & 0xFFFF;
+    vec2 posXY = vec2(sc16) * (1.0 / 16.0) - b.gsOffsetZ.xy;
+    float zFloat = clamp(clip.z * q * 16.0, -2147483520.0, 2147483520.0);
+    uint rawZ = uint(int(trunc(zFloat)));
+    uint zInt = (b.gsOffsetZ.w > 0.5) ? ((rawZ >> 4u) & 0xFFFFFFu) : rawZ;
+    float zNorm = clamp(float(zInt) * b.gsOffsetZ.z, 0.0, 1.0);
+    vec2 ndc = posXY * uInvFbSizeAndPad.xy * 2.0 - 1.0;
+    gl_Position = vec4(ndc, zNorm * 2.0 - 1.0, 1.0);
+    float qSafe = (q == 0.0) ? 1.0 : q;
+    vSTQ = vec3((aUV + b.uvFog.xy) * q, qSafe);
+    vColor = aColor;
+    if (b.gsOffsetZ.w > 0.5)
+    {
+        float fogRaw = clamp((clip.w - b.uvFog.w) * b.uvFog.z, 0.0, 0.99609375);
+        uint fog12 = uint(int(trunc(fogRaw * 4096.0)));
+        vFog = float((fog12 >> 4u) & 0xFFu) * (1.0 / 255.0);
+    }
+    else
+    {
+        vFog = b.fogFallback.x;
+    }
+
+    vec4 lp = vec4(aPos, 1.0);
+    vWorldPos = vec3(dot(b.modelRow0, lp), dot(b.modelRow1, lp), dot(b.modelRow2, lp));
+    vec3 ln = unpackSnorm3x10(aPackedNormal);
+    vWorldNormal = vec3(dot(b.modelRow0.xyz, ln), dot(b.modelRow1.xyz, ln), dot(b.modelRow2.xyz, ln));
+    vWorldCamPos = b.fogFallback.yzw;
+}
+)GLSL";
+
+    constexpr const char *kGsVu1ReflFragmentShader = R"GLSL(
+#version 330 core
+in vec3 vSTQ;
+in vec4 vColor;
+in float vFog;
+in vec3 vWorldPos;
+in vec3 vWorldNormal;
+in vec3 vWorldCamPos;
+
+uniform usampler2D uTexIdx;
+uniform sampler2D uClut;
+uniform sampler2D uTexColor;
+uniform sampler2D uDateCopy;
+uniform int uAteDiscardMode;
+uniform vec3 uSunDir;
+uniform vec3 uAmbientRgb;
+
+layout(std140) uniform GsStateBlock
+{
+    vec4 uInvFbSizeAndPad;
+    vec4 uFogColorAndPad;
+    vec4 uTexaParamsAndPad;
+    ivec4 uTexSizes;
+    ivec4 uClampBounds;
+    ivec4 uAlphaParams;
+    ivec4 uWrapAndModes;
+    ivec4 uTexFlags;
+    ivec4 uTfxFlags;
+    ivec4 uAteFlags;
+    ivec4 uMiscFlags;
+    ivec4 uBlendFlags;
+};
+
+#define uInvFbSize (uInvFbSizeAndPad.xy)
+#define uFogColor (uFogColorAndPad.rgb)
+#define uTexaParams (uTexaParamsAndPad.xyz)
+#define uTexSize (uTexSizes.xy)
+#define uActualTexSize (uTexSizes.zw)
+#define uWrapMode (uWrapAndModes.xy)
+#define uTme (uWrapAndModes.z)
+#define uFst (uWrapAndModes.w)
+#define uIsPaletted (uTexFlags.x)
+#define uLinearFilter (uTexFlags.y)
+#define uAnisoLevel (uTexFlags.z)
+#define uHwSample (uTexFlags.w)
+#define uTfx (uTfxFlags.x)
+#define uTcc (uTfxFlags.y)
+#define uFge (uTfxFlags.z)
+#define uRttScale (uTfxFlags.w)
+#define uAte (uAteFlags.x)
+#define uAtst (uAteFlags.y)
+#define uAref (uAteFlags.z)
+#define uFba (uAteFlags.w)
+#define uPabe (uMiscFlags.x)
+#define uTexaMode (uMiscFlags.y)
+#define uDate (uMiscFlags.z)
+#define uDatm (uMiscFlags.w)
+#define uShaderBlend (uBlendFlags.x)
+#define uAlphaFix (uBlendFlags.y)
+#define uFpsmisCt24 (uBlendFlags.z)
+#define uPreScaleSrcMode (uBlendFlags.w)
+
+layout(location = 0, index = 0) out vec4 fragColor;
+layout(location = 0, index = 1) out vec4 fragAlpha;
+
+int wrapCoord(int c, int size, int mode, int cmin, int cmax)
+{
+    if (mode == 0)
+        return c & (size - 1);
+    if (mode == 1)
+        return clamp(c, 0, size - 1);
+    if (mode == 2)
+        return clamp(clamp(c, cmin, cmax), 0, size - 1);
+    return ((c & cmin) | cmax) & (size - 1);
+}
+
+int wrapCoordScaled(int c, int size, int mode, int cmin, int cmax, int rs)
+{
+    if (rs <= 1)
+        return wrapCoord(c, size, mode, cmin, cmax);
+    int scaledSize = max(size * rs, 1);
+    if (mode == 0)
+    {
+        int m = c % scaledSize;
+        return (m < 0) ? (m + scaledSize) : m;
+    }
+    if (mode == 1)
+        return clamp(c, 0, scaledSize - 1);
+    if (mode == 2)
+        return clamp(clamp(c, cmin * rs, (cmax + 1) * rs - 1), 0, scaledSize - 1);
+    int baseC = (c >= 0) ? (c / rs) : ((c - rs + 1) / rs);
+    int sub = c - baseC * rs;
+    int wrappedBase = wrapCoord(baseC, size, 3, cmin, cmax);
+    return clamp(wrappedBase * rs + sub, 0, scaledSize - 1);
+}
+
+vec4 fetchTexel(ivec2 coord)
+{
+    if (uIsPaletted != 0)
+    {
+        ivec2 pCoord = ivec2(clamp(coord.x, 0, uActualTexSize.x - 1), clamp(coord.y, 0, uActualTexSize.y - 1));
+        uint idx = texelFetch(uTexIdx, pCoord, 0).r;
+        return texelFetch(uClut, ivec2(int(idx), 0), 0);
+    }
+    ivec2 cCoord = ivec2(clamp(coord.x, 0, max(uActualTexSize.x - 1, 0)), clamp(coord.y, 0, max(uActualTexSize.y - 1, 0)));
+    vec4 t = texelFetch(uTexColor, cCoord, 0);
+    if (uTexaMode == 1)
+    {
+        bool rgbZero = (t.r < 0.002 && t.g < 0.002 && t.b < 0.002);
+        t.a = (uTexaParams.z > 0.5 && rgbZero) ? 0.0 : uTexaParams.x;
+    }
+    else if (uTexaMode == 2)
+    {
+        bool rgbZero = (t.r < 0.002 && t.g < 0.002 && t.b < 0.002);
+        if (t.a >= 0.49)
+            t.a = uTexaParams.y;
+        else
+            t.a = (uTexaParams.z > 0.5 && rgbZero) ? 0.0 : uTexaParams.x;
+    }
+    return t;
+}
+
+vec4 catmullRomWeights(float f)
+{
+    float f2 = f * f;
+    float f3 = f2 * f;
+    return vec4(
+        -0.5 * f + f2 - 0.5 * f3,
+         1.0 - 2.5 * f2 + 1.5 * f3,
+         0.5 * f + 2.0 * f2 - 1.5 * f3,
+        -0.5 * f2 + 0.5 * f3);
+}
+
+vec4 sampleBicubic(vec2 tc, int rs)
+{
+    vec2 s = tc - 0.5;
+    ivec2 p0 = ivec2(floor(s));
+    vec2 f = s - vec2(p0);
+    vec4 wx = catmullRomWeights(f.x);
+    vec4 wy = catmullRomWeights(f.y);
+
+    int ux[4];
+    int vy[4];
+    for (int i = 0; i < 4; ++i)
+    {
+        ux[i] = wrapCoordScaled(p0.x + (i - 1), uTexSize.x, uWrapMode.x, uClampBounds.x, uClampBounds.y, rs);
+        vy[i] = wrapCoordScaled(p0.y + (i - 1), uTexSize.y, uWrapMode.y, uClampBounds.z, uClampBounds.w, rs);
+    }
+
+    vec4 acc = vec4(0.0);
+    for (int j = 0; j < 4; ++j)
+    {
+        vec4 row = fetchTexel(ivec2(ux[0], vy[j])) * wx.x
+                 + fetchTexel(ivec2(ux[1], vy[j])) * wx.y
+                 + fetchTexel(ivec2(ux[2], vy[j])) * wx.z
+                 + fetchTexel(ivec2(ux[3], vy[j])) * wx.w;
+        acc += row * wy[j];
+    }
+    return clamp(acc, 0.0, 1.0);
+}
+
+vec4 sampleGsTexture()
+{
+    if (uHwSample != 0)
+    {
+        float q = (abs(vSTQ.z) > 1.0e-8) ? vSTQ.z : 1.0;
+        return texture(uTexColor, vSTQ.xy / q);
+    }
+
+    vec2 tc;
+    if (uFst != 0)
+    {
+        tc = vSTQ.xy;
+    }
+    else
+    {
+        float q = (abs(vSTQ.z) > 1.0e-8) ? vSTQ.z : 1.0;
+        tc = (vSTQ.xy / q) * vec2(uTexSize);
+    }
+
+    int rs = (uIsPaletted == 0) ? max(uRttScale, 1) : 1;
+    if (rs > 1)
+        tc *= float(rs);
+
+    if (uLinearFilter == 0)
+    {
+        int iu = wrapCoordScaled(int(floor(tc.x)), uTexSize.x, uWrapMode.x, uClampBounds.x, uClampBounds.y, rs);
+        int iv = wrapCoordScaled(int(floor(tc.y)), uTexSize.y, uWrapMode.y, uClampBounds.z, uClampBounds.w, rs);
+        return fetchTexel(ivec2(iu, iv));
+    }
+
+    return sampleBicubic(tc, rs);
+}
+
+bool evalAlphaTest(int aInt)
+{
+    if (uAtst == 0) return false;
+    if (uAtst == 1) return true;
+    if (uAtst == 2) return aInt < uAref;
+    if (uAtst == 3) return aInt <= uAref;
+    if (uAtst == 4) return aInt == uAref;
+    if (uAtst == 5) return aInt >= uAref;
+    if (uAtst == 6) return aInt > uAref;
+    if (uAtst == 7) return aInt != uAref;
+    return true;
+}
+
+void main()
+{
+    if (uDate != 0)
+    {
+        float da = texelFetch(uDateCopy, ivec2(gl_FragCoord.xy), 0).a;
+        int dBit = (da >= 0.499) ? 1 : 0;
+        if (dBit != uDatm)
+            discard;
+    }
+
+    vec4 col = vColor;
+    if (uTme != 0)
+    {
+        vec4 tex = sampleGsTexture();
+        if (uTfx == 0)
+        {
+            col.rgb = clamp(tex.rgb * vColor.rgb * (255.0 / 128.0), 0.0, 1.0);
+            col.a = (uTcc != 0) ? clamp(tex.a * vColor.a * (255.0 / 128.0), 0.0, 1.0) : vColor.a;
+        }
+        else if (uTfx == 1)
+        {
+            col.rgb = tex.rgb;
+            col.a = (uTcc != 0) ? tex.a : vColor.a;
+        }
+        else if (uTfx == 2)
+        {
+            col.rgb = clamp(tex.rgb * vColor.rgb * (255.0 / 128.0) + vColor.a, 0.0, 1.0);
+            col.a = (uTcc != 0) ? clamp(tex.a + vColor.a, 0.0, 1.0) : vColor.a;
+        }
+        else
+        {
+            col.rgb = clamp(tex.rgb * vColor.rgb * (255.0 / 128.0) + vColor.a, 0.0, 1.0);
+            col.a = (uTcc != 0) ? tex.a : vColor.a;
+        }
+    }
+
+    // Per-pixel automotive clear-coat Fresnel, Arctic horizon reflection & live sun specular.
+    float nLen = length(vWorldNormal);
+    float vLen = length(vWorldCamPos - vWorldPos);
+    if (nLen > 1.0e-4 && vLen > 1.0e-4)
+    {
+        vec3 N = vWorldNormal / nLen;
+        vec3 V = (vWorldCamPos - vWorldPos) / vLen;
+        if (dot(N, V) < 0.0)
+            N = -N;
+
+        float NdotV = clamp(dot(N, V), 0.0, 1.0);
+        vec3 R = reflect(-V, N);
+        float fresnel = 0.08 + 0.92 * pow(1.0 - NdotV, 4.0);
+        float envLum = dot(col.rgb, vec3(0.299, 0.587, 0.114));
+        float matMask = smoothstep(0.02, 0.20, envLum + max(vColor.r, max(vColor.g, vColor.b)) * 0.25);
+
+        float horizonT = smoothstep(-0.07, 0.05, R.y);
+        vec3 groundBounce = mix(uAmbientRgb * 0.95, vec3(0.76, 0.83, 0.92), 0.35);
+        vec3 skyZenith = mix(uAmbientRgb * 1.45 + vec3(0.10, 0.16, 0.24), vec3(0.58, 0.80, 1.0), 0.42);
+        vec3 horizonGlow = exp(-abs(R.y) * 14.0) * mix(vec3(0.92, 0.96, 1.0), uAmbientRgb * 2.0 + vec3(0.35), 0.35) * 0.45;
+        vec3 skyRefl = (mix(groundBounce, skyZenith, horizonT) + horizonGlow) * clamp(envLum * 1.65 + 0.25, 0.20, 1.25);
+
+        vec3 L = normalize(-uSunDir);
+        vec3 H = normalize(L + V);
+        float NdotH = max(dot(N, H), 0.0);
+        float NdotL = max(dot(N, L), 0.0);
+        float specTight = pow(NdotH, 140.0) * 1.25;
+        float specBroad = pow(NdotH, 24.0) * 0.28;
+        vec3 sunTint = mix(vec3(1.0, 0.97, 0.92), uAmbientRgb * 1.6 + vec3(0.40), 0.20);
+        vec3 sunSpec = sunTint * (specTight + specBroad) * smoothstep(0.0, 0.18, NdotL) * matMask;
+
+        vec3 envPolished = pow(clamp(col.rgb, 0.0, 1.0), vec3(0.92)) * 1.12;
+        vec3 reflRgb = mix(envPolished, mix(envPolished, skyRefl, 0.40), fresnel) + sunSpec * (0.45 + 0.55 * fresnel);
+        col.rgb = clamp(reflRgb, 0.0, 1.0);
+        col.a = clamp(col.a * (0.76 + 0.62 * fresnel), 0.0, 1.0);
+    }
+
+    if (uFge != 0)
+    {
+        col.rgb = mix(uFogColor, col.rgb, vFog);
+    }
+
+    int aInt = int(floor(col.a * 255.0 + 0.5));
+    if (uAteDiscardMode != 0)
+    {
+        bool pass = evalAlphaTest(aInt);
+        if (uAteDiscardMode == 1 && !pass) discard;
+        if (uAteDiscardMode == 2 && pass) discard;
+    }
+
+    float rawA = col.a;
+    if (uShaderBlend != 0)
+    {
+        if (uPabe == 0 || aInt >= 128)
+        {
+            vec4 dst = texelFetch(uDateCopy, ivec2(gl_FragCoord.xy), 0);
+            vec3 Cs = floor(col.rgb * 255.0 + 0.5);
+            vec3 Cd = floor(dst.rgb * 255.0 + 0.5);
+            int daInt = (uFpsmisCt24 != 0) ? 128 : int(floor(dst.a * 255.0 + 0.5));
+            int cAlpha = (uAlphaParams.z == 0) ? aInt : ((uAlphaParams.z == 1) ? daInt : uAlphaFix);
+            vec3 Av = (uAlphaParams.x == 0) ? Cs : ((uAlphaParams.x == 1) ? Cd : vec3(0.0));
+            vec3 Bv = (uAlphaParams.y == 0) ? Cs : ((uAlphaParams.y == 1) ? Cd : vec3(0.0));
+            vec3 Dv = (uAlphaParams.w == 0) ? Cs : ((uAlphaParams.w == 1) ? Cd : vec3(0.0));
+            vec3 res = clamp(floor(((Av - Bv) * float(cAlpha)) / 128.0) + Dv, 0.0, 255.0);
+            col.rgb = res / 255.0;
+        }
+    }
+    else if (uPreScaleSrcMode == 1)
+    {
+        col.rgb = clamp(col.rgb * (float(aInt) / 128.0), 0.0, 1.0);
+    }
+    else if (uPreScaleSrcMode == 2)
+    {
+        col.rgb = clamp(col.rgb * (float(uAlphaFix) / 128.0), 0.0, 1.0);
+    }
+    if (uFba != 0)
+    {
+        int fbaInt = aInt | 128;
+        col.a = float(fbaInt) / 255.0;
+    }
+
+    fragColor = col;
+    float blendA = (uPabe != 0 && aInt < 128) ? 1.0 : clamp(rawA * (255.0 / 128.0), 0.0, 1.0);
+    fragAlpha = vec4(0.0, 0.0, 0.0, blendA);
+}
+)GLSL";
+
     constexpr const char *kPresentVertexShader = R"GLSL(
 #version 330 core
 out vec2 vUv;
@@ -1348,7 +1783,7 @@ void main()
         uint8_t abe = 0xFFu;
         uint8_t pabe = 0xFFu;
         uint64_t alpha = UINT64_MAX;
-        int lastAteMode[2]{-1, -1}; // [0]=gsProgram, [1]=gsVu1Program
+        int lastAteMode[3]{-1, -1, -1}; // [0]=gsProgram, [1]=gsVu1Program, [2]=gsVu1ReflProgram
 
         bool gsUboValid = false;
         GsStateUbo lastGsUbo{};
@@ -1368,6 +1803,7 @@ void main()
             alpha = UINT64_MAX;
             lastAteMode[0] = -1;
             lastAteMode[1] = -1;
+            lastAteMode[2] = -1;
             gsUboValid = false;
             lastVu1UboOffset = UINT64_MAX;
         }
@@ -1588,6 +2024,7 @@ struct GSGlBackend::Impl
     // OpenGL resources (Render Thread ONLY)
     GLuint gsProgram = 0u;
     GLuint gsVu1Program = 0u;
+    GLuint gsVu1ReflProgram = 0u;
     GLuint presentProgram = 0u;
     GLuint shadowDepthProgram = 0u;
     GLuint shadowReceiveProgram = 0u;
@@ -1719,6 +2156,13 @@ struct GSGlBackend::Impl
     GLint locVu1TexColor = -1;
     GLint locVu1DateCopy = -1;
     GLint locVu1AteDiscardMode = -1;
+    GLint locVu1ReflTexIdx = -1;
+    GLint locVu1ReflClut = -1;
+    GLint locVu1ReflTexColor = -1;
+    GLint locVu1ReflDateCopy = -1;
+    GLint locVu1ReflAteDiscardMode = -1;
+    GLint locVu1ReflSunDir = -1;
+    GLint locVu1ReflAmbientRgb = -1;
     int anisoLevel = 1;
     float maxGpuAniso = 1.0f;
     bool hwTexCacheEnabled = false;
@@ -1999,6 +2443,7 @@ struct GSGlBackend::Impl
         if (emptyVao) glDeleteVertexArrays(1, &emptyVao);
         if (gsProgram) glDeleteProgram(gsProgram);
         if (gsVu1Program) glDeleteProgram(gsVu1Program);
+        if (gsVu1ReflProgram) glDeleteProgram(gsVu1ReflProgram);
         if (presentProgram) glDeleteProgram(presentProgram);
         if (shadowDepthProgram) glDeleteProgram(shadowDepthProgram);
         if (shadowReceiveProgram) glDeleteProgram(shadowReceiveProgram);
@@ -2009,7 +2454,7 @@ struct GSGlBackend::Impl
         if (shadowVbo) glDeleteBuffers(1, &shadowVbo);
         if (shadowEbo) glDeleteBuffers(1, &shadowEbo);
         postProcess.shutdown();
-        gsProgram = gsVu1Program = presentProgram = vao = vu1Vao = emptyVao = 0u;
+        gsProgram = gsVu1Program = gsVu1ReflProgram = presentProgram = vao = vu1Vao = emptyVao = 0u;
         shadowDepthProgram = shadowReceiveProgram = shadowMapFbo = shadowMapTex = shadowReceiveFbo = shadowVao = shadowVbo = shadowEbo = 0u;
         shadowFrames.clear();
         fallbackWhiteTex = fallbackIdxTex = fallbackClutTex = dateCopyTex = 0u;
@@ -3825,6 +4270,39 @@ struct GSGlBackend::Impl
         if (!gsProgram || !gsVu1Program)
             return false;
 
+        // High-quality vehicle Pass-2 reflection shader program (optional, MSAE_HQ_REFLECTIONS)
+        {
+            const GLuint reflVs = compileShader(GL_VERTEX_SHADER, kGsVu1ReflVertexShader, "gs_vu1_refl_vs");
+            const GLuint reflFs = compileShader(GL_FRAGMENT_SHADER, kGsVu1ReflFragmentShader, "gs_vu1_refl_fs");
+            if (reflVs && reflFs)
+            {
+                const GLuint prog = glCreateProgram();
+                glAttachShader(prog, reflVs);
+                glAttachShader(prog, reflFs);
+                if (glBindFragDataLocationIndexed)
+                {
+                    glBindFragDataLocationIndexed(prog, 0, 0, "fragColor");
+                    glBindFragDataLocationIndexed(prog, 0, 1, "fragAlpha");
+                }
+                glLinkProgram(prog);
+                GLint ok = 0;
+                glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+                if (ok)
+                {
+                    gsVu1ReflProgram = prog;
+                }
+                else
+                {
+                    char log[1024]{};
+                    glGetProgramInfoLog(prog, sizeof(log) - 1, nullptr, log);
+                    std::fprintf(stderr, "[gs_gl] gsVu1ReflProgram link error: %s\n", log);
+                    glDeleteProgram(prog);
+                }
+            }
+            if (reflVs) glDeleteShader(reflVs);
+            if (reflFs) glDeleteShader(reflFs);
+        }
+
         // Shadow depth & deferred shadow receiver programs + 2048x2048 shadow map FBO
         {
             const GLuint sdVs = compileShader(GL_VERTEX_SHADER, kShadowDepthVertexShader, "shadow_depth_vs");
@@ -3936,6 +4414,17 @@ struct GSGlBackend::Impl
         locVu1DateCopy = glGetUniformLocation(gsVu1Program, "uDateCopy");
         locVu1AteDiscardMode = glGetUniformLocation(gsVu1Program, "uAteDiscardMode");
 
+        if (gsVu1ReflProgram)
+        {
+            locVu1ReflTexIdx = glGetUniformLocation(gsVu1ReflProgram, "uTexIdx");
+            locVu1ReflClut = glGetUniformLocation(gsVu1ReflProgram, "uClut");
+            locVu1ReflTexColor = glGetUniformLocation(gsVu1ReflProgram, "uTexColor");
+            locVu1ReflDateCopy = glGetUniformLocation(gsVu1ReflProgram, "uDateCopy");
+            locVu1ReflAteDiscardMode = glGetUniformLocation(gsVu1ReflProgram, "uAteDiscardMode");
+            locVu1ReflSunDir = glGetUniformLocation(gsVu1ReflProgram, "uSunDir");
+            locVu1ReflAmbientRgb = glGetUniformLocation(gsVu1ReflProgram, "uAmbientRgb");
+        }
+
         if (glGetUniformBlockIndex && glUniformBlockBinding)
         {
             const GLuint gsBlock0 = glGetUniformBlockIndex(gsProgram, "GsStateBlock");
@@ -3947,6 +4436,15 @@ struct GSGlBackend::Impl
             const GLuint vu1Block = glGetUniformBlockIndex(gsVu1Program, "Vu1BatchBlock");
             if (vu1Block != GL_INVALID_INDEX)
                 glUniformBlockBinding(gsVu1Program, vu1Block, 1u);
+            if (gsVu1ReflProgram)
+            {
+                const GLuint gsBlock2 = glGetUniformBlockIndex(gsVu1ReflProgram, "GsStateBlock");
+                if (gsBlock2 != GL_INVALID_INDEX)
+                    glUniformBlockBinding(gsVu1ReflProgram, gsBlock2, 0u);
+                const GLuint vu1ReflBlock = glGetUniformBlockIndex(gsVu1ReflProgram, "Vu1BatchBlock");
+                if (vu1ReflBlock != GL_INVALID_INDEX)
+                    glUniformBlockBinding(gsVu1ReflProgram, vu1ReflBlock, 1u);
+            }
         }
 
         auto parseBoolEnvLocal = [](const char *name, bool defaultVal) -> bool
@@ -4024,6 +4522,18 @@ struct GSGlBackend::Impl
         glUniform1i(locVu1TexColor, 2);
         glUniform1i(locVu1DateCopy, 3);
         glUniform1i(locVu1AteDiscardMode, 0);
+
+        if (gsVu1ReflProgram)
+        {
+            glUseProgram(gsVu1ReflProgram);
+            glUniform1i(locVu1ReflTexIdx, 0);
+            glUniform1i(locVu1ReflClut, 1);
+            glUniform1i(locVu1ReflTexColor, 2);
+            glUniform1i(locVu1ReflDateCopy, 3);
+            glUniform1i(locVu1ReflAteDiscardMode, 0);
+            glUniform3f(locVu1ReflSunDir, 0.35f, -0.82f, 0.45f);
+            glUniform3f(locVu1ReflAmbientRgb, 0.28f, 0.34f, 0.44f);
+        }
 
         if (resScale > 1u || msae_perf::enabled())
             std::fprintf(stderr, "[gs_gl] resScale=%ux\n", resScale);
@@ -4129,6 +4639,8 @@ struct GSGlBackend::Impl
         {
             glEnableVertexAttribArray(3);
             glVertexAttribIPointer(3, 1, GL_UNSIGNED_INT, sizeof(GpuVu1Vertex), reinterpret_cast<void *>(offsetof(GpuVu1Vertex, batchIndex)));
+            glEnableVertexAttribArray(4);
+            glVertexAttribIPointer(4, 1, GL_UNSIGNED_INT, sizeof(GpuVu1Vertex), reinterpret_cast<void *>(offsetof(GpuVu1Vertex, packedNormal)));
         }
         glBindVertexArray(0);
 
@@ -5594,7 +6106,7 @@ struct GSGlBackend::Impl
             return false;
         }
 
-        if (wantProgram != gsVu1Program && k.tme != 0u && k.tbp0 != k.fbp)
+        if (wantProgram == gsProgram && k.tme != 0u && k.tbp0 != k.fbp)
         {
             auto it = shadowFrames.find(k.tbp0);
             if (it != shadowFrames.end() &&
@@ -5880,8 +6392,8 @@ struct GSGlBackend::Impl
         outWB = wB;
         outWA = wA;
         outZWrite = zWrite;
-        outProgIdx = (wantProgram == gsVu1Program) ? 1 : 0;
-        outLocAteMode = (outProgIdx == 1) ? locVu1AteDiscardMode : locAteDiscardMode;
+        outProgIdx = (wantProgram == gsVu1ReflProgram && gsVu1ReflProgram != 0u) ? 2 : ((wantProgram == gsVu1Program) ? 1 : 0);
+        outLocAteMode = (outProgIdx == 2) ? locVu1ReflAteDiscardMode : ((outProgIdx == 1) ? locVu1AteDiscardMode : locAteDiscardMode);
         return true;
     }
 
@@ -6012,7 +6524,8 @@ struct GSGlBackend::Impl
         int progIdx = 0;
         if (!PrepareDrawState(k, wantProgram, wantVao, sc, dynamicAte, afail, wR, wG, wB, wA, zWrite, locAteMode, progIdx))
             return;
-        if (wantProgram == gsVu1Program && vu1UboOffset != UINT64_MAX && sc.lastVu1UboOffset != vu1UboOffset)
+        const bool isVu1Prog = (wantProgram == gsVu1Program) || (gsVu1ReflProgram != 0u && wantProgram == gsVu1ReflProgram);
+        if (isVu1Prog && vu1UboOffset != UINT64_MAX && sc.lastVu1UboOffset != vu1UboOffset)
         {
             if (glBindBufferRange)
             {
@@ -6021,6 +6534,23 @@ struct GSGlBackend::Impl
                                   static_cast<GLsizeiptr>(static_cast<size_t>(kGpuVu1MaxBatches) * sizeof(Vu1BatchData)));
             }
             sc.lastVu1UboOffset = vu1UboOffset;
+        }
+        if (gsVu1ReflProgram != 0u && wantProgram == gsVu1ReflProgram)
+        {
+            float sunDir[3] = {0.35f, -0.82f, 0.45f};
+            float ambRgb[3] = {0.28f, 0.34f, 0.44f};
+            {
+                std::lock_guard<std::mutex> lock(shadowLightingMutex);
+                if (hasLatestShadowLighting)
+                {
+                    std::memcpy(sunDir, latestShadowSunDir, sizeof(sunDir));
+                    std::memcpy(ambRgb, latestShadowAmbient, sizeof(ambRgb));
+                }
+            }
+            if (locVu1ReflSunDir >= 0)
+                glUniform3f(locVu1ReflSunDir, sunDir[0], sunDir[1], sunDir[2]);
+            if (locVu1ReflAmbientRgb >= 0)
+                glUniform3f(locVu1ReflAmbientRgb, ambRgb[0], ambRgb[1], ambRgb[2]);
         }
         EmitTwoPassOrSingle(k, sc, dynamicAte, afail, wR, wG, wB, wA, zWrite, locAteMode, progIdx, [&]()
         {
@@ -6247,7 +6777,9 @@ struct GSGlBackend::Impl
                 if (useGl && !mdaCount.empty())
                 {
                     const auto t0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                    const GLuint wantProg = (runType == GlCmdType::DrawGpuVu1Strip) ? gsVu1Program : gsProgram;
+                    const GLuint wantProg = (runType == GlCmdType::DrawGpuVu1Strip)
+                                                ? ((dk.isEnvMapRefl != 0u && gsVu1ReflProgram != 0u) ? gsVu1ReflProgram : gsVu1Program)
+                                                : gsProgram;
                     const GLuint wantVao = (runType == GlCmdType::DrawGpuVu1Strip) ? vu1Vao : vao;
                     ExecuteMultiDrawStripElements(dk, wantProg, wantVao, runVu1Off,
                                                   mdaCount.data(), mdeIndices.data(),
@@ -8080,7 +8612,7 @@ namespace msae_gs
             impl->producerClutDirty = false;
         }
 
-        const GlDrawKey key = makeDrawKey(state);
+        GlDrawKey key = makeDrawKey(state);
         const bool allowCoalesce = (key.abe == 0u) || GSGlBackend::Impl::isHardwareBlendSupported(key.abe, key.alpha, key.pabe);
         const GlVertex *srcVerts = stripVerts.data();
         uint32_t remaining = static_cast<uint32_t>(stripVerts.size());
@@ -8853,7 +9385,7 @@ namespace msae_gs
             impl->producerClutDirty = false;
         }
 
-        const GlDrawKey key = makeDrawKey(state);
+        GlDrawKey key = makeDrawKey(state);
         const bool allowCoalesce = (key.abe == 0u) || GSGlBackend::Impl::isHardwareBlendSupported(key.abe, key.alpha, key.pabe);
         const GlVertex *srcVerts = stripVerts.data();
         uint32_t remaining = static_cast<uint32_t>(stripVerts.size());
@@ -9099,7 +9631,11 @@ namespace msae_gs
             impl->DrainCommands(true);
         }
 
-        const GlDrawKey key = makeDrawKey(state);
+        GlDrawKey key = makeDrawKey(state);
+        const bool isEnvRefl = msae_gs::glHqReflectionsEnabled() &&
+                               ((hdr.shadowFlags & 0x08u) != 0u) &&
+                               (impl->gsVu1ReflProgram != 0u);
+        key.isEnvMapRefl = isEnvRefl ? 1u : 0u;
         const bool allowCoalesce = (key.abe == 0u) || GSGlBackend::Impl::isHardwareBlendSupported(key.abe, key.alpha, key.pabe);
         const uint32_t maxIndices = 2u * vertexCount + 2u;
         const size_t vtxBytes = static_cast<size_t>(vertexCount) * sizeof(GpuVu1Vertex);
@@ -9157,6 +9693,15 @@ namespace msae_gs
         }();
         bd.gsOffsetZ[3] = isXyzf2 ? 1.0f : 0.0f;
         bd.fogFallback[0] = curFog / 255.0f;
+        if (isEnvRefl)
+        {
+            bd.fogFallback[1] = hdr.camWorldPos[0];
+            bd.fogFallback[2] = hdr.camWorldPos[1];
+            bd.fogFallback[3] = hdr.camWorldPos[2];
+            bd.modelRow0[0] = hdr.model[0]; bd.modelRow0[1] = hdr.model[4]; bd.modelRow0[2] = hdr.model[8];  bd.modelRow0[3] = hdr.model[12];
+            bd.modelRow1[0] = hdr.model[1]; bd.modelRow1[1] = hdr.model[5]; bd.modelRow1[2] = hdr.model[9];  bd.modelRow1[3] = hdr.model[13];
+            bd.modelRow2[0] = hdr.model[2]; bd.modelRow2[1] = hdr.model[6]; bd.modelRow2[2] = hdr.model[10]; bd.modelRow2[3] = hdr.model[14];
+        }
         std::memcpy(impl->vu1BatchUboPersistentPtr + uboOffset + static_cast<size_t>(batchSlot) * sizeof(Vu1BatchData),
                     &bd, sizeof(bd));
 
@@ -9178,7 +9723,7 @@ namespace msae_gs
             gv.b = rv.b;
             gv.a = rv.a;
             gv.batchIndex = batchSlot;
-            gv.pad = 0u;
+            gv.packedNormal = rv.packedNormal;
         }
 
         impl->directVboTriangles.fetch_add(keptTris, std::memory_order_relaxed);
@@ -9206,7 +9751,7 @@ namespace msae_gs
                 if ((hdr.shadowFlags & 0x01u) != 0u)
                     sf.hasVehicleCaster = true;
             }
-            const bool isVeh = (hdr.shadowFlags & 0x01u) != 0u;
+            const bool isVeh = ((hdr.shadowFlags & 0x01u) != 0u) && ((hdr.shadowFlags & 0x08u) == 0u);
             const bool isWorld = ((hdr.shadowFlags & 0x02u) != 0u) && impl->shadowWorldCastersEnabled;
             if ((isVeh || isWorld) && vertexCount >= 3u)
             {
@@ -9313,6 +9858,31 @@ namespace msae_gs
             if (const char *v = std::getenv("MSAE_DYNAMIC_SHADOWS"))
             {
                 return v[0] != '\0' && v[0] != '0';
+            }
+            return true;
+        }();
+        return s_on;
+    }
+
+    bool glHqReflectionsEnabled()
+    {
+        static const bool s_on = []()
+        {
+            if (const char *dd = std::getenv("MSAE_DECOMP_DIFF"))
+            {
+                if (dd[0] != '\0' && dd[0] != '0')
+                    return false;
+            }
+            if (const char *v = std::getenv("MSAE_HQ_REFLECTIONS"))
+            {
+                if (v[0] == '\0')
+                    return true;
+                if (v[0] == '0' && v[1] == '\0')
+                    return false;
+                if (std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 ||
+                    std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0)
+                    return false;
+                return true;
             }
             return true;
         }();

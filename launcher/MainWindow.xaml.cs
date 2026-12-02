@@ -138,6 +138,7 @@ public partial class MainWindow : Window
             VSyncToggle.IsChecked = _config.VSync;
 
             GfxEnhanceToggle.IsChecked = _config.GfxEnhance;
+            HqReflectionsToggle.IsChecked = _config.HqReflections;
             AsyncVif1Toggle.IsChecked = _config.AsyncVif1;
             RumbleToggle.IsChecked = _config.Rumble;
             ShowFpsToggle.IsChecked = _config.ShowFpsMeter;
@@ -231,6 +232,7 @@ public partial class MainWindow : Window
         _config.VSync = VSyncToggle.IsChecked == true;
 
         _config.GfxEnhance = GfxEnhanceToggle.IsChecked == true;
+        _config.HqReflections = HqReflectionsToggle.IsChecked == true;
         _config.AsyncVif1 = AsyncVif1Toggle.IsChecked == true;
         _config.Rumble = RumbleToggle.IsChecked == true;
         _config.ShowFpsMeter = ShowFpsToggle.IsChecked == true;

@@ -2339,6 +2339,30 @@ namespace
                 msae::decomp::cameractrl::stepSmoothOrbitState(yaw, yv, pitch, pv, idle, 0.0f, 0.0f, 20.0f, 1.0f / 60.0f);
             check(std::fabs(yaw) < peakYaw * 0.25f,
                   "cam_orbit_autocenter", "auto-centers smoothly after idle while moving");
+
+            // Close-range FOV return must not have a sudden speed-threshold cliff around 20 m/s
+            const float stepBelow20 = msae::decomp::cameractrl::stepSmoothedFovRadSmooth(1.30f, 0.90f, 19.9f, 1.0f / 60.0f) - 1.30f;
+            const float stepAbove20 = msae::decomp::cameractrl::stepSmoothedFovRadSmooth(1.30f, 0.90f, 20.1f, 1.0f / 60.0f) - 1.30f;
+            check(std::fabs(stepBelow20 - stepAbove20) < 0.001f,
+                  "cam_fov_no_sudden_snap", "FOV return rate transitions smoothly across 20 m/s without a cliff");
+
+            // Large sudden FOV drop at rest is slew-limited smoothly (< 0.02 rad per 30 Hz step)
+            const float slewStep = std::fabs(msae::decomp::cameractrl::stepSmoothedFovRadSmooth(1.45f, 0.85f, 0.0f, 1.0f / 30.0f) - 1.45f);
+            check(slewStep > 0.005f && slewStep < 0.02f,
+                  "cam_fov_slew_cap", "large FOV drop is slew-limited smoothly");
+
+            // Close-range clearance cushion is zero >= 3.0m and smoothly increases below 3.0m
+            const float p30 = msae::decomp::cameractrl::computeSmoothCloseClearancePush(3.0f);
+            const float p26 = msae::decomp::cameractrl::computeSmoothCloseClearancePush(2.6f);
+            const float p22 = msae::decomp::cameractrl::computeSmoothCloseClearancePush(2.2f);
+            const float p18 = msae::decomp::cameractrl::computeSmoothCloseClearancePush(1.8f);
+            check(approx(p30, 0.0f, 1e-6f) && p26 > 0.0f && p22 > p26 && p18 > p22,
+                  "cam_close_clearance_smooth", "close-range clearance push ramps smoothly without 2.5m kink");
+
+            // External camera FOV change glides smoothly instead of snapping in 1 frame
+            const float extNext = msae::decomp::cameractrl::smoothExternalFovTransition(1.30f, 0.85f, 1.0f / 60.0f);
+            check(extNext < 1.30f && (1.30f - extNext) < 0.01f,
+                  "cam_external_fov_smooth", "external FOV reset glides smoothly per frame");
         }
 } // namespace
 

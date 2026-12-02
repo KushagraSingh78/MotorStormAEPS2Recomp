@@ -113,7 +113,7 @@ namespace msae_gs
         uint8_t adc = 0u;
         uint8_t pad0 = 0u;
         uint16_t pad1 = 0u;
-        uint32_t pad2 = 0u;
+        uint32_t packedNormal = 0u; // 3x signed 10-bit normalized local normal (bits [9:0], [19:10], [29:20])
     };
     static_assert(sizeof(GpuVu1RawVertex) == 32u, "GpuVu1RawVertex must be 32 bytes");
 
@@ -130,10 +130,11 @@ namespace msae_gs
         float fogBias = 0.0f;
         float model[16]{};
         float vp[16]{};
-        uint8_t shadowFlags = 0u; // bit 0: vehicle caster, bit 1: world caster, bit 2: valid VP
+        uint8_t shadowFlags = 0u; // bit 0: vehicle caster, bit 1: world caster, bit 2: valid VP, bit 3: envmap reflection pass
         uint8_t padShadow[3]{};
+        float camWorldPos[3]{};
     };
-    static_assert(sizeof(GpuVu1ChunkHeader) == 220u, "GpuVu1ChunkHeader must be 220 bytes");
+    static_assert(sizeof(GpuVu1ChunkHeader) == 232u, "GpuVu1ChunkHeader must be 232 bytes");
 
     // Exact PS2 3-vertex shift-register ADC-to-GL_TRIANGLE_STRIP index builder with
     // primitive restart (0xFFFFFFFFu). Returns the number of indices written.

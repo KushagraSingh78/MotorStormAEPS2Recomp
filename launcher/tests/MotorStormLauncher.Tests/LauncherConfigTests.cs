@@ -1,0 +1,55 @@
+using System.Collections.Generic;
+using System.Text.Json;
+using MotorStormLauncher.Models;
+using NUnit.Framework;
+
+namespace MotorStormLauncher.Tests;
+
+[TestFixture]
+public sealed class LauncherConfigTests
+{
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
+    [Test]
+    public void CreateDefaults_EnablesHqReflectionsByDefault()
+    {
+        LauncherConfig cfg = LauncherConfig.CreateDefaults();
+        Assert.That(cfg.HqReflections, Is.True);
+    }
+
+    [Test]
+    public void ApplyEnvironmentVariables_SetsHqReflectionsFlag()
+    {
+        LauncherConfig cfg = LauncherConfig.CreateDefaults();
+        var env = new Dictionary<string, string?>();
+
+        cfg.HqReflections = true;
+        cfg.ApplyEnvironmentVariables(env);
+        Assert.That(env["MSAE_HQ_REFLECTIONS"], Is.EqualTo("1"));
+
+        cfg.HqReflections = false;
+        cfg.ApplyEnvironmentVariables(env);
+        Assert.That(env["MSAE_HQ_REFLECTIONS"], Is.EqualTo("0"));
+    }
+
+    [Test]
+    public void JsonRoundTrip_PreservesHqReflectionsAndDefaultsLegacyConfig()
+    {
+        LauncherConfig cfg = LauncherConfig.CreateDefaults();
+        cfg.HqReflections = false;
+        string json = JsonSerializer.Serialize(cfg, JsonOpts);
+
+        LauncherConfig? roundTrip = JsonSerializer.Deserialize<LauncherConfig>(json, JsonOpts);
+        Assert.That(roundTrip, Is.Not.Null);
+        Assert.That(roundTrip!.HqReflections, Is.False);
+
+        // Legacy config JSON without hqReflections property should default to true.
+        LauncherConfig? legacy = JsonSerializer.Deserialize<LauncherConfig>(
+            "{\"fpsCap\":\"60\",\"resScale\":2}", JsonOpts);
+        Assert.That(legacy, Is.Not.Null);
+        Assert.That(legacy!.HqReflections, Is.True);
+    }
+}

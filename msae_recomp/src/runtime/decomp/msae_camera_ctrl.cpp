@@ -75,6 +75,12 @@ namespace msae::decomp::cameractrl
             std::chrono::steady_clock::time_point lastShakeTime{};
             bool hasShakeTime = false;
             float shakeDtSec = 1.0f / 60.0f;
+            bool hasLastActiveFov = false;
+            float lastActiveFovRad = 0.0f;
+            float lastActiveCamPos[3] = {};
+            std::chrono::steady_clock::time_point lastFovWriteTime{};
+            bool hasFovWriteTime = false;
+            bool inRun11FA20 = false;
         };
 
         CameraEnhState g_enh{};
@@ -205,9 +211,42 @@ namespace msae::decomp::cameractrl
 
         inline void run22F538Body(uint8_t *rdram, uint32_t camPtr, float fovRad)
         {
+            const uint32_t activeCam = readU32(rdram, 0x32C4E0u);
+            if (camPtr == activeCam && camSmoothEnabled() && !diffVerifyEnabled())
+            {
+                const auto now = std::chrono::steady_clock::now();
+                float fovDt = 1.0f / 60.0f;
+                if (g_enh.hasFovWriteTime)
+                {
+                    fovDt = std::clamp(std::chrono::duration<float>(now - g_enh.lastFovWriteTime).count(), 0.001f, 0.05f);
+                }
+                g_enh.lastFovWriteTime = now;
+                g_enh.hasFovWriteTime = true;
+
+                const float cx = readF32(rdram, camPtr + 0x70u);
+                const float cy = readF32(rdram, camPtr + 0x74u);
+                const float cz = readF32(rdram, camPtr + 0x78u);
+                const float dx = cx - g_enh.lastActiveCamPos[0];
+                const float dy = cy - g_enh.lastActiveCamPos[1];
+                const float dz = cz - g_enh.lastActiveCamPos[2];
+                const float camJumpDist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+                if (g_enh.hasLastActiveFov && !g_enh.inRun11FA20 && camJumpDist < 12.0f &&
+                    std::fabs(fovRad - g_enh.lastActiveFovRad) > 0.001f)
+                {
+                    fovRad = smoothExternalFovTransition(g_enh.lastActiveFovRad, fovRad, fovDt);
+                }
+
+                g_enh.lastActiveFovRad = fovRad;
+                g_enh.lastActiveCamPos[0] = cx;
+                g_enh.lastActiveCamPos[1] = cy;
+                g_enh.lastActiveCamPos[2] = cz;
+                g_enh.hasLastActiveFov = true;
+            }
+
             writeF32(rdram, camPtr + 0xC0u, fovRad);
             writeU32(rdram, camPtr + 0xDCu, 1u);
-            if (camPtr == readU32(rdram, 0x32C4E0u))
+            if (camPtr == activeCam)
                 g_snapshot.currentFovRad = fovRad;
         }
 
@@ -515,7 +554,9 @@ namespace msae::decomp::cameractrl
                                         : stepSmoothedFovRad(curFovRad, targetFovRad, fwdSpeed);
             writeF32(rdram, ctrlPtr + 0x64u, newFovRad);
 
+            g_enh.inRun11FA20 = true;
             run22F538Body(rdram, readU32(rdram, 0x32C4E0u), newFovRad);
+            g_enh.inRun11FA20 = false;
 
             // Copy active camera world matrix (4x4) to frameSp + 0x00..0x3F.
             const uint32_t activeCam = readU32(rdram, 0x32C4E0u);
@@ -534,7 +575,12 @@ namespace msae::decomp::cameractrl
             const float tanBase = callGuestTan(rdram, &frameCtx, runtime, minFovDeg * degToRad2 * 0.5f);
             const float tanCur = callGuestTan(rdram, &frameCtx, runtime, readF32(rdram, ctrlPtr + 0x64u) * 0.5f);
             const float distAdj = readF32(rdram, paramsPtr + 0x128u);
-            const float pullDelta = (dist - ((dist * tanBase) / tanCur)) * distAdj;
+            float pullDelta = (dist - ((dist * tanBase) / tanCur)) * distAdj;
+            if (camSmoothEnabled() && !diffVerifyEnabled() && dist < 3.5f)
+            {
+                const float closeFade = std::clamp((dist - 2.0f) / 1.5f, 0.0f, 1.0f);
+                pullDelta *= closeFade * closeFade * (3.0f - 2.0f * closeFade);
+            }
 
             camMat[12] += camMat[8] * pullDelta;
             camMat[13] += camMat[9] * pullDelta;
@@ -606,25 +652,47 @@ namespace msae::decomp::cameractrl
                 }
             }
 
-            // 0x11FE84..0x120000: minimum 2.5m clearance pushback against vehicle origin.
+            // 0x11FE84..0x120000: minimum clearance pushback against vehicle origin.
             if (readU32(rdram, ctrlPtr + 0x54u) == 0u)
             {
-                const uint32_t curCam = readU32(rdram, 0x32C4E0u);
-                const float cdx = readF32(rdram, vehPtr + 0x90u) - readF32(rdram, curCam + 0x70u);
-                const float cdy = readF32(rdram, vehPtr + 0x94u) - readF32(rdram, curCam + 0x74u);
-                const float cdz = readF32(rdram, vehPtr + 0x98u) - readF32(rdram, curCam + 0x78u);
-                const float curDist = std::sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
-                if (curDist < 2.5f)
+                if (camSmoothEnabled() && !diffVerifyEnabled())
                 {
-                    const float pen = 2.5f - curDist;
-                    float nx = cdx;
-                    float ny = cdy;
-                    float nz = cdz;
-                    normalize3(nx, ny, nz);
-                    camMat[12] -= nx * pen;
-                    camMat[13] -= ny * pen;
-                    camMat[14] -= nz * pen;
-                    camMat[13] += pen * 0.25f;
+                    const float cdx = vx - camMat[12];
+                    const float cdy = vy - camMat[13];
+                    const float cdz = vz - camMat[14];
+                    const float curDist = std::sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
+                    const float pen = computeSmoothCloseClearancePush(curDist);
+                    if (pen > 0.0f && curDist > 1e-4f)
+                    {
+                        float nx = cdx;
+                        float ny = cdy;
+                        float nz = cdz;
+                        normalize3(nx, ny, nz);
+                        camMat[12] -= nx * pen;
+                        camMat[13] -= ny * pen;
+                        camMat[14] -= nz * pen;
+                        camMat[13] += pen * 0.25f;
+                    }
+                }
+                else
+                {
+                    const uint32_t curCam = readU32(rdram, 0x32C4E0u);
+                    const float cdx = readF32(rdram, vehPtr + 0x90u) - readF32(rdram, curCam + 0x70u);
+                    const float cdy = readF32(rdram, vehPtr + 0x94u) - readF32(rdram, curCam + 0x74u);
+                    const float cdz = readF32(rdram, vehPtr + 0x98u) - readF32(rdram, curCam + 0x78u);
+                    const float curDist = std::sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
+                    if (curDist < 2.5f)
+                    {
+                        const float pen = 2.5f - curDist;
+                        float nx = cdx;
+                        float ny = cdy;
+                        float nz = cdz;
+                        normalize3(nx, ny, nz);
+                        camMat[12] -= nx * pen;
+                        camMat[13] -= ny * pen;
+                        camMat[14] -= nz * pen;
+                        camMat[13] += pen * 0.25f;
+                    }
                 }
             }
 
@@ -1882,14 +1950,45 @@ namespace msae::decomp::cameractrl
     float stepSmoothedFovRadSmooth(float curFovRad, float targetFovRad, float fwdSpeed, float dtSec)
     {
         constexpr float kSlowRate30 = 0.0299999993f;
-        constexpr float kFastRate30 = 0.100000001f;
+        constexpr float kReturnRate30 = 0.048f;
+        constexpr float kMaxFovSlewRadPerSec = 0.45f;
+        const float dt = std::clamp(dtSec, 0.0005f, 0.1f);
         const float delta = targetFovRad - curFovRad;
         float baseRate = kSlowRate30;
-        if (!(curFovRad < targetFovRad) && (fwdSpeed < 20.0f))
+        if (curFovRad >= targetFovRad)
         {
-            baseRate = kFastRate30;
+            // Smoothly blend return rate across speed instead of snapping 3.3x faster below 20 m/s.
+            const float lowSpeedT = std::clamp((25.0f - fwdSpeed) / 20.0f, 0.0f, 1.0f);
+            const float smoothT = lowSpeedT * lowSpeedT * (3.0f - 2.0f * lowSpeedT);
+            baseRate = kSlowRate30 + (kReturnRate30 - kSlowRate30) * smoothT;
         }
-        return curFovRad + delta * computeExpSmoothingFactor(baseRate, dtSec);
+        float step = delta * computeExpSmoothingFactor(baseRate, dt);
+        const float maxStep = kMaxFovSlewRadPerSec * dt;
+        step = std::clamp(step, -maxStep, maxStep);
+        return curFovRad + step;
+    }
+
+    float computeSmoothCloseClearancePush(float distMeters)
+    {
+        if (distMeters >= 3.0f)
+            return 0.0f;
+        if (distMeters >= 2.2f)
+        {
+            const float t = (3.0f - distMeters) / 0.8f;
+            return 0.35f * t * t;
+        }
+        return 0.35f + (2.2f - distMeters);
+    }
+
+    float smoothExternalFovTransition(float prevFovRad, float requestedFovRad, float dtSec)
+    {
+        constexpr float kExternalRate30 = 0.045f;
+        constexpr float kMaxFovSlewRadPerSec = 0.45f;
+        const float dt = std::clamp(dtSec, 0.0005f, 0.1f);
+        float step = (requestedFovRad - prevFovRad) * computeExpSmoothingFactor(kExternalRate30, dt);
+        const float maxStep = kMaxFovSlewRadPerSec * dt;
+        step = std::clamp(step, -maxStep, maxStep);
+        return prevFovRad + step;
     }
 
     void stepSmoothOrbitState(float &yawRad,

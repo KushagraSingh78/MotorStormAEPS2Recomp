@@ -4,6 +4,7 @@
 #include "runtime/gs/gs_gl_backend.h"
 #include "runtime/ps2_vu1.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1389,11 +1390,82 @@ namespace ps2_vu1_hle
             ls.vi[15] = returnVi15;
         }
 
+        inline uint32_t packSnorm3x10(float nx, float ny, float nz) noexcept
+        {
+            const float lenSq = nx * nx + ny * ny + nz * nz;
+            if (!std::isfinite(lenSq) || lenSq < 1e-8f)
+            {
+                nx = 0.0f;
+                ny = 1.0f;
+                nz = 0.0f;
+            }
+            else
+            {
+                const float invLen = 1.0f / std::sqrt(lenSq);
+                nx *= invLen;
+                ny *= invLen;
+                nz *= invLen;
+            }
+            auto q10 = [](float v) noexcept -> uint32_t
+            {
+                const int32_t iv = std::clamp(static_cast<int32_t>(std::lround(v * 511.0f)), -511, 511);
+                return static_cast<uint32_t>(iv) & 0x3FFu;
+            };
+            return q10(nx) | (q10(ny) << 10u) | (q10(nz) << 20u);
+        }
+
+        inline void computeWorldCamPosFromMvAndModel(const uint8_t *vuData,
+                                                     const float model[16],
+                                                     float outCamWorld[3]) noexcept
+        {
+            alignas(16) float c0[4], c1[4], c2[4], c3[4];
+            _mm_store_ps(c0, loadQ(vuData, 88u));
+            _mm_store_ps(c1, loadQ(vuData, 89u));
+            _mm_store_ps(c2, loadQ(vuData, 90u));
+            _mm_store_ps(c3, loadQ(vuData, 91u));
+
+            // Solve M * localCam + c3 = 0 => localCam = -M^-1 * c3 (columns of M are c0, c1, c2).
+            const float a00 = c0[0], a01 = c1[0], a02 = c2[0];
+            const float a10 = c0[1], a11 = c1[1], a12 = c2[1];
+            const float a20 = c0[2], a21 = c1[2], a22 = c2[2];
+
+            const float k00 = a11 * a22 - a12 * a21;
+            const float k01 = a02 * a21 - a01 * a22;
+            const float k02 = a01 * a12 - a02 * a11;
+            const float k10 = a12 * a20 - a10 * a22;
+            const float k11 = a00 * a22 - a02 * a20;
+            const float k12 = a02 * a10 - a00 * a12;
+            const float k20 = a10 * a21 - a11 * a20;
+            const float k21 = a01 * a20 - a00 * a21;
+            const float k22 = a00 * a11 - a01 * a10;
+
+            const float det = a00 * k00 + a01 * k10 + a02 * k20;
+            float lx = 0.0f, ly = 0.0f, lz = 0.0f;
+            if (std::isfinite(det) && std::fabs(det) > 1e-6f)
+            {
+                const float invDet = -1.0f / det;
+                lx = (k00 * c3[0] + k01 * c3[1] + k02 * c3[2]) * invDet;
+                ly = (k10 * c3[0] + k11 * c3[1] + k12 * c3[2]) * invDet;
+                lz = (k20 * c3[0] + k21 * c3[1] + k22 * c3[2]) * invDet;
+            }
+            else
+            {
+                lx = -(a00 * c3[0] + a10 * c3[1] + a20 * c3[2]);
+                ly = -(a01 * c3[0] + a11 * c3[1] + a21 * c3[2]);
+                lz = -(a02 * c3[0] + a12 * c3[1] + a22 * c3[2]);
+            }
+
+            outCamWorld[0] = model[0] * lx + model[4] * ly + model[8] * lz + model[12];
+            outCamWorld[1] = model[1] * lx + model[5] * ly + model[9] * lz + model[13];
+            outCamWorld[2] = model[2] * lx + model[6] * ly + model[10] * lz + model[14];
+        }
+
         void prepareGpuVu1VehiclePass(LocalState &ls,
                                       Vu1HleLegContext &ctx,
                                       uint32_t top,
                                       uint32_t count,
                                       bool modulateColor,
+                                      bool isEnvMapPass,
                                       DirectRingBuffer &directBuf)
         {
             uint8_t *vuData = ctx.vuData;
@@ -1428,11 +1500,20 @@ namespace ps2_vu1_hle
             directBuf.gpuHdr.uvBiasY = g98a[1];
             directBuf.gpuHdr.fogScale = g28a[2];
             directBuf.gpuHdr.fogBias = g28a[3];
+            directBuf.gpuHdr.shadowFlags = 0u;
+            directBuf.gpuHdr.camWorldPos[0] = 0.0f;
+            directBuf.gpuHdr.camWorldPos[1] = 0.0f;
+            directBuf.gpuHdr.camWorldPos[2] = 0.0f;
             if (t_hasVehShadowMatrices)
             {
                 std::memcpy(directBuf.gpuHdr.model, t_vehModel, sizeof(directBuf.gpuHdr.model));
                 std::memcpy(directBuf.gpuHdr.vp, t_vehVp, sizeof(directBuf.gpuHdr.vp));
                 directBuf.gpuHdr.shadowFlags = 0x05u; // vehicle caster + valid VP
+                if (isEnvMapPass)
+                {
+                    directBuf.gpuHdr.shadowFlags |= 0x08u; // vehicle envmap reflection pass
+                    computeWorldCamPosFromMvAndModel(vuData, t_vehModel, directBuf.gpuHdr.camWorldPos);
+                }
             }
 
             const __m128 colMax = _mm_set1_ps(255.0f);
@@ -1463,7 +1544,16 @@ namespace ps2_vu1_hle
                 gv.adc = static_cast<uint8_t>((rawPosW >> 15u) & 1u);
                 gv.pad0 = 0u;
                 gv.pad1 = 0u;
-                gv.pad2 = 0u;
+                if (isEnvMapPass)
+                {
+                    alignas(16) float nf[4];
+                    _mm_store_ps(nf, loadQ(vuData, top + 114u + k));
+                    gv.packedNormal = packSnorm3x10(nf[0], nf[1], nf[2]);
+                }
+                else
+                {
+                    gv.packedNormal = 0u;
+                }
             }
 
             // Compute trailing registers from last vertex (k = count - 1) so Pass 2 / exit match 1:1.
@@ -2089,7 +2179,8 @@ namespace ps2_vu1_hle
         void runOverlayBStageTransformAndEmit(LocalState &ls,
                                               Vu1HleLegContext &ctx,
                                               const OverlayBStageDesc &desc,
-                                              DirectRingBuffer &directBuf)
+                                              DirectRingBuffer &directBuf,
+                                              bool isEnvMapPass = false)
         {
             uint8_t *vuData = ctx.vuData;
             directBuf.active = checkDirectEligibleTag(ctx, vuData, desc.top, desc.count, directBuf.hdr);
@@ -2100,7 +2191,7 @@ namespace ps2_vu1_hle
                 desc.count >= 3u && desc.count <= DirectRingBuffer::kMaxVerts;
             if (canGpuVu1Pass)
             {
-                prepareGpuVu1VehiclePass(ls, ctx, desc.top, desc.count, desc.modulateColor, directBuf);
+                prepareGpuVu1VehiclePass(ls, ctx, desc.top, desc.count, desc.modulateColor, isEnvMapPass, directBuf);
             }
             else
             {
@@ -2234,7 +2325,7 @@ namespace ps2_vu1_hle
                 {
                     ls.vi[14] = 0x21a;
                 }
-                runOverlayBStageTransformAndEmit(ls, ctx, desc, directBuf);
+                runOverlayBStageTransformAndEmit(ls, ctx, desc, directBuf, desc.pass2EnvMap);
 
                 // Reload vi04 from 65.z in delay slot of Pass 2 kernel call
                 const int32_t vi04Pass2 = s16(readU16(vuData, 65u, 2u));

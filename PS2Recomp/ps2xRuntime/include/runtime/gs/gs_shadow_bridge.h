@@ -17,6 +17,7 @@ namespace msae_gs
     };
 
     bool glDynamicShadowsEnabled();
+    bool glHqReflectionsEnabled();
     void glUpdateShadowLighting(const float sunDir[3], const float ambientRgb[3]);
     bool glEnqueueDynamicShadowPass(GS *gs, const DynamicShadowParams &params);
 } // namespace msae_gs

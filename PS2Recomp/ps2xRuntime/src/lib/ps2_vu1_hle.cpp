@@ -1992,7 +1992,7 @@ namespace ps2_vu1_hle
                     gv.adc = static_cast<uint8_t>((rawPosW >> 15u) & 1u);
                     gv.pad0 = 0u;
                     gv.pad1 = 0u;
-                    gv.pad2 = 0u;
+                    gv.packedNormal = 0u;
                 }
 
                 // Exact trailing registers from the last vertex (k = count - 1) without transforming 0..count-2.

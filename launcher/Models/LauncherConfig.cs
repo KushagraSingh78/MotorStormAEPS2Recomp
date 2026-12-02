@@ -38,6 +38,7 @@ public sealed class LauncherConfig
     public bool AnisoEnabled { get; set; } = true;
     public int AnisoLevel { get; set; } = 16;
     public bool GfxEnhance { get; set; } = true;
+    public bool HqReflections { get; set; } = true;
     public bool AsyncVif1 { get; set; } = true;
     public bool Rumble { get; set; } = true;
     public bool ShowFpsMeter { get; set; } = false;
@@ -61,6 +62,7 @@ public sealed class LauncherConfig
         AnisoEnabled = true,
         AnisoLevel = 16,
         GfxEnhance = true,
+        HqReflections = true,
         AsyncVif1 = true,
         Rumble = true,
         ShowFpsMeter = false,
@@ -199,6 +201,7 @@ public sealed class LauncherConfig
         env["MSAE_CAM_SMOOTH"] = "1";
         env["MSAE_CAM_ORBIT"] = "1";
         env["MSAE_DYNAMIC_SHADOWS"] = "1";
+        env["MSAE_HQ_REFLECTIONS"] = HqReflections ? "1" : "0";
 
         // Visual enhancements
         if (GfxEnhance)

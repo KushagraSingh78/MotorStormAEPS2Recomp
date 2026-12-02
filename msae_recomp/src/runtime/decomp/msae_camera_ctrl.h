@@ -76,6 +76,10 @@ namespace msae::decomp::cameractrl
 
     float stepSmoothedFovRadSmooth(float curFovRad, float targetFovRad, float fwdSpeed, float dtSec);
 
+    float computeSmoothCloseClearancePush(float distMeters);
+
+    float smoothExternalFovTransition(float prevFovRad, float requestedFovRad, float dtSec);
+
     void stepSmoothOrbitState(float &yawRad,
                               float &yawVel,
                               float &pitchRad,
