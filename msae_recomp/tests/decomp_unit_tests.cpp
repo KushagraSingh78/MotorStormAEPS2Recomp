@@ -2363,6 +2363,45 @@ namespace
             const float extNext = msae::decomp::cameractrl::smoothExternalFovTransition(1.30f, 0.85f, 1.0f / 60.0f);
             check(extNext < 1.30f && (1.30f - extNext) < 0.01f,
                   "cam_external_fov_smooth", "external FOV reset glides smoothly per frame");
+
+            // Dynamic minimum-distance close clearance push
+            const float mdFar = msae::decomp::cameractrl::computeSmoothCloseClearancePushForMinDist(4.3f, 3.6f);
+            const float mdMid = msae::decomp::cameractrl::computeSmoothCloseClearancePushForMinDist(3.8f, 3.6f);
+            const float mdClose1 = msae::decomp::cameractrl::computeSmoothCloseClearancePushForMinDist(2.5f, 3.6f);
+            const float mdClose2 = msae::decomp::cameractrl::computeSmoothCloseClearancePushForMinDist(1.5f, 3.6f);
+            check(approx(mdFar, 0.0f, 1e-6f) && mdMid > 0.0f &&
+                      (2.5f + mdClose1) >= 3.6f && (1.5f + mdClose2) >= 3.6f && mdClose2 > mdClose1,
+                  "cam_min_dist_clearance", "close-range clearance push enforces dynamic minDist without kink");
+
+            // Collision pull-in is immediate and bounded by maxPullLen; release is slew-limited on both hit-jump and miss
+            const float pullIn = msae::decomp::cameractrl::stepSmoothCollisionPull(0.5f, 4.0f, 2.5f, 1.0f / 60.0f);
+            check(approx(pullIn, 2.5f, 1e-6f),
+                  "cam_pull_in_bounded", "collision pull-in clamps to maxPullLen");
+
+            const float rel60 = msae::decomp::cameractrl::stepSmoothCollisionPull(2.5f, 0.1f, 3.0f, 1.0f / 60.0f);
+            const float rel120 = msae::decomp::cameractrl::stepSmoothCollisionPull(2.5f, 0.0f, 3.0f, 1.0f / 120.0f);
+            check((2.5f - rel60) > 0.0f && (2.5f - rel60) <= (3.2f / 60.0f + 1e-5f) &&
+                      (2.5f - rel120) > 0.0f && (2.5f - rel120) <= (3.2f / 120.0f + 1e-5f),
+                  "cam_pull_release_slew", "collision pull release never snaps in 1 frame");
+
+            float pullDecay = 2.5f;
+            for (int i = 0; i < 60; ++i)
+                pullDecay = msae::decomp::cameractrl::stepSmoothCollisionPull(pullDecay, 0.0f, 3.0f, 1.0f / 60.0f);
+            check(pullDecay > 0.0f && pullDecay < 0.6f,
+                  "cam_pull_release_converge", "collision pull decays smoothly over ~1s");
+
+            // Outward chase-distance recovery is slew-limited at 60 Hz / 120 Hz and converges smoothly
+            const float rec60 = msae::decomp::cameractrl::stepSmoothChaseDistRecovery(3.4f, 5.5f, 1.0f / 60.0f);
+            const float rec120 = msae::decomp::cameractrl::stepSmoothChaseDistRecovery(3.4f, 5.5f, 1.0f / 120.0f);
+            check((rec60 - 3.4f) > 0.0f && (rec60 - 3.4f) <= (4.0f / 60.0f + 1e-5f) &&
+                      (rec120 - 3.4f) > 0.0f && (rec120 - 3.4f) <= (4.0f / 120.0f + 1e-5f),
+                  "cam_chase_dist_recovery_slew", "outward chase-distance recovery never snaps in 1 frame");
+
+            float recConv = 3.4f;
+            for (int i = 0; i < 60; ++i)
+                recConv = msae::decomp::cameractrl::stepSmoothChaseDistRecovery(recConv, 5.5f, 1.0f / 60.0f);
+            check(recConv > 5.0f && recConv <= 5.5f,
+                  "cam_chase_dist_recovery_converge", "outward chase-distance recovery converges smoothly over ~1s");
         }
 } // namespace
 

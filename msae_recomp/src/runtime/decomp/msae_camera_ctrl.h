@@ -78,6 +78,12 @@ namespace msae::decomp::cameractrl
 
     float computeSmoothCloseClearancePush(float distMeters);
 
+    float computeSmoothCloseClearancePushForMinDist(float distMeters, float minDistMeters);
+
+    float stepSmoothCollisionPull(float prevPullLen, float targetPullLen, float maxPullLen, float dtSec);
+
+    float stepSmoothChaseDistRecovery(float prevDist, float targetDist, float dtSec);
+
     float smoothExternalFovTransition(float prevFovRad, float requestedFovRad, float dtSec);
 
     void stepSmoothOrbitState(float &yawRad,

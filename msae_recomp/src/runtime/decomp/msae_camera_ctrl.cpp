@@ -81,9 +81,22 @@ namespace msae::decomp::cameractrl
             std::chrono::steady_clock::time_point lastFovWriteTime{};
             bool hasFovWriteTime = false;
             bool inRun11FA20 = false;
+            float nominalChaseDist = 0.0f;
+            bool hasNominalChaseDist = false;
+            float smoothedChaseDist = 0.0f;
+            bool hasSmoothedChaseDist = false;
+            uint32_t lastChaseCamPtr = 0u;
+            uint32_t lastChaseLookBack = 0u;
+            float lastVehPos[3] = {};
+            bool hasLastVehPos = false;
         };
 
         CameraEnhState g_enh{};
+
+        inline float getChaseMinDist()
+        {
+            return g_enh.hasNominalChaseDist ? std::clamp(g_enh.nominalChaseDist * 0.76f, 3.3f, 5.2f) : 3.5f;
+        }
 
         inline void updateHostCameraDt()
         {
@@ -571,15 +584,57 @@ namespace msae::decomp::cameractrl
             const float dz0 = vz - camMat[14];
             const float dist = std::sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
 
+            if (camSmoothEnabled() && !diffVerifyEnabled())
+            {
+                float vehJumpSq = 0.0f;
+                if (g_enh.hasLastVehPos)
+                {
+                    const float jx = vx - g_enh.lastVehPos[0];
+                    const float jy = vy - g_enh.lastVehPos[1];
+                    const float jz = vz - g_enh.lastVehPos[2];
+                    vehJumpSq = jx * jx + jy * jy + jz * jz;
+                }
+                if (activeCam != g_enh.lastChaseCamPtr || lookBack != g_enh.lastChaseLookBack || vehJumpSq > 225.0f)
+                {
+                    g_enh.smoothPullLen = 0.0f;
+                    g_enh.hasSmoothedChaseDist = false;
+                    g_enh.hasNominalChaseDist = false;
+                }
+                g_enh.lastChaseCamPtr = activeCam;
+                g_enh.lastChaseLookBack = lookBack;
+                g_enh.lastVehPos[0] = vx;
+                g_enh.lastVehPos[1] = vy;
+                g_enh.lastVehPos[2] = vz;
+                g_enh.hasLastVehPos = true;
+
+                if (lookBack == 0u && !g_snapshot.collisionPulled && dist >= 3.5f && dist <= 12.0f)
+                {
+                    if (!g_enh.hasNominalChaseDist)
+                    {
+                        g_enh.nominalChaseDist = dist;
+                        g_enh.hasNominalChaseDist = true;
+                    }
+                    else if (fwdSpeed > 2.0f)
+                    {
+                        const float alpha = computeExpSmoothingFactor(0.02f, g_enh.hostDtSec);
+                        g_enh.nominalChaseDist += (dist - g_enh.nominalChaseDist) * alpha;
+                    }
+                }
+            }
+
             const float degToRad2 = readF32(rdram, 0x32C334u);
             const float tanBase = callGuestTan(rdram, &frameCtx, runtime, minFovDeg * degToRad2 * 0.5f);
             const float tanCur = callGuestTan(rdram, &frameCtx, runtime, readF32(rdram, ctrlPtr + 0x64u) * 0.5f);
             const float distAdj = readF32(rdram, paramsPtr + 0x128u);
             float pullDelta = (dist - ((dist * tanBase) / tanCur)) * distAdj;
-            if (camSmoothEnabled() && !diffVerifyEnabled() && dist < 3.5f)
+            if (camSmoothEnabled() && !diffVerifyEnabled())
             {
-                const float closeFade = std::clamp((dist - 2.0f) / 1.5f, 0.0f, 1.0f);
-                pullDelta *= closeFade * closeFade * (3.0f - 2.0f * closeFade);
+                const float minDist = getChaseMinDist();
+                if (dist < minDist + 0.6f)
+                {
+                    const float closeFade = std::clamp(dist - (minDist - 0.4f), 0.0f, 1.0f);
+                    pullDelta *= closeFade * closeFade * (3.0f - 2.0f * closeFade);
+                }
             }
 
             camMat[12] += camMat[8] * pullDelta;
@@ -661,7 +716,7 @@ namespace msae::decomp::cameractrl
                     const float cdy = vy - camMat[13];
                     const float cdz = vz - camMat[14];
                     const float curDist = std::sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
-                    const float pen = computeSmoothCloseClearancePush(curDist);
+                    const float pen = computeSmoothCloseClearancePushForMinDist(curDist, getChaseMinDist());
                     if (pen > 0.0f && curDist > 1e-4f)
                     {
                         float nx = cdx;
@@ -671,7 +726,7 @@ namespace msae::decomp::cameractrl
                         camMat[12] -= nx * pen;
                         camMat[13] -= ny * pen;
                         camMat[14] -= nz * pen;
-                        camMat[13] += pen * 0.25f;
+                        camMat[13] += pen * 0.15f;
                     }
                 }
                 else
@@ -692,6 +747,35 @@ namespace msae::decomp::cameractrl
                         camMat[13] -= ny * pen;
                         camMat[14] -= nz * pen;
                         camMat[13] += pen * 0.25f;
+                    }
+                }
+            }
+
+            // Smooth outward chase-distance recovery so the camera never teleports back in 1 frame.
+            if (camSmoothEnabled() && !diffVerifyEnabled() && lookBack == 0u)
+            {
+                const float rdx = camMat[12] - vx;
+                const float rdy = camMat[13] - vy;
+                const float rdz = camMat[14] - vz;
+                const float postDist = std::sqrt(rdx * rdx + rdy * rdy + rdz * rdz);
+                if (postDist > 1e-4f)
+                {
+                    if (!g_enh.hasSmoothedChaseDist)
+                    {
+                        g_enh.smoothedChaseDist = postDist;
+                        g_enh.hasSmoothedChaseDist = true;
+                    }
+                    else
+                    {
+                        const float nextDist = stepSmoothChaseDistRecovery(g_enh.smoothedChaseDist, postDist, g_enh.hostDtSec);
+                        if (nextDist < postDist - 1e-5f)
+                        {
+                            const float scale = nextDist / postDist;
+                            camMat[12] = vx + rdx * scale;
+                            camMat[13] = vy + rdy * scale;
+                            camMat[14] = vz + rdz * scale;
+                        }
+                        g_enh.smoothedChaseDist = nextDist;
                     }
                 }
             }
@@ -937,7 +1021,43 @@ namespace msae::decomp::cameractrl
             }
 
             g_snapshot.collisionPulled = (hit != 0u);
-            if (hit != 0u)
+            if (camSmoothEnabled() && !diffVerifyEnabled())
+            {
+                const float smoothMaxPull = std::max(0.0f, dist - getChaseMinDist());
+                float rawPull = 0.0f;
+                if (hit != 0u)
+                {
+                    const float hitPos[3] = {
+                        readF32(rdram, frameSp + 0x40u),
+                        readF32(rdram, frameSp + 0x44u),
+                        readF32(rdram, frameSp + 0x48u),
+                    };
+                    const float pdx = rayEnd[0] - hitPos[0];
+                    const float pdy = rayEnd[1] - hitPos[1];
+                    const float pdz = rayEnd[2] - hitPos[2];
+                    rawPull = std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz);
+                }
+
+                g_enh.smoothPullLen = stepSmoothCollisionPull(g_enh.smoothPullLen, rawPull, smoothMaxPull, g_enh.hostDtSec);
+                if (g_enh.smoothPullLen > 1e-3f)
+                {
+                    const float pull = g_enh.smoothPullLen;
+                    camPos[0] -= nx * pull;
+                    camPos[1] -= ny * pull;
+                    camPos[2] -= nz * pull;
+                    writeF32(rdram, camPosAddr + 0x00u, camPos[0]);
+                    writeF32(rdram, camPosAddr + 0x04u, camPos[1]);
+                    writeF32(rdram, camPosAddr + 0x08u, camPos[2]);
+                    float ldx = targetPos[0] - camPos[0];
+                    float ldy = targetPos[1] - camPos[1];
+                    float ldz = targetPos[2] - camPos[2];
+                    normalize3(ldx, ldy, ldz);
+                    writeF32(rdram, outLookDirAddr + 0x00u, ldx);
+                    writeF32(rdram, outLookDirAddr + 0x04u, ldy);
+                    writeF32(rdram, outLookDirAddr + 0x08u, ldz);
+                }
+            }
+            else if (hit != 0u)
             {
                 const float hitPos[3] = {
                     readF32(rdram, frameSp + 0x40u),
@@ -947,15 +1067,6 @@ namespace msae::decomp::cameractrl
                 float lookDir[3] = {};
                 applyCameraCollisionPull(targetPos, camPos, rayEnd, hitPos, maxPull, lookDir);
 
-                if (camSmoothEnabled())
-                {
-                    const float pdx = rayEnd[0] - hitPos[0];
-                    const float pdy = rayEnd[1] - hitPos[1];
-                    const float pdz = rayEnd[2] - hitPos[2];
-                    const float rawPull = std::min(maxPull, std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz));
-                    g_enh.smoothPullLen = std::max(g_enh.smoothPullLen, rawPull);
-                }
-
                 writeF32(rdram, camPosAddr + 0x00u, camPos[0]);
                 writeF32(rdram, camPosAddr + 0x04u, camPos[1]);
                 writeF32(rdram, camPosAddr + 0x08u, camPos[2]);
@@ -963,24 +1074,6 @@ namespace msae::decomp::cameractrl
                 writeF32(rdram, outLookDirAddr + 0x00u, lookDir[0]);
                 writeF32(rdram, outLookDirAddr + 0x04u, lookDir[1]);
                 writeF32(rdram, outLookDirAddr + 0x08u, lookDir[2]);
-            }
-            else if (camSmoothEnabled() && g_enh.smoothPullLen > 1e-3f)
-            {
-                g_enh.smoothPullLen *= std::exp(-g_enh.hostDtSec * 8.0f);
-                const float pull = std::min(maxPull, g_enh.smoothPullLen);
-                camPos[0] -= nx * pull;
-                camPos[1] -= ny * pull;
-                camPos[2] -= nz * pull;
-                writeF32(rdram, camPosAddr + 0x00u, camPos[0]);
-                writeF32(rdram, camPosAddr + 0x04u, camPos[1]);
-                writeF32(rdram, camPosAddr + 0x08u, camPos[2]);
-                float ldx = targetPos[0] - camPos[0];
-                float ldy = targetPos[1] - camPos[1];
-                float ldz = targetPos[2] - camPos[2];
-                normalize3(ldx, ldy, ldz);
-                writeF32(rdram, outLookDirAddr + 0x00u, ldx);
-                writeF32(rdram, outLookDirAddr + 0x04u, ldy);
-                writeF32(rdram, outLookDirAddr + 0x08u, ldz);
             }
         }
 
@@ -1978,6 +2071,47 @@ namespace msae::decomp::cameractrl
             return 0.35f * t * t;
         }
         return 0.35f + (2.2f - distMeters);
+    }
+
+    float computeSmoothCloseClearancePushForMinDist(float distMeters, float minDistMeters)
+    {
+        const float floorDist = std::clamp(minDistMeters, 2.5f, 5.5f);
+        const float rampStart = floorDist + 0.65f;
+        const float hardStart = floorDist - 0.35f;
+        if (distMeters >= rampStart)
+            return 0.0f;
+        if (distMeters >= hardStart)
+        {
+            const float t = (rampStart - distMeters) / (rampStart - hardStart);
+            return 0.35f * t * t;
+        }
+        return 0.35f + (hardStart - distMeters);
+    }
+
+    float stepSmoothCollisionPull(float prevPullLen, float targetPullLen, float maxPullLen, float dtSec)
+    {
+        const float dt = std::clamp(dtSec, 0.0005f, 0.1f);
+        const float clampedMax = std::max(0.0f, maxPullLen);
+        const float clampedTarget = std::clamp(targetPullLen, 0.0f, clampedMax);
+        const float clampedPrev = std::clamp(prevPullLen, 0.0f, clampedMax);
+        if (clampedTarget >= clampedPrev)
+            return clampedTarget;
+
+        const float expNext = clampedTarget + (clampedPrev - clampedTarget) * std::exp(-dt * 2.6f);
+        const float slewNext = clampedPrev - 3.2f * dt;
+        const float next = std::max(clampedTarget, std::max(expNext, slewNext));
+        return (next < 1e-3f && clampedTarget <= 0.0f) ? 0.0f : next;
+    }
+
+    float stepSmoothChaseDistRecovery(float prevDist, float targetDist, float dtSec)
+    {
+        const float dt = std::clamp(dtSec, 0.0005f, 0.1f);
+        if (targetDist <= prevDist)
+            return targetDist;
+
+        const float expNext = targetDist - (targetDist - prevDist) * std::exp(-dt * 3.0f);
+        const float slewNext = prevDist + 4.0f * dt;
+        return std::min(targetDist, std::min(expNext, slewNext));
     }
 
     float smoothExternalFovTransition(float prevFovRad, float requestedFovRad, float dtSec)
