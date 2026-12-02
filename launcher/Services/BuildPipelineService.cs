@@ -65,7 +65,7 @@ public sealed class BuildPipelineService
 
             await RunProcessAsync(
                 toolchain.CmakeExe,
-                $"-S \"{ps2RecompRoot}\" -B \"{ps2RecompBuild}\" -G \"{toolchain.VisualStudioGenerator}\" -A x64",
+                $"-S \"{ps2RecompRoot}\" -B \"{ps2RecompBuild}\" -G \"{toolchain.VisualStudioGenerator}\" -A x64 -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_ANALYZER=OFF",
                 repoRoot,
                 log,
                 ct);
@@ -74,7 +74,7 @@ public sealed class BuildPipelineService
             int jobs = Math.Max(1, Environment.ProcessorCount);
             await RunProcessAsync(
                 toolchain.CmakeExe,
-                $"--build \"{ps2RecompBuild}\" --config Release -j {jobs}",
+                $"--build \"{ps2RecompBuild}\" --config Release --target ps2_recomp ps2_runtime ps2_iop -j {jobs}",
                 repoRoot,
                 log,
                 ct);
@@ -146,6 +146,12 @@ public sealed class BuildPipelineService
                 string fileName = Path.GetFileName(dllPath);
                 string destDll = Path.Combine(launcherDir, fileName);
                 File.Copy(dllPath, destDll, overwrite: true);
+            }
+            string localSdl2Dll = Path.Combine(launcherDir, "SDL2.dll");
+            string builtSdl2Dll = Path.Combine(ps2RecompBuild, "_deps", "sdl2-build", "Release", "SDL2.dll");
+            if (!File.Exists(localSdl2Dll) && File.Exists(builtSdl2Dll))
+            {
+                File.Copy(builtSdl2Dll, localSdl2Dll, overwrite: true);
             }
             log("[stage] Copied runtime DLLs (FFmpeg / SDL2) beside launcher.");
         }
