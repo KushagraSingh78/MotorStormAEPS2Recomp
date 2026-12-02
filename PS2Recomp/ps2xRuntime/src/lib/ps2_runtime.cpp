@@ -470,7 +470,7 @@ namespace msae_perf
                 return;
             }
             const double dtMs = std::chrono::duration<double, std::milli>(now - w.lastSwap).count();
-            if (dtMs < 2.0)
+            if (dtMs < 1.0)
                 return;
             w.lastSwap = now;
             ++w.swaps;
@@ -635,7 +635,7 @@ namespace msae_perf
         bool isNewFlip = false;
         uint64_t myTick = 0u;
         const int64_t flipNs = steadyNowNs();
-        if (flipNs - g_lastFlipNs.load(std::memory_order_relaxed) >= 2000000)
+        if (flipNs - g_lastFlipNs.load(std::memory_order_relaxed) >= 1000000)
         {
             g_lastFlipNs.store(flipNs, std::memory_order_relaxed);
             {
@@ -3929,6 +3929,7 @@ void PS2Runtime::run()
         if (!skipPresent)
         {
             const uint64_t presentedTick = msae_perf::guestFrameTick();
+            const bool isNewGuestFrame = (presentedTick != s_tickAtLastPresent);
             msae_perf::noteHostPresentLatch(presentedTick);
             if (presentedTick == s_tickAtLastPresent)
             {
@@ -4011,7 +4012,8 @@ void PS2Runtime::run()
                     static double s_displayedFps = 0.0;
                     static bool s_hasFpsSample = false;
 
-                    ++s_fpsWinFrames;
+                    if (isNewGuestFrame)
+                        ++s_fpsWinFrames;
                     const auto fpsNow = std::chrono::steady_clock::now();
                     const double elapsedSec = std::chrono::duration<double>(fpsNow - s_fpsWinStart).count();
                     if (elapsedSec >= 0.25)
@@ -4076,30 +4078,24 @@ void PS2Runtime::run()
                 }
             }
             bool drainedDuringWait = false;
-            if (periodNs <= 0)
-            {
-                if (useDirectGlPresent && !skipPresent && msae_gs::glDrainActiveOnRenderThread())
-                {
-                    drainedDuringWait = true;
-                }
-            }
-            else
+            if (periodNs > 0)
             {
                 const auto period = std::chrono::nanoseconds(periodNs);
                 const auto now = std::chrono::steady_clock::now();
-                // Deadline measured from the frame just presented. Accumulating it
-                // from the previous deadline instead means a deadline that lands a
-                // hair after a guest flip must skip that whole flip, and having
-                // skipped once it stays ahead -- which locks presents to every
-                // second guest frame (measured: 27-41 presents/s for a 60/s guest
-                // with this thread idle 30 ms per iteration). Anchoring to the
-                // actual present keeps the phase and cannot fall a frame behind.
-                s_nextPresent = s_lastPresentTime + period;
-                if (s_nextPresent < now)
+                if (s_nextPresent + period < now || s_nextPresent > now + period)
                 {
-                    s_nextPresent = now;
+                    s_nextPresent = s_lastPresentTime + period;
+                    if (s_nextPresent < now)
+                    {
+                        s_nextPresent = now;
+                    }
                 }
-
+                else
+                {
+                    s_nextPresent += period;
+                }
+            }
+            {
                 // Spin window: the tail of the wait is a busy-spin. It defaults to
                 // the whole host period, i.e. the pacer does not sleep at all,
                 // because a sleep cannot hit a frame-scale deadline on this host.
@@ -4146,8 +4142,8 @@ void PS2Runtime::run()
                 while (!WindowShouldClose() && !isStopRequested())
                 {
                     const auto now = std::chrono::steady_clock::now();
-                    const auto remaining = s_nextPresent - now;
-                    const bool capElapsed = remaining <= std::chrono::nanoseconds::zero();
+                    const auto remaining = (periodNs > 0) ? (s_nextPresent - now) : std::chrono::nanoseconds::zero();
+                    const bool capElapsed = (periodNs <= 0) || (remaining <= std::chrono::nanoseconds::zero());
                     const uint64_t curTick = msae_perf::guestFrameTick();
                     if (curTick != s_stallWatchLastTick)
                     {

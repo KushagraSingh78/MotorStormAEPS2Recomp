@@ -13,9 +13,10 @@ namespace ps2_frame_pacing
         constexpr int kMinFps = 30;
         constexpr int kMaxFps = 180;
         // Derived VBlank ceiling: the guest presents one frame per
-        // vblanksPerGuestFrame VBlanks, so a 180 fps request would ask for 360 Hz.
-        // Past this the guest cannot schedule anything inside a VBlank window.
-        constexpr int kMaxVblankHz = 240;
+        // vblanksPerGuestFrame VBlanks, so a 180 fps request asks for 360 Hz
+        // and uncapped runs at 720 Hz (up to 360 real guest FPS).
+        constexpr int kMaxVblankHz = 720;
+        constexpr int kUncappedVblankHz = kMaxVblankHz;
         constexpr int kDefaultVblanksPerFrame = 2;
 
         const char *firstSet(const char *primary, const char *alias)
@@ -136,7 +137,7 @@ namespace ps2_frame_pacing
             // a frame it could have produced. Otherwise VBlank is derived from the
             // requested frame rate, since the guest only completes a frame every
             // vblanksPerGuestFrame VBlanks.
-            cfg.vblankHz = uncapped ? kMaxFps
+            cfg.vblankHz = uncapped ? kUncappedVblankHz
                                     : clampVblankRate(rate * cfg.vblanksPerGuestFrame);
             // Any explicit request already caps the guest through the VBlank
             // cadence above, so the guest's own 30 FPS alarm sleep only costs
@@ -169,7 +170,7 @@ namespace ps2_frame_pacing
     uint64_t vblankPeriodMicroseconds()
     {
         const Config &cfg = config();
-        const uint64_t hz = static_cast<uint64_t>(cfg.vblankHz > 0 ? cfg.vblankHz : kMaxFps);
+        const uint64_t hz = static_cast<uint64_t>(cfg.vblankHz > 0 ? cfg.vblankHz : kUncappedVblankHz);
         // Rounded, so the default 60 Hz keeps the historical 16667 us VBlank period.
         return (1000000ull + hz / 2ull) / hz;
     }

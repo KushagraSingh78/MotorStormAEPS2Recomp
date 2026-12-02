@@ -88,6 +88,11 @@ namespace
     }
 
     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
+    uint64_t vblankDurationCycles()
+    {
+        static const uint64_t cached = std::min(kVBlankDurationCycles, std::max<uint64_t>(1u, vblankPeriodCycles() / 4u));
+        return cached;
+    }
     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
 
     double s_diagProcDueMs = 0.0;
@@ -2083,10 +2088,10 @@ void EeScheduler::processDueDeadlines()
                 std::chrono::steady_clock::time_point vbNextDeadline{};
                 {
                     std::lock_guard lock(m_eventMutex);
-                    vbEndDeadline = hostDeadlineForCycle(scheduled.deadlineCycle + kVBlankDurationCycles);
+                    vbEndDeadline = hostDeadlineForCycle(scheduled.deadlineCycle + vblankDurationCycles());
                     vbNextDeadline = hostDeadlineForCycle(scheduled.deadlineCycle + vblankPeriodCycles());
                 }
-                scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
+                scheduleEvent(scheduled.deadlineCycle + vblankDurationCycles(),
                               vbEndDeadline,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 scheduleEvent(scheduled.deadlineCycle + vblankPeriodCycles(),
