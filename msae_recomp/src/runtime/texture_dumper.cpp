@@ -261,7 +261,6 @@ namespace
         const uint32_t numPkts = endOff / 128u;
         const uint32_t pixelDataBase = pktBase + endOff;
         size_t dataOff = pixelDataBase;
-        uint8_t clutDpsm = GS_PSM_CT32;
         bool hasClutPacket = false;
 
         for (uint32_t m = 0u; m < numPkts; ++m)
@@ -285,7 +284,6 @@ namespace
             if (clutOff != endOff && m * 128u == clutOff)
             {
                 dbp = static_cast<uint32_t>(clutPageOff) << 5u;
-                clutDpsm = dpsm;
                 hasClutPacket = true;
             }
             else
@@ -397,19 +395,8 @@ namespace
                     cy = si >> 4u;
                 }
 
-                if (clutDpsm == GS_PSM_CT16 || clutDpsm == GS_PSM_CT16S)
-                {
-                    const uint32_t cAddr = addrCT16(cbp, 1u, cx, cy, clutDpsm == GS_PSM_CT16S);
-                    decoded[i] = rgba5551To8888(readU16LE(localVram.data(), cAddr));
-                }
-                else
-                {
-                    const uint32_t cAddr = addrCT32(cbp, 1u, cx, cy);
-                    uint32_t px = readU32LE(localVram.data(), cAddr);
-                    if (clutDpsm == GS_PSM_CT24)
-                        px = (px & 0x00FFFFFFu) | 0x80000000u;
-                    decoded[i] = px;
-                }
+                const uint32_t cAddr = addrCT32(cbp, 1u, cx, cy);
+                decoded[i] = readU32LE(localVram.data(), cAddr);
             }
 
             if (psm == GS_PSM_T8)
