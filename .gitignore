@@ -39,3 +39,8 @@ tools/*.tracy
 *.png
 *.wav
 *.csv
+
+# Windows WPF Launcher build artifacts & user config
+launcher/bin/
+launcher/obj/
+launcher_config.json
