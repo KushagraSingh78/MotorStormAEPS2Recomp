@@ -77,17 +77,6 @@ namespace msae::decomp::lighting
             g_snapshot.material.twoPassMode = readU8(rdram, gsCtx + 0x4D5u);
             g_snapshot.material.fogAlphaOverride = readU8(rdram, gsCtx + 0x4D4u);
             g_snapshot.valid = true;
-
-            if (dynamicShadowsEnabled())
-            {
-                // PS2 half-float ambient is ~0..128 (with 128 = 1.0).
-                const float ambRgb[3] = {
-                    std::clamp(g_snapshot.ambientFloat[0] * (1.0f / 128.0f), 0.0f, 1.0f),
-                    std::clamp(g_snapshot.ambientFloat[1] * (1.0f / 128.0f), 0.0f, 1.0f),
-                    std::clamp(g_snapshot.ambientFloat[2] * (1.0f / 128.0f), 0.0f, 1.0f),
-                };
-                msae_gs::glUpdateShadowLighting(g_snapshot.sunDirection, ambRgb);
-            }
         }
 
         // Exact 1:1 body of sub_0024D800 (copyLightRigWithTransform).
@@ -140,6 +129,11 @@ namespace msae::decomp::lighting
             const uint32_t lightDataBase = envPtr + 0xD0u;
             const uint32_t count = readU32(rdram, lightDataBase + 0x104u);
             g_snapshot.activeLightCount = count;
+
+            const bool isWorldLightRig = (readU32(rdram, envPtr + 0x8Cu) == 0u);
+            float bestWorldSunDir[3] = {0.0f, 0.0f, 0.0f};
+            float bestWorldSunLum = -1.0f;
+            bool hasBestWorldSun = false;
 
             for (uint32_t slot = 0u; slot < 4u; ++slot)
             {
@@ -194,7 +188,23 @@ namespace msae::decomp::lighting
                     else
                     {
                         // Directional light path (0x24DD80..0x24DEF0).
-                        if (readU32(rdram, envPtr + 0x8Cu) != 0u)
+                        if (isWorldLightRig && dynamicShadowsEnabled())
+                        {
+                            const float wx = -readF32(rdram, lightDataBase + (slot << 4) + 0x00u);
+                            const float wy = -readF32(rdram, lightDataBase + (slot << 4) + 0x04u);
+                            const float wz = -readF32(rdram, lightDataBase + (slot << 4) + 0x08u);
+                            const float lenSq = wx * wx + wy * wy + wz * wz;
+                            const float lum = color[0] + color[1] + color[2];
+                            if (lenSq >= 0.25f && lenSq <= 4.0f && lum > bestWorldSunLum)
+                            {
+                                bestWorldSunLum = lum;
+                                bestWorldSunDir[0] = wx;
+                                bestWorldSunDir[1] = wy;
+                                bestWorldSunDir[2] = wz;
+                                hasBestWorldSun = true;
+                            }
+                        }
+                        if (!isWorldLightRig)
                         {
                             float matCols[3][4] = {};
                             std::memcpy(matCols, rdram + ((envPtr + 0x90u) & kRdramMask), sizeof(matCols));
@@ -269,6 +279,18 @@ namespace msae::decomp::lighting
             writeU32(rdram, 0x3308C0u + 0x88u, readU32(rdram, envPtr + 0x88u));
 
             refreshSnapshotFromGsCtx(rdram, readU32(rdram, 0x32C1E8u));
+            if (isWorldLightRig && hasBestWorldSun && dynamicShadowsEnabled())
+            {
+                const float ambRgb[3] = {
+                    std::clamp(g_snapshot.ambientFloat[0] * (1.0f / 128.0f), 0.0f, 1.0f),
+                    std::clamp(g_snapshot.ambientFloat[1] * (1.0f / 128.0f), 0.0f, 1.0f),
+                    std::clamp(g_snapshot.ambientFloat[2] * (1.0f / 128.0f), 0.0f, 1.0f),
+                };
+                if (ambRgb[0] + ambRgb[1] + ambRgb[2] >= 0.22f)
+                {
+                    msae_gs::glUpdateShadowLighting(bestWorldSunDir, ambRgb);
+                }
+            }
         }
 
         // Exact 1:1 body of sub_0024E2F8 (bindMaterialMetadata).

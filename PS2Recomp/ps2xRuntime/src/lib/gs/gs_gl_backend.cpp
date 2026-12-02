@@ -618,10 +618,9 @@ void main()
 #version 330 core
 layout(location = 0) in vec3 aPos;
 uniform mat4 uLightVp;
-uniform mat4 uModel;
 void main()
 {
-    gl_Position = uLightVp * (uModel * vec4(aPos, 1.0));
+    gl_Position = uLightVp * vec4(aPos, 1.0);
 }
 )GLSL";
 
@@ -693,17 +692,8 @@ void main()
         discard;
     vec3 worldPos = worldH.xyz / worldH.w;
 
-    vec3 dpdx = dFdx(worldPos);
-    vec3 dpdy = dFdy(worldPos);
-    vec3 nCross = cross(dpdx, dpdy);
-    float nLen = length(nCross);
-    vec3 N = (nLen > 1e-6) ? (nCross / nLen) : vec3(0.0, 1.0, 0.0);
-    if (dot(N, -uSunDir) < 0.0)
-        N = -N;
-
-    float nDotL = clamp(dot(N, -uSunDir), 0.0, 1.0);
-    float normalBias = mix(0.14, 0.04, nDotL);
-    vec4 sc = uLightVp * vec4(worldPos + N * normalBias, 1.0);
+    vec3 dpdx_unused = vec3(0.0);
+    vec4 sc = uLightVp * vec4(worldPos - uSunDir * 0.14, 1.0);
     vec3 proj = sc.xyz / sc.w;
     vec2 sUv = proj.xy * 0.5 + 0.5;
     float sDepth = proj.z * 0.5 + 0.5;
@@ -717,8 +707,8 @@ void main()
     float sa = sin(angle);
     mat2 rot = mat2(ca, sa, -sa, ca);
 
-    float filterRadius = uShadowTexelSize * 2.25;
-    float depthBias = max(0.0012 * (1.0 - nDotL), 0.00035);
+    float filterRadius = uShadowTexelSize * 2.0;
+    float depthBias = 0.0018;
     float refDepth = sDepth - depthBias;
 
     float lit = 0.0;
@@ -1602,7 +1592,6 @@ struct GSGlBackend::Impl
     GLuint shadowDepthProgram = 0u;
     GLuint shadowReceiveProgram = 0u;
     GLint locShadowLightVp = -1;
-    GLint locShadowModel = -1;
     GLint locShadowRecvSceneDepth = -1;
     GLint locShadowRecvMap = -1;
     GLint locShadowRecvInvVp = -1;
@@ -1618,21 +1607,17 @@ struct GSGlBackend::Impl
     GLuint shadowMapFbo = 0u;
     GLuint shadowMapTex = 0u;
     GLuint shadowReceiveFbo = 0u;
+    GLuint shadowVao = 0u;
+    GLuint shadowVbo = 0u;
+    GLuint shadowEbo = 0u;
     uint32_t shadowMapRes = 2048u;
-    bool shadowWorldCastersEnabled = true;
+    bool shadowWorldCastersEnabled = false;
 
-    struct ShadowCasterDraw
-    {
-        size_t eboOffsetBytes = 0u;
-        uint32_t indexCount = 0u;
-        float model[16]{};
-    };
-    std::vector<ShadowCasterDraw> frameShadowCasters;
-
-    struct Active3dSceneInfo
+    struct ShadowFrameState
     {
         bool valid = false;
         bool hasVehicleCaster = false;
+        bool shadowApplied = false;
         uint32_t fbp = 0u;
         uint32_t fbw = 0u;
         uint8_t psm = 0u;
@@ -1642,9 +1627,21 @@ struct GSGlBackend::Impl
         float invZMax = 1.0f / 16777215.0f;
         bool isXyzf2 = true;
         float vp[16]{};
+        uint64_t readyAfterCmd = 0ull;
+        std::vector<float> casterVerts;
+        std::vector<uint32_t> casterIndices;
+
+        void reset()
+        {
+            valid = false;
+            hasVehicleCaster = false;
+            shadowApplied = false;
+            readyAfterCmd = 0ull;
+            casterVerts.clear();
+            casterIndices.clear();
+        }
     };
-    Active3dSceneInfo active3dScene{};
-    uint64_t shadowReadyAfterCmd = 0ull;
+    std::unordered_map<uint32_t, ShadowFrameState> shadowFrames;
     uint64_t currentDrainCmdSeq = 0ull;
 
     std::mutex shadowLightingMutex;
@@ -1933,9 +1930,7 @@ struct GSGlBackend::Impl
         for (auto &kv : depthTargets)
             glDeleteTextures(1, &kv.second);
         depthTargets.clear();
-        frameShadowCasters.clear();
-        active3dScene.valid = false;
-        active3dScene.hasVehicleCaster = false;
+        shadowFrames.clear();
         for (auto &kv : texCache)
             glDeleteTextures(1, &kv.second.glTex);
         texCache.clear();
@@ -2010,9 +2005,13 @@ struct GSGlBackend::Impl
         if (shadowMapFbo) glDeleteFramebuffers(1, &shadowMapFbo);
         if (shadowMapTex) glDeleteTextures(1, &shadowMapTex);
         if (shadowReceiveFbo) glDeleteFramebuffers(1, &shadowReceiveFbo);
+        if (shadowVao) glDeleteVertexArrays(1, &shadowVao);
+        if (shadowVbo) glDeleteBuffers(1, &shadowVbo);
+        if (shadowEbo) glDeleteBuffers(1, &shadowEbo);
         postProcess.shutdown();
         gsProgram = gsVu1Program = presentProgram = vao = vu1Vao = emptyVao = 0u;
-        shadowDepthProgram = shadowReceiveProgram = shadowMapFbo = shadowMapTex = shadowReceiveFbo = 0u;
+        shadowDepthProgram = shadowReceiveProgram = shadowMapFbo = shadowMapTex = shadowReceiveFbo = shadowVao = shadowVbo = shadowEbo = 0u;
+        shadowFrames.clear();
         fallbackWhiteTex = fallbackIdxTex = fallbackClutTex = dateCopyTex = 0u;
         mirrorUploadTex = l2hReadbackTex = l2hDepthReadFbo = mirrorReadFbo = mirrorDrawFbo = 0u;
         mirrorUploadW = mirrorUploadH = 0u;
@@ -2616,9 +2615,14 @@ struct GSGlBackend::Impl
             break;
         }
         const bool wasVu1Strip = (openDrawMode == OpenDrawMode::GpuVu1Strip);
+        const uint32_t openFbp = openDrawState.fbp;
         PublishCmd(cmd);
-        if (wasVu1Strip && active3dScene.valid)
-            shadowReadyAfterCmd = cmdWrite.load(std::memory_order_relaxed);
+        if (wasVu1Strip)
+        {
+            auto it = shadowFrames.find(openFbp);
+            if (it != shadowFrames.end() && it->second.valid && !it->second.shadowApplied)
+                it->second.readyAfterCmd = cmdWrite.load(std::memory_order_relaxed);
+        }
         openDrawValid = false;
         openDrawMode = OpenDrawMode::None;
         openDrawVtxCount = 0u;
@@ -3857,7 +3861,6 @@ struct GSGlBackend::Impl
             if (shadowDepthProgram)
             {
                 locShadowLightVp = glGetUniformLocation(shadowDepthProgram, "uLightVp");
-                locShadowModel = glGetUniformLocation(shadowDepthProgram, "uModel");
             }
             if (shadowReceiveProgram)
             {
@@ -3907,6 +3910,17 @@ struct GSGlBackend::Impl
             glBindFramebuffer(GL_FRAMEBUFFER, 0u);
 
             glGenFramebuffers(1, &shadowReceiveFbo);
+
+            glGenVertexArrays(1, &shadowVao);
+            glGenBuffers(1, &shadowVbo);
+            glGenBuffers(1, &shadowEbo);
+            glBindVertexArray(shadowVao);
+            glBindBuffer(GL_ARRAY_BUFFER, shadowVbo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, shadowEbo);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+            glBindVertexArray(0u);
+            glBindBuffer(GL_ARRAY_BUFFER, 0u);
         }
 
         GLint linked = GL_TRUE;
@@ -5580,16 +5594,17 @@ struct GSGlBackend::Impl
             return false;
         }
 
-        if (wantProgram != gsVu1Program &&
-            currentDrainCmdSeq >= shadowReadyAfterCmd &&
-            active3dScene.valid && active3dScene.hasVehicleCaster && !frameShadowCasters.empty())
+        if (wantProgram != gsVu1Program && k.tme != 0u && k.tbp0 != k.fbp)
         {
-            const uint8_t drawZtst = static_cast<uint8_t>((k.test >> 17u) & 0x3u);
-            const bool isHudOverlay = (k.fbp == active3dScene.fbp && k.zmask != 0u && drawZtst == 1u);
-            const bool isPostProcessRead = (k.tme != 0u && k.tbp0 == active3dScene.fbp && k.fbp != active3dScene.fbp);
-            if (isHudOverlay || isPostProcessRead)
+            auto it = shadowFrames.find(k.tbp0);
+            if (it != shadowFrames.end() &&
+                !it->second.shadowApplied &&
+                it->second.valid &&
+                it->second.hasVehicleCaster &&
+                !it->second.casterIndices.empty() &&
+                currentDrainCmdSeq >= it->second.readyAfterCmd)
             {
-                TryRunDynamicShadowPass();
+                TryRunDynamicShadowPass(it->second);
             }
         }
 
@@ -6542,6 +6557,7 @@ struct GSGlBackend::Impl
         const float lsZ = focusPos[0] * zAxis[0] + focusPos[1] * zAxis[1] + focusPos[2] * zAxis[2];
         const float snapX = std::floor(lsX / texelWorld) * texelWorld;
         const float snapY = std::floor(lsY / texelWorld) * texelWorld;
+        const float snapZ = std::floor(lsZ * 2.0f) * 0.5f;
 
         // Column-major ortho(-R, R, -R, R, -140, 140) * lightView
         const float invR = 1.0f / radius;
@@ -6564,13 +6580,13 @@ struct GSGlBackend::Impl
 
         outLightVp[12] = -snapX * invR;
         outLightVp[13] = -snapY * invR;
-        outLightVp[14] = -lsZ * invZ;
+        outLightVp[14] = -snapZ * invZ;
         outLightVp[15] = 1.0f;
     }
 
-    void TryRunDynamicShadowPass()
+    void TryRunDynamicShadowPass(ShadowFrameState &sf)
     {
-        if (!active3dScene.valid || frameShadowCasters.empty())
+        if (sf.shadowApplied || !sf.valid || !sf.hasVehicleCaster || sf.casterIndices.empty())
             return;
         static const bool s_shadowLog = []() -> bool
         {
@@ -6583,23 +6599,22 @@ struct GSGlBackend::Impl
             std::lock_guard<std::mutex> lock(shadowLightingMutex);
             const auto now = std::chrono::steady_clock::now();
             const bool fresh = hasShadowParams &&
-                               std::chrono::duration_cast<std::chrono::milliseconds>(now - lastShadowParamsTime).count() < 500;
+                               std::chrono::duration_cast<std::chrono::milliseconds>(now - lastShadowParamsTime).count() < 1500;
             if (!fresh)
             {
                 if (s_shadowLog && (s_staleSkips++ % 120u) == 0u)
                     std::fprintf(stderr, "[shadow] skip reason=stale_params has=%d\n", hasShadowParams ? 1 : 0);
-                frameShadowCasters.clear();
-                active3dScene.valid = false;
-                active3dScene.hasVehicleCaster = false;
-                shadowReadyAfterCmd = 0ull;
+                sf.shadowApplied = true;
+                sf.casterVerts.clear();
+                sf.casterIndices.clear();
                 return;
             }
             params = latestShadowParams;
         }
-        ExecuteDynamicShadowPass(params);
+        ExecuteDynamicShadowPass(sf, params);
     }
 
-    void ExecuteDynamicShadowPass(const msae_gs::DynamicShadowParams &params)
+    void ExecuteDynamicShadowPass(ShadowFrameState &sf, const msae_gs::DynamicShadowParams &params)
     {
         static const bool s_shadowLog = []() -> bool
         {
@@ -6613,56 +6628,53 @@ struct GSGlBackend::Impl
             !glInitialized.load(std::memory_order_relaxed) ||
             !shadowDepthProgram || !shadowReceiveProgram ||
             !shadowMapFbo || !shadowMapTex || !shadowReceiveFbo ||
-            !active3dScene.valid || frameShadowCasters.empty())
+            !shadowVao || !shadowVbo || !shadowEbo ||
+            !sf.valid || sf.casterIndices.empty())
         {
             if (s_shadowLog && (s_shadowSkipCount++ % 120u) == 0u)
-                std::fprintf(stderr, "[shadow] skip reason=unready valid=%d casters=%zu\n",
-                             active3dScene.valid ? 1 : 0, frameShadowCasters.size());
-            frameShadowCasters.clear();
-            active3dScene.valid = false;
-            active3dScene.hasVehicleCaster = false;
-            shadowReadyAfterCmd = 0ull;
+                std::fprintf(stderr, "[shadow] skip reason=unready valid=%d idx=%zu\n",
+                             sf.valid ? 1 : 0, sf.casterIndices.size());
+            sf.shadowApplied = true;
+            sf.casterVerts.clear();
+            sf.casterIndices.clear();
             return;
         }
 
-        const FboKey colorKey{active3dScene.fbp, std::max<uint32_t>(active3dScene.fbw, 1u), active3dScene.psm};
+        const FboKey colorKey{sf.fbp, std::max<uint32_t>(sf.fbw, 1u), sf.psm};
         auto colorIt = fboTargets.find(colorKey);
         if (colorIt == fboTargets.end() || colorIt->second.colorTex == 0u)
         {
             if (s_shadowLog && (s_shadowSkipCount++ % 120u) == 0u)
                 std::fprintf(stderr, "[shadow] skip reason=no_color fbp=0x%x fbw=%u psm=0x%x\n",
-                             active3dScene.fbp, active3dScene.fbw, active3dScene.psm);
-            frameShadowCasters.clear();
-            active3dScene.valid = false;
-            active3dScene.hasVehicleCaster = false;
-            shadowReadyAfterCmd = 0ull;
+                             sf.fbp, sf.fbw, sf.psm);
+            sf.shadowApplied = true;
+            sf.casterVerts.clear();
+            sf.casterIndices.clear();
             return;
         }
         const FboEntry &colorEntry = colorIt->second;
-        const DepthKey depthKey{active3dScene.zbp, colorEntry.scaledWidth, colorEntry.scaledHeight};
+        const DepthKey depthKey{sf.zbp, colorEntry.scaledWidth, colorEntry.scaledHeight};
         auto depthIt = depthTargets.find(depthKey);
         if (depthIt == depthTargets.end() || depthIt->second == 0u)
         {
             if (s_shadowLog && (s_shadowSkipCount++ % 120u) == 0u)
                 std::fprintf(stderr, "[shadow] skip reason=no_depth zbp=0x%x size=%ux%u\n",
-                             active3dScene.zbp, colorEntry.scaledWidth, colorEntry.scaledHeight);
-            frameShadowCasters.clear();
-            active3dScene.valid = false;
-            active3dScene.hasVehicleCaster = false;
-            shadowReadyAfterCmd = 0ull;
+                             sf.zbp, colorEntry.scaledWidth, colorEntry.scaledHeight);
+            sf.shadowApplied = true;
+            sf.casterVerts.clear();
+            sf.casterIndices.clear();
             return;
         }
         const GLuint sceneDepthTex = depthIt->second;
 
         float invVp[16]{};
-        if (!invertMat4ColMajor(active3dScene.vp, invVp))
+        if (!invertMat4ColMajor(sf.vp, invVp))
         {
             if (s_shadowLog && (s_shadowSkipCount++ % 120u) == 0u)
                 std::fprintf(stderr, "[shadow] skip reason=singular_vp\n");
-            frameShadowCasters.clear();
-            active3dScene.valid = false;
-            active3dScene.hasVehicleCaster = false;
-            shadowReadyAfterCmd = 0ull;
+            sf.shadowApplied = true;
+            sf.casterVerts.clear();
+            sf.casterIndices.clear();
             return;
         }
 
@@ -6684,10 +6696,10 @@ struct GSGlBackend::Impl
         float focusPos[3] = {params.focusPos[0], params.focusPos[1], params.focusPos[2]};
         {
             auto unprojectCenter = [&](float dNorm, float outP[3]) -> bool {
-                const float zMax = 1.0f / std::max(active3dScene.invZMax, 1e-12f);
-                const float cz = active3dScene.isXyzf2 ? (dNorm * zMax) : (dNorm * zMax * (1.0f / 16.0f));
-                const float cx = static_cast<float>(colorEntry.width) * 0.5f + active3dScene.ofx;
-                const float cy = static_cast<float>(colorEntry.height) * 0.5f + active3dScene.ofy;
+                const float zMax = 1.0f / std::max(sf.invZMax, 1e-12f);
+                const float cz = sf.isXyzf2 ? (dNorm * zMax) : (dNorm * zMax * (1.0f / 16.0f));
+                const float cx = static_cast<float>(colorEntry.width) * 0.5f + sf.ofx;
+                const float cy = static_cast<float>(colorEntry.height) * 0.5f + sf.ofy;
                 const float wx = invVp[0] * cx + invVp[4] * cy + invVp[8] * cz + invVp[12];
                 const float wy = invVp[1] * cx + invVp[5] * cy + invVp[9] * cz + invVp[13];
                 const float wz = invVp[2] * cx + invVp[6] * cy + invVp[10] * cz + invVp[14];
@@ -6710,9 +6722,9 @@ struct GSGlBackend::Impl
                 if (dLen > 1e-3f)
                 {
                     dx /= dLen; dy /= dLen; dz /= dLen;
-                    focusPos[0] = pNear[0] + dx * 18.0f;
-                    focusPos[1] = pNear[1] + dy * 18.0f;
-                    focusPos[2] = pNear[2] + dz * 18.0f;
+                    focusPos[0] = pNear[0] + dx * 14.0f;
+                    focusPos[1] = pNear[1] + dy * 14.0f;
+                    focusPos[2] = pNear[2] + dz * 14.0f;
                 }
                 else
                 {
@@ -6725,10 +6737,10 @@ struct GSGlBackend::Impl
 
         float lightVp[16]{};
         float rayDir[3]{};
-        const float radius = (params.shadowRadius > 5.0f) ? params.shadowRadius : 45.0f;
+        const float radius = 36.0f;
         buildShadowLightVp(focusPos, sunDir, radius, shadowMapRes, lightVp, rayDir);
 
-        // 1. Directional Shadow-Map Depth Pass
+        // 1. Directional Shadow-Map Depth Pass (single draw from tightly packed world-space VBO/EBO)
         glBindFramebuffer(GL_FRAMEBUFFER, shadowMapFbo);
         glViewport(0, 0, static_cast<GLsizei>(shadowMapRes), static_cast<GLsizei>(shadowMapRes));
         glDisable(GL_SCISSOR_TEST);
@@ -6744,24 +6756,20 @@ struct GSGlBackend::Impl
 
         glUseProgram(shadowDepthProgram);
         glUniformMatrix4fv(locShadowLightVp, 1, GL_FALSE, lightVp);
-        glBindVertexArray(vu1Vao);
-        if (glPrimitiveRestartIndex)
-        {
-            glEnable(GL_PRIMITIVE_RESTART);
-            glPrimitiveRestartIndex(0xFFFFFFFFu);
-        }
-        for (const ShadowCasterDraw &caster : frameShadowCasters)
-        {
-            if (caster.indexCount == 0u)
-                continue;
-            glUniformMatrix4fv(locShadowModel, 1, GL_FALSE, caster.model);
-            glDrawElements(GL_TRIANGLE_STRIP,
-                           static_cast<GLsizei>(caster.indexCount),
-                           GL_UNSIGNED_INT,
-                           reinterpret_cast<const void *>(static_cast<uintptr_t>(caster.eboOffsetBytes)));
-        }
-        if (glPrimitiveRestartIndex)
-            glDisable(GL_PRIMITIVE_RESTART);
+        glBindVertexArray(shadowVao);
+        glBindBuffer(GL_ARRAY_BUFFER, shadowVbo);
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(sf.casterVerts.size() * sizeof(float)),
+                     sf.casterVerts.data(),
+                     GL_STREAM_DRAW);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, shadowEbo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(sf.casterIndices.size() * sizeof(uint32_t)),
+                     sf.casterIndices.data(),
+                     GL_STREAM_DRAW);
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(sf.casterIndices.size()), GL_UNSIGNED_INT, nullptr);
+        glBindVertexArray(0u);
+        glBindBuffer(GL_ARRAY_BUFFER, 0u);
         glDisable(GL_POLYGON_OFFSET_FILL);
 
         // 2. Deferred Screen-Space Shadow Receiver Pass (color-only FBO, samples scene depth)
@@ -6788,9 +6796,9 @@ struct GSGlBackend::Impl
         glUniformMatrix4fv(locShadowRecvInvVp, 1, GL_FALSE, invVp);
         glUniformMatrix4fv(locShadowRecvLightVp, 1, GL_FALSE, lightVp);
         glUniform2f(locShadowRecvFbSize, static_cast<float>(colorEntry.width), static_cast<float>(colorEntry.height));
-        glUniform2f(locShadowRecvOfxy, active3dScene.ofx, active3dScene.ofy);
-        glUniform1f(locShadowRecvZMax, 1.0f / std::max(active3dScene.invZMax, 1e-12f));
-        glUniform1f(locShadowRecvIsXyzf2, active3dScene.isXyzf2 ? 1.0f : 0.0f);
+        glUniform2f(locShadowRecvOfxy, sf.ofx, sf.ofy);
+        glUniform1f(locShadowRecvZMax, 1.0f / std::max(sf.invZMax, 1e-12f));
+        glUniform1f(locShadowRecvIsXyzf2, sf.isXyzf2 ? 1.0f : 0.0f);
         glUniform3f(locShadowRecvSunDir, rayDir[0], rayDir[1], rayDir[2]);
         glUniform3f(locShadowRecvAmbientRgb, ambientRgb[0], ambientRgb[1], ambientRgb[2]);
         glUniform1f(locShadowRecvStrength, params.shadowStrength);
@@ -6810,70 +6818,21 @@ struct GSGlBackend::Impl
         glBindFramebuffer(GL_FRAMEBUFFER, 0u);
         rtStateCache.invalidateTarget();
 
-        if (s_shadowLog && (s_shadowPassCount++ % 120u) == 0u)
+        if (s_shadowLog && (s_shadowPassCount++ % 30u) == 0u)
         {
             std::fprintf(stderr,
-                         "[shadow] pass casters=%zu focus=(%.1f,%.1f,%.1f) sun=(%.2f,%.2f,%.2f) amb=(%.2f,%.2f,%.2f) fb=%ux%u zbp=0x%x\n",
-                         frameShadowCasters.size(),
+                         "[shadow] pass fbp=0x%x tris=%zu focus=(%.1f,%.1f,%.1f) sun=(%.2f,%.2f,%.2f) amb=(%.2f,%.2f,%.2f) fb=%ux%u zbp=0x%x\n",
+                         sf.fbp,
+                         sf.casterIndices.size() / 3u,
                          focusPos[0], focusPos[1], focusPos[2],
                          rayDir[0], rayDir[1], rayDir[2],
                          ambientRgb[0], ambientRgb[1], ambientRgb[2],
-                         colorEntry.width, colorEntry.height, active3dScene.zbp);
-
-            float dCenter = 0.0f;
-            glBindFramebuffer(GL_FRAMEBUFFER, shadowReceiveFbo);
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, sceneDepthTex, 0);
-            glReadPixels(static_cast<GLint>(colorEntry.scaledWidth / 2u),
-                         static_cast<GLint>(colorEntry.scaledHeight / 2u),
-                         1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &dCenter);
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0u, 0);
-
-            float smBuf[64]{};
-            glBindFramebuffer(GL_FRAMEBUFFER, shadowMapFbo);
-            const GLint smOff = static_cast<GLint>(shadowMapRes / 2u) - 4;
-            glReadPixels(smOff, smOff, 8, 8, GL_DEPTH_COMPONENT, GL_FLOAT, smBuf);
-            glBindFramebuffer(GL_FRAMEBUFFER, 0u);
-            float smMin = smBuf[0], smMax = smBuf[0];
-            for (int i = 1; i < 64; ++i)
-            {
-                if (smBuf[i] < smMin) smMin = smBuf[i];
-                if (smBuf[i] > smMax) smMax = smBuf[i];
-            }
-
-            const float zMax = 1.0f / std::max(active3dScene.invZMax, 1e-12f);
-            const float clipZOverW = active3dScene.isXyzf2 ? (dCenter * zMax) : (dCenter * zMax * (1.0f / 16.0f));
-            const float cx = static_cast<float>(colorEntry.width) * 0.5f + active3dScene.ofx;
-            const float cy = static_cast<float>(colorEntry.height) * 0.5f + active3dScene.ofy;
-            const float wx = invVp[0] * cx + invVp[4] * cy + invVp[8] * clipZOverW + invVp[12];
-            const float wy = invVp[1] * cx + invVp[5] * cy + invVp[9] * clipZOverW + invVp[13];
-            const float wz = invVp[2] * cx + invVp[6] * cy + invVp[10] * clipZOverW + invVp[14];
-            const float ww = invVp[3] * cx + invVp[7] * cy + invVp[11] * clipZOverW + invVp[15];
-            const float invW = (std::fabs(ww) > 1e-6f) ? (1.0f / ww) : 0.0f;
-            const float wpx = wx * invW, wpy = wy * invW, wpz = wz * invW;
-            const float lx = lightVp[0] * wpx + lightVp[4] * wpy + lightVp[8] * wpz + lightVp[12];
-            const float ly = lightVp[1] * wpx + lightVp[5] * wpy + lightVp[9] * wpz + lightVp[13];
-            const float lz = lightVp[2] * wpx + lightVp[6] * wpy + lightVp[10] * wpz + lightVp[14];
-            const float lw = lightVp[3] * wpx + lightVp[7] * wpy + lightVp[11] * wpz + lightVp[15];
-            const float invLw = (std::fabs(lw) > 1e-6f) ? (1.0f / lw) : 0.0f;
-            const float sUvX = (lx * invLw) * 0.5f + 0.5f;
-            const float sUvY = (ly * invLw) * 0.5f + 0.5f;
-            const float sD = (lz * invLw) * 0.5f + 0.5f;
-            const auto &c0 = frameShadowCasters.front();
-            const auto &cL = frameShadowCasters.back();
-            std::fprintf(stderr,
-                         "[shadow] diag dCenter=%.6f sm=[%.4f..%.4f] isXyzf2=%d ofxy=(%.1f,%.1f) zMax=%.1f "
-                         "wPos=(%.1f,%.1f,%.1f) sUv=(%.3f,%.3f) sD=%.4f m0=(%.1f,%.1f,%.1f,%.1f) mLast=(%.1f,%.1f,%.1f,%.1f)\n",
-                         dCenter, smMin, smMax, active3dScene.isXyzf2 ? 1 : 0,
-                         active3dScene.ofx, active3dScene.ofy, zMax,
-                         wpx, wpy, wpz, sUvX, sUvY, sD,
-                         c0.model[12], c0.model[13], c0.model[14], c0.model[15],
-                         cL.model[12], cL.model[13], cL.model[14], cL.model[15]);
+                         colorEntry.width, colorEntry.height, sf.zbp);
         }
 
-        frameShadowCasters.clear();
-        active3dScene.valid = false;
-        active3dScene.hasVehicleCaster = false;
-        shadowReadyAfterCmd = 0ull;
+        sf.shadowApplied = true;
+        sf.casterVerts.clear();
+        sf.casterIndices.clear();
     }
 
     bool RenderPresent(const GSPresentationRequest &request, int hostWidth, int hostHeight)
@@ -6900,14 +6859,16 @@ struct GSGlBackend::Impl
         const bool oddField = fieldMode && ((request.vsyncTick & 1ull) != 0ull);
 
         const GSFrameReg df1 = decodeDisplayFrame(request.dispfb1);
-        if (active3dScene.valid && active3dScene.fbp == df1.fbp)
         {
-            if (active3dScene.hasVehicleCaster && !frameShadowCasters.empty())
-                TryRunDynamicShadowPass();
-            frameShadowCasters.clear();
-            active3dScene.valid = false;
-            active3dScene.hasVehicleCaster = false;
-            shadowReadyAfterCmd = 0ull;
+            auto it = shadowFrames.find(df1.fbp);
+            if (it != shadowFrames.end() &&
+                !it->second.shadowApplied &&
+                it->second.valid &&
+                it->second.hasVehicleCaster &&
+                !it->second.casterIndices.empty())
+            {
+                TryRunDynamicShadowPass(it->second);
+            }
         }
         const GSFrameReg df2 = decodeDisplayFrame(request.dispfb2);
         const GSDisplayReadOrigin org1 = decodeDisplayReadOrigin(request.dispfb1);
@@ -7166,9 +7127,6 @@ struct GSGlBackend::Impl
                 rtPerfWinStart = now;
             }
         }
-        frameShadowCasters.clear();
-        active3dScene.valid = false;
-        active3dScene.hasVehicleCaster = false;
         return true;
     }
 
@@ -9155,14 +9113,8 @@ namespace msae_gs
             impl->FlushOpenDraw();
         }
 
-        const size_t prevVu1Cursor = impl->vu1VboCursor;
-        const size_t prevEboCursor = impl->eboCursor;
         impl->EnsurePersistentVu1VboSpace(vtxBytes, /*drainBeforeWrap=*/true);
         impl->EnsurePersistentEboSpace(idxBytes, /*drainBeforeWrap=*/true);
-        if (impl->vu1VboCursor < prevVu1Cursor || impl->eboCursor < prevEboCursor)
-        {
-            impl->frameShadowCasters.clear();
-        }
         if (!impl->openDrawValid || impl->openDrawMode != OpenDrawMode::GpuVu1Strip)
         {
             impl->EnsurePersistentVu1BatchUboSpace(impl->vu1BatchUboStride, /*drainBeforeWrap=*/true);
@@ -9234,47 +9186,50 @@ namespace msae_gs
         impl->eboCursor += static_cast<size_t>(emittedIdx) * sizeof(uint32_t);
         if (msae_gs::glDynamicShadowsEnabled() && ctx.frame.fbw >= 8u)
         {
+            GSGlBackend::Impl::ShadowFrameState &sf = impl->shadowFrames[ctx.frame.fbp];
+            if (sf.shadowApplied)
+            {
+                sf.reset();
+            }
             if ((hdr.shadowFlags & 0x04u) != 0u && !ctx.zbuf.zmask)
             {
-                impl->active3dScene.valid = true;
-                impl->active3dScene.fbp = ctx.frame.fbp;
-                impl->active3dScene.fbw = ctx.frame.fbw;
-                impl->active3dScene.psm = GSGlBackend::Impl::canonicalColorPsm(ctx.frame.psm);
-                impl->active3dScene.zbp = ctx.zbuf.zbp;
-                impl->active3dScene.ofx = bd.gsOffsetZ[0];
-                impl->active3dScene.ofy = bd.gsOffsetZ[1];
-                impl->active3dScene.invZMax = bd.gsOffsetZ[2];
-                impl->active3dScene.isXyzf2 = isXyzf2;
-                std::memcpy(impl->active3dScene.vp, hdr.vp, sizeof(hdr.vp));
+                sf.valid = true;
+                sf.fbp = ctx.frame.fbp;
+                sf.fbw = ctx.frame.fbw;
+                sf.psm = GSGlBackend::Impl::canonicalColorPsm(ctx.frame.psm);
+                sf.zbp = ctx.zbuf.zbp;
+                sf.ofx = bd.gsOffsetZ[0];
+                sf.ofy = bd.gsOffsetZ[1];
+                sf.invZMax = bd.gsOffsetZ[2];
+                sf.isXyzf2 = isXyzf2;
+                std::memcpy(sf.vp, hdr.vp, sizeof(hdr.vp));
                 if ((hdr.shadowFlags & 0x01u) != 0u)
-                    impl->active3dScene.hasVehicleCaster = true;
+                    sf.hasVehicleCaster = true;
             }
             const bool isVeh = (hdr.shadowFlags & 0x01u) != 0u;
             const bool isWorld = ((hdr.shadowFlags & 0x02u) != 0u) && impl->shadowWorldCastersEnabled;
-            if (isVeh || isWorld)
+            if ((isVeh || isWorld) && vertexCount >= 3u)
             {
-                const size_t casterIdxStart = firstIdx + (coalescing ? 1ull : 0ull);
-                const uint32_t casterIdxCount = emittedIdx - (coalescing ? 1u : 0u);
-                if (casterIdxCount >= 3u)
+                const uint32_t baseVtx = static_cast<uint32_t>(sf.casterVerts.size() / 3u);
+                sf.casterVerts.reserve(sf.casterVerts.size() + static_cast<size_t>(vertexCount) * 3u);
+                for (uint32_t i = 0u; i < vertexCount; ++i)
                 {
-                    GSGlBackend::Impl::ShadowCasterDraw sc{};
-                    sc.eboOffsetBytes = casterIdxStart * sizeof(uint32_t);
-                    sc.indexCount = casterIdxCount;
-                    std::memcpy(sc.model, hdr.model, sizeof(sc.model));
-                    impl->frameShadowCasters.push_back(sc);
+                    const float px = verts[i].px;
+                    const float py = verts[i].py;
+                    const float pz = verts[i].pz;
+                    sf.casterVerts.push_back(hdr.model[0] * px + hdr.model[4] * py + hdr.model[8] * pz + hdr.model[12]);
+                    sf.casterVerts.push_back(hdr.model[1] * px + hdr.model[5] * py + hdr.model[9] * pz + hdr.model[13]);
+                    sf.casterVerts.push_back(hdr.model[2] * px + hdr.model[6] * py + hdr.model[10] * pz + hdr.model[14]);
                 }
-            }
-            static const bool s_chunkLog = []() -> bool
-            {
-                const char *v = std::getenv("MSAE_SHADOW_LOG");
-                return v != nullptr && v[0] == '1';
-            }();
-            static uint32_t s_chunkCount = 0u;
-            if (s_chunkLog && hdr.shadowFlags != 0u && (s_chunkCount++ % 5000u) == 0u)
-            {
-                std::fprintf(stderr, "[shadow] chunk flags=0x%x fbp=0x%x fbw=%u zmask=%d casters=%zu\n",
-                             hdr.shadowFlags, ctx.frame.fbp, ctx.frame.fbw,
-                             ctx.zbuf.zmask ? 1 : 0, impl->frameShadowCasters.size());
+                for (uint32_t i = 2u; i < vertexCount; ++i)
+                {
+                    if (verts[i].adc == 0u)
+                    {
+                        sf.casterIndices.push_back(baseVtx + i - 2u);
+                        sf.casterIndices.push_back(baseVtx + i - 1u);
+                        sf.casterIndices.push_back(baseVtx + i);
+                    }
+                }
             }
         }
         if (!coalescing)
