@@ -50,6 +50,8 @@ namespace
     constexpr uint32_t kMaxDisplayWidth = 1024u;
     constexpr uint32_t kMaxDisplayHeight = 1024u;
 
+    std::atomic<int> g_hostBottomOverscan{0};
+
     // Power-of-2 ring capacities (zero per-draw allocations).
     constexpr size_t kCmdRingCapacity = 1u << 18u;     // 262,144 commands
     constexpr size_t kCmdRingMask = kCmdRingCapacity - 1u;
@@ -7421,8 +7423,12 @@ struct GSGlBackend::Impl
 
         if (valid1 || valid2)
         {
+            const int bottomOverscan = std::clamp(
+                g_hostBottomOverscan.load(std::memory_order_relaxed),
+                0,
+                std::max(0, hostHeight - 1));
             const float screenW = static_cast<float>(std::max(1, hostWidth));
-            const float screenH = static_cast<float>(std::max(1, hostHeight));
+            const float visibleH = static_cast<float>(std::max(1, hostHeight - bottomOverscan));
             static const float kTargetAspect = []() -> float
             {
                 if (const char *env = std::getenv("MSAE_ASPECT"))
@@ -7450,13 +7456,14 @@ struct GSGlBackend::Impl
             }();
             float dstW = screenW;
             float dstH = screenW / kTargetAspect;
-            if (dstH > screenH)
+            if (dstH > visibleH)
             {
-                dstH = screenH;
-                dstW = screenH * kTargetAspect;
+                dstH = visibleH;
+                dstW = visibleH * kTargetAspect;
             }
             const GLint vpX = static_cast<GLint>((screenW - dstW) * 0.5f);
-            const GLint vpY = static_cast<GLint>((screenH - dstH) * 0.5f);
+            const GLint vpY = static_cast<GLint>(bottomOverscan) +
+                              static_cast<GLint>((visibleH - dstH) * 0.5f);
 
             const uint32_t dispW = valid1 && valid2 ? std::max(w1, w2) : (valid1 ? w1 : w2);
             const uint32_t dispH = valid1 && valid2 ? std::max(h1, h2) : (valid1 ? h1 : h2);
@@ -8295,6 +8302,11 @@ namespace msae_gs
         auto *impl = GSGlBackend::Impl::s_activeGlImpl;
         if (impl)
             impl->ResetGlStateForHostOnRenderThread();
+    }
+
+    void glSetHostBottomOverscan(int extraPx)
+    {
+        g_hostBottomOverscan.store(std::max(0, extraPx), std::memory_order_relaxed);
     }
 
     void glWaitForRawGifDrain(GSRasterBackend *backend, uint32_t siteId = 0u)

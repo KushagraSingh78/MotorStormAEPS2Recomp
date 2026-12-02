@@ -75,6 +75,11 @@ namespace msae_clock
     uint32_t cop0Count() noexcept;
 }
 
+namespace msae_gs
+{
+    void glSetHostBottomOverscan(int extraPx);
+}
+
 namespace
 {
 #if !defined(PS2X_RUNTIME_HEADLESS) && !defined(PLATFORM_VITA)
@@ -93,6 +98,7 @@ namespace
         int savedWindowedX = 0;
         int savedWindowedY = 0;
         bool hasSavedWindowedPos = false;
+        int borderlessExtraH = 0;
     };
 
     HostDisplayState g_hostDisplay{};
@@ -202,6 +208,7 @@ namespace
 
         int appliedW = g_hostDisplay.savedWindowedW;
         int appliedH = g_hostDisplay.savedWindowedH;
+        int borderlessExtraH = 0;
 
         switch (target)
         {
@@ -227,10 +234,20 @@ namespace
         {
             ClearWindowState(FLAG_WINDOW_TOPMOST);
             SetWindowState(FLAG_WINDOW_UNDECORATED);
+#if defined(_WIN32)
+            // On Windows + NVIDIA OpenGL drivers (nvoglv64), an undecorated WS_POPUP
+            // window matching the exact monitor rect (monW x monH) is promoted into
+            // exclusive fullscreen / DirectFlip bypass, causing solid-black frame
+            // flashes with VSync enabled when DWM/overlays/cursors interact with scanout.
+            // Extending height by 1 px off-screen keeps borderless in stable DWM
+            // composition while RenderPresent / DrawTexturePro target the visible monW x monH.
+            const bool exactBorderless = parseBoolEnvFlag("MSAE_BORDERLESS_EXACT", false);
+            borderlessExtraH = exactBorderless ? 0 : 1;
+#endif
             appliedW = monW;
-            appliedH = monH;
+            appliedH = monH + borderlessExtraH;
             SetWindowPosition(monX, monY);
-            SetWindowSize(monW, monH);
+            SetWindowSize(appliedW, appliedH);
             break;
         }
         case HostWindowMode::Fullscreen:
@@ -252,6 +269,8 @@ namespace
         else
             ClearWindowState(FLAG_VSYNC_HINT);
 
+        g_hostDisplay.borderlessExtraH = borderlessExtraH;
+        msae_gs::glSetHostBottomOverscan(borderlessExtraH);
         g_hostDisplay.currentMode = target;
         std::fprintf(stderr, "[msae][display] mode=%s (%dx%d monitor=%d %dx%d vsync=%d)\n",
                      hostWindowModeName(target), appliedW, appliedH, mon, monW, monH,
@@ -3974,7 +3993,11 @@ void PS2Runtime::run()
                     const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
                     const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
                     const float screenWidth = static_cast<float>(GetScreenWidth());
+#if !defined(PS2X_RUNTIME_HEADLESS) && !defined(PLATFORM_VITA)
+                    const float screenHeight = static_cast<float>(std::max(1, GetScreenHeight() - g_hostDisplay.borderlessExtraH));
+#else
                     const float screenHeight = static_cast<float>(GetScreenHeight());
+#endif
                     // PS2 framebuffers (e.g. 512x512 PAL or 512x448 NTSC) are non-square pixel
                     // buffers stretched by the GS DISPLAY circuit to the target aspect (16:9 default, 4:3 via MSAE_ASPECT=4:3).
                     static const float kTargetAspect = []() -> float
