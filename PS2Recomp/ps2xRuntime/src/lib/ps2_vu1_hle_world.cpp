@@ -1119,8 +1119,8 @@ namespace ps2_vu1_hle
                                        (ctx.gpuVu1Chunk != nullptr || ctx.directTriStrip != nullptr) &&
                                        parseDirectGifTag(vuData, top, count, directHdr, gpuHdr);
 
-            // Fast GPU VU1 path (MSAE_GPU_VU1_HLE=1) when active.
-            if (canFastSubmit && ctx.gpuVu1Chunk != nullptr && !vertexColorMode)
+            // Fast GPU VU1 path (MSAE_GPU_VU1_HLE=1) when active (supports both Mode 0 uniform color and Mode 1 vertex color).
+            if (canFastSubmit && ctx.gpuVu1Chunk != nullptr)
             {
                 _mm_storeu_ps(gpuHdr.mvp + 0, c0);
                 _mm_storeu_ps(gpuHdr.mvp + 4, c1);
@@ -1152,22 +1152,47 @@ namespace ps2_vu1_hle
                     gpuVerts[k].pz = pf[2];
                     gpuVerts[k].u = uf[0];
                     gpuVerts[k].v = uf[1];
-                    gpuVerts[k].r = static_cast<uint8_t>(uc[0] & 0xFF);
-                    gpuVerts[k].g = static_cast<uint8_t>(uc[1] & 0xFF);
-                    gpuVerts[k].b = static_cast<uint8_t>(uc[2] & 0xFF);
-                    gpuVerts[k].a = static_cast<uint8_t>(uc[3] & 0xFF);
+                    if (vertexColorMode)
+                    {
+                        const __m128i colInt = _mm_cvttps_epi32(_mm_mul_ps(colArr[k], colScale));
+                        alignas(16) int32_t vc[4];
+                        _mm_store_si128(reinterpret_cast<__m128i *>(vc), colInt);
+                        gpuVerts[k].r = static_cast<uint8_t>(vc[0] & 0xFF);
+                        gpuVerts[k].g = static_cast<uint8_t>(vc[1] & 0xFF);
+                        gpuVerts[k].b = static_cast<uint8_t>(vc[2] & 0xFF);
+                        gpuVerts[k].a = static_cast<uint8_t>(vc[3] & 0xFF);
+                    }
+                    else
+                    {
+                        gpuVerts[k].r = static_cast<uint8_t>(uc[0] & 0xFF);
+                        gpuVerts[k].g = static_cast<uint8_t>(uc[1] & 0xFF);
+                        gpuVerts[k].b = static_cast<uint8_t>(uc[2] & 0xFF);
+                        gpuVerts[k].a = static_cast<uint8_t>(uc[3] & 0xFF);
+                    }
                     gpuVerts[k].adc = (effAdc[k] & 0x8000u) ? 1u : 0u;
                 }
                 writeIswU16(vuData, 32u, 1u, rawRingA);
                 writeIswU16(vuData, 32u, 0u, rawRingB);
                 if (ctx.gpuVu1Chunk(ctx.xgkickUser, &gpuHdr, gpuVerts))
                 {
+                    const uint32_t nextPc = (!vertexColorMode || ((vi04 & 128) != 0)) ? 0x1440u : 0x14E0u;
+                    if (runClipper)
+                    {
+                        st->vi[1] = 0;
+                        st->vi[4] = s16(0x8000u);
+                        st->vi[14] = vertexColorMode ? 842 : 822;
+                    }
                     st->vi[2] = s16(rawRingA);
                     st->vi[3] = s16(rawRingB);
                     st->vi[6] = static_cast<int32_t>(top);
-                    st->vi[7] = static_cast<int32_t>(count);
+                    st->vi[7] = runClipper ? s16(static_cast<uint32_t>(rawRingA) + 3u + count * 3u) : static_cast<int32_t>(count);
+                    st->vi[8] = s16(top + 4u + count);
+                    st->vi[9] = s16(top + 4u + count);
+                    st->vi[10] = runClipper ? s16(top + 4u + count) : s16(static_cast<uint32_t>(rawRingA) + 1u + count * 3u);
+                    st->vi[13] = s16(rawRingA);
+                    st->vi[15] = (!vertexColorMode || !runClipper) ? 664 : 684;
                     st->clip = postClipReg;
-                    st->pc = 0x1440u;
+                    st->pc = nextPc;
                     ctx.cyclesExecuted = 140ull + static_cast<uint64_t>(count) * 35ull;
                     return true;
                 }

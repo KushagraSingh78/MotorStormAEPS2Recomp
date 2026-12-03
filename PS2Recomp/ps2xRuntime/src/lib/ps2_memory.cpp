@@ -795,6 +795,7 @@ bool PS2Memory::initialize(size_t ramSize)
     {
         std::lock_guard<std::mutex> lock(m_completedDmacMutex);
         m_completedDmacCauses.clear();
+        m_hasCompletedDmacCauses.store(false, std::memory_order_release);
     }
     m_codeRegions.clear();
     m_path3Masked = false;
@@ -2205,6 +2206,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                                             mem->m_completedDmacCauses.end(),
                                                             t_workerDeferredDmacCauses.begin(),
                                                             t_workerDeferredDmacCauses.end());
+                                                        mem->m_hasCompletedDmacCauses.store(true, std::memory_order_release);
                                                         t_workerDeferredDmacCauses.clear();
                                                     }
                                                     g_vif1WorkerPhase.store(0u, std::memory_order_release);
@@ -3018,6 +3020,7 @@ void PS2Memory::queueCompletedDmacCause(uint32_t cause)
     }
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     m_completedDmacCauses.push_back(cause);
+    m_hasCompletedDmacCauses.store(true, std::memory_order_release);
 }
 
 std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
@@ -3025,6 +3028,7 @@ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     std::vector<uint32_t> causes;
     causes.swap(m_completedDmacCauses);
+    m_hasCompletedDmacCauses.store(false, std::memory_order_release);
     return causes;
 }
 

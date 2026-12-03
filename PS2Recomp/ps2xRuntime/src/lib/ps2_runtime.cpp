@@ -2277,6 +2277,11 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
     }
 
     g_ps2RecompiledFunctionTable[slot] = func;
+    const uint32_t bcIdx = ((address >> 2u) ^ (address >> 10u)) & kBranchCacheMask;
+    if (m_branchCache[bcIdx].pc == address)
+    {
+        m_branchCache[bcIdx] = func ? BranchCacheEntry{address, func} : BranchCacheEntry{UINT32_MAX, nullptr};
+    }
     return true;
 }
 
@@ -2537,9 +2542,22 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
+    const uint32_t bcIdx = ((targetPc >> 2u) ^ (targetPc >> 10u)) & kBranchCacheMask;
+    BranchCacheEntry &bce = m_branchCache[bcIdx];
+
     if (!isCall)
     {
-        if (!hasFunction(targetPc))
+        if (bce.pc == targetPc && bce.fn != nullptr)
+        {
+            ctx->pc = targetPc;
+            return false;
+        }
+        uint32_t slot = 0u;
+        if (generatedFunctionTableSlot(targetPc, slot) && g_ps2RecompiledFunctionTable[slot] != nullptr)
+        {
+            bce = {targetPc, g_ps2RecompiledFunctionTable[slot]};
+        }
+        else
         {
             reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
         }
@@ -2549,10 +2567,21 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     }
 
     RecompiledFunction targetFn = nullptr;
-    uint32_t slot = 0u;
-    if (generatedFunctionTableSlot(targetPc, slot))
+    if (bce.pc == targetPc && bce.fn != nullptr)
     {
-        targetFn = g_ps2RecompiledFunctionTable[slot];
+        targetFn = bce.fn;
+    }
+    else
+    {
+        uint32_t slot = 0u;
+        if (generatedFunctionTableSlot(targetPc, slot))
+        {
+            targetFn = g_ps2RecompiledFunctionTable[slot];
+        }
+        if (targetFn != nullptr)
+        {
+            bce = {targetPc, targetFn};
+        }
     }
     static const bool s_debugLog = (std::getenv("MSAE_DEBUG_LOG") != nullptr);
     if (s_debugLog || !targetFn)
@@ -2562,6 +2591,10 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     if (!targetFn)
     {
         targetFn = lookupFunction(targetPc);
+        if (targetFn != nullptr)
+        {
+            bce = {targetPc, targetFn};
+        }
     }
     if (!targetFn)
     {
@@ -2764,6 +2797,8 @@ void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
 
 void PS2Runtime::drainCompletedDmacHandlers(uint8_t *rdram)
 {
+    if (!m_memory.hasCompletedDmacCauses())
+        return;
     for (uint32_t cause : m_memory.consumeCompletedDmacCauses())
     {
         ps2_syscalls::dispatchDmacHandlersForCause(rdram, this, cause);
@@ -3459,12 +3494,31 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
         std::memcpy(p, &value, sizeof(value));
         return;
     }
+    if ((vaddr & 3u) == 0u)
+    {
+        const uint32_t phys = vaddr & 0x1FFFFFFFu;
+        if (phys >= 0x10000000u && phys < 0x10010000u)
+        {
+            ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
+            m_memory.writeIORegister(phys, value);
+            if (m_memory.hasCompletedDmacCauses())
+                drainCompletedDmacHandlers(rdram);
+            return;
+        }
+        if (phys >= 0x12000000u && phys < 0x12002000u)
+        {
+            ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
+            m_memory.write32(vaddr, value);
+            return;
+        }
+    }
     PS2_TRACY_ZONE_N("StoreSpecial");
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
     try
     {
         m_memory.write32(vaddr, value);
-        drainCompletedDmacHandlers(rdram);
+        if (m_memory.hasCompletedDmacCauses())
+            drainCompletedDmacHandlers(rdram);
     }
     catch (const std::exception &)
     {
@@ -3478,6 +3532,25 @@ void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
     {
         std::memcpy(p, &value, sizeof(value));
         return;
+    }
+    if ((vaddr & 7u) == 0u)
+    {
+        const uint32_t phys = vaddr & 0x1FFFFFFFu;
+        if (phys >= 0x12000000u && phys < 0x12002000u)
+        {
+            ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
+            m_memory.write64(vaddr, value);
+            return;
+        }
+        if (phys >= 0x10000000u && phys < 0x10010000u)
+        {
+            ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
+            m_memory.writeIORegister(phys, static_cast<uint32_t>(value));
+            m_memory.writeIORegister(phys + 4u, static_cast<uint32_t>(value >> 32u));
+            if (m_memory.hasCompletedDmacCauses())
+                drainCompletedDmacHandlers(rdram);
+            return;
+        }
     }
     PS2_TRACY_ZONE_N("StoreSpecial");
     ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
@@ -3497,6 +3570,15 @@ void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m
     {
         _mm_storeu_si128(reinterpret_cast<__m128i *>(p), value);
         return;
+    }
+    if ((vaddr & 15u) == 0u)
+    {
+        const uint32_t phys = vaddr & 0x1FFFFFFFu;
+        if (phys == 0x10004000u || phys == 0x10005000u || phys == 0x10006000u)
+        {
+            m_memory.write128(vaddr, value);
+            return;
+        }
     }
     PS2_TRACY_ZONE_N("StoreSpecial");
     alignas(16) uint64_t _parts[2];

@@ -523,6 +523,14 @@ private:
     std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
     std::atomic<bool> m_missingFunctionReported{false};
     std::atomic<bool> m_stopRequested{false};
+    struct BranchCacheEntry
+    {
+        uint32_t pc = UINT32_MAX;
+        RecompiledFunction fn = nullptr;
+    };
+    static constexpr uint32_t kBranchCacheSize = 256u;
+    static constexpr uint32_t kBranchCacheMask = kBranchCacheSize - 1u;
+    mutable std::array<BranchCacheEntry, kBranchCacheSize> m_branchCache{};
     DebugUiCallback m_debugUiInitCallback = nullptr;
     DebugUiCallback m_debugUiDrawCallback = nullptr;
     DebugUiCallback m_debugUiShutdownCallback = nullptr;

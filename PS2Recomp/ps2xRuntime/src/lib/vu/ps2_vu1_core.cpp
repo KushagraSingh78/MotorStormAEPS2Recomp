@@ -310,6 +310,8 @@ void VU1Interpreter::resetScheduler()
     m_viWritePipeline = {};
     m_accWritePipeline = {};
     m_xgkick = {};
+    m_xgkickBatchBuf.clear();
+    m_xgkickBatchActive = false;
     m_vfReady = {};
     m_viReady = {};
     m_accReady = {};
@@ -1594,11 +1596,24 @@ uint64_t MSAE_vu1LastRunKicks()
     return g_xgkickThisRun;
 }
 
+void VU1Interpreter::flushXgkickBatch()
+{
+    if (m_xgkickBatchBuf.empty())
+        return;
+    const uint32_t bytes = static_cast<uint32_t>(m_xgkickBatchBuf.size());
+    if (m_activeMemory)
+        m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkickBatchBuf.data(), bytes);
+    else if (m_activeGs)
+        m_activeGs->processGIFPacket(m_xgkickBatchBuf.data(), bytes);
+    m_xgkickBatchBuf.clear();
+}
+
 void VU1Interpreter::finishXgkick()
 {
     if (!m_xgkick.active)
         return;
 
+    flushXgkickBatch();
     ++g_xgkickThisRun; // one packet leaves VU1 here
     if (g_legProbeOn && g_legKickCount < 64u)
     {
@@ -1676,6 +1691,17 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
                     t_hleDiffJitRec.kicks.push_back(
                         {sourceAddress, std::vector<uint8_t>(m_activeVuData + sourceAddress, m_activeVuData + sourceAddress + totalBytes)});
                 }
+                if (m_xgkickBatchActive && !t_hleDiffJitRec.active && totalBytes <= 4096u)
+                {
+                    if (m_xgkickBatchBuf.capacity() < 65536u)
+                        m_xgkickBatchBuf.reserve(65536u);
+                    if (m_xgkickBatchBuf.size() + totalBytes > 65536u)
+                        flushXgkickBatch();
+                    const uint8_t *srcPtr = m_activeVuData + sourceAddress;
+                    m_xgkickBatchBuf.insert(m_xgkickBatchBuf.end(), srcPtr, srcPtr + totalBytes);
+                    return;
+                }
+                flushXgkickBatch();
                 if (m_activeMemory)
                     m_activeMemory->submitGifPacket(GifPathId::Path1, m_activeVuData + sourceAddress, totalBytes);
                 else if (m_activeGs)
@@ -1684,6 +1710,7 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
             }
         }
 
+        flushXgkickBatch();
         uint32_t srcOff = sourceAddress;
         uint32_t dstOff = 0u;
         for (;;)
@@ -1751,6 +1778,8 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
     }
 
     m_xgkick = {};
+    m_xgkickBatchBuf.clear();
+    m_xgkickBatchActive = false;
     m_xgkick.active = true;
     m_xgkick.sourceAddress = sourceAddress;
     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
@@ -2634,6 +2663,17 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     if (fastMode)
     {
         FastVu1ModeGuard fastGuard(true);
+        struct XgkickBatchGuard
+        {
+            VU1Interpreter *self;
+            bool prev;
+            ~XgkickBatchGuard()
+            {
+                self->flushXgkickBatch();
+                self->m_xgkickBatchActive = prev;
+            }
+        } batchGuard{this, m_xgkickBatchActive};
+        m_xgkickBatchActive = (m_unit == Unit::VU1 && !t_hleDiffJitRec.active);
         const uint32_t pcMask = microAddressMask();
         uint32_t remainingCycles = maxCycles;
         if ((m_unit == Unit::VU1 || m_unit == Unit::VU0) && trackedVu1Code && !m_state.branchPending && !m_state.ebit && !m_state.haltAfterDelaySlot && jitAllowed)
@@ -2677,10 +2717,10 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
 
             bool handledByHle = false;
             bool hleDiffChecked = false;
-            VU1State hlePostState{};
-            std::vector<HleDiffKick> hleDiffKicks;
-            std::array<uint8_t, 0x4000u> hlePreData{};
-            VU1State hlePreState{};
+            static thread_local VU1State hlePostState{};
+            static thread_local std::vector<HleDiffKick> hleDiffKicks;
+            static thread_local std::array<uint8_t, 0x4000u> hlePreData{};
+            static thread_local VU1State hlePreState{};
             uint32_t hleEntryPc = m_state.pc;
 
             const bool isOverlayAPc = (m_state.pc == 0x1c28u || m_state.pc == 0x1b40u);
@@ -2706,6 +2746,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 };
                 if (s_hleDiff)
                 {
+                    hleDiffKicks.clear();
                     std::memcpy(hlePreData.data(), vuData, 0x4000u);
                     hlePreState = m_state;
                     ps2_vu1_hle::Vu1HleLegContext hleCtx{};
@@ -2766,6 +2807,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                             {
                                 return false;
                             }
+                            self->flushXgkickBatch();
                             if (msae_gs::glTrySubmitDirectTriStripFromVu1(self->m_activeGs, *hdr, verts))
                             {
                                 ++g_xgkickThisRun;
@@ -2789,6 +2831,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                                 {
                                     return false;
                                 }
+                                self->flushXgkickBatch();
                                 if (msae_gs::glTrySubmitGpuVu1ChunkFromVu1(self->m_activeGs, *hdr, verts))
                                 {
                                     ++g_xgkickThisRun;
