@@ -133,7 +133,7 @@ target_link_libraries(msae_recompiled PUBLIC
 # Generated code must compile quietly: it is machine-produced and must not be
 # blocked by host-side warning policies. No /WX, reduced warning level.
 if(MSVC)
-    target_compile_options(msae_recompiled PRIVATE /W3 /permissive-)
+    target_compile_options(msae_recompiled PRIVATE /W3 /permissive- /MP)
     # Enable Release AVX2, inlining, COMDAT folding, and stack-check elimination (keep /fp:precise; omit /GL so LTCG link stays fast).
     target_compile_options(msae_recompiled PRIVATE
         $<$<CONFIG:Release>:/O2 /Ob2 /Oi /Gy /Gw /GF /Zc:inline /arch:AVX2 /GS- /Qspectre->
@@ -146,9 +146,10 @@ endif()
 # Unity-build the generated corpus in Release for faster builds.
 # Only register_functions.cpp carries an anonymous-namespace initializer; every
 # per-function file is a pure globally-unique definition, so batching is safe.
+set(MSAE_UNITY_BATCH_SIZE "16" CACHE STRING "Unity build batch size for msae_recompiled")
 set_target_properties(msae_recompiled PROPERTIES
     UNITY_BUILD ON
-    UNITY_BUILD_BATCH_SIZE "16"
+    UNITY_BUILD_BATCH_SIZE "${MSAE_UNITY_BATCH_SIZE}"
 )
 set_source_files_properties(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/recompiled/register_functions.cpp"
@@ -211,11 +212,10 @@ set_property(CACHE MSAE_PGO_MODE PROPERTY STRINGS "OFF" "GEN" "USE")
 
 if(MSVC)
     # Strict warnings for the hand-written layer only.
-    target_compile_options(msae_recomp PRIVATE /W4 /permissive- /Zc:preprocessor)
+    target_compile_options(msae_recomp PRIVATE /W4 /permissive- /Zc:preprocessor /MP)
     if(MSAE_WERROR)
         target_compile_options(msae_recomp PRIVATE /WX)
     endif()
-    target_compile_options(msae_recomp PRIVATE /FS)
     target_compile_options(msae_recomp PRIVATE
         $<$<CONFIG:Release>:/O2 /Ob2 /Oi /GL /Gy /Gw /GF /Zc:inline /arch:AVX2 /GS- /Qspectre->
     )
@@ -226,10 +226,10 @@ if(MSVC)
         set(_msae_pgo_link_flags "/LTCG:PGO" "/PGD:$<TARGET_FILE_DIR:msae_recomp>/msae_recomp.pgd")
     endif()
     if(MSAE_ENABLE_PDB)
-        target_compile_options(msae_recomp PRIVATE $<$<CONFIG:Release>:/Zi>)
-        target_link_options(msae_recomp PRIVATE $<$<CONFIG:Release>:/DEBUG ${_msae_pgo_link_flags} /OPT:REF /OPT:ICF>)
+        target_compile_options(msae_recomp PRIVATE $<$<CONFIG:Release>:/Zi /FS>)
+        target_link_options(msae_recomp PRIVATE $<$<CONFIG:Release>:/DEBUG ${_msae_pgo_link_flags} /cgthreads:8 /OPT:REF /OPT:ICF>)
     else()
-        target_link_options(msae_recomp PRIVATE $<$<CONFIG:Release>:${_msae_pgo_link_flags} /OPT:REF /OPT:ICF>)
+        target_link_options(msae_recomp PRIVATE $<$<CONFIG:Release>:${_msae_pgo_link_flags} /cgthreads:8 /OPT:REF /OPT:ICF>)
     endif()
     # raylib's CloseWindow() collides with winuser's CloseWindow(HWND) on x64.
     target_link_options(msae_recomp PRIVATE /FORCE:MULTIPLE)

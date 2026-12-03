@@ -529,7 +529,9 @@ public sealed class AutoUpdaterService
             string ps2Root = Path.Combine(repoRoot, "PS2Recomp");
             string ps2BuildDir = Path.Combine(ps2Root, "out", "build");
             string ps2RecompExe = Path.Combine(ps2BuildDir, "ps2xRecomp", "Release", "ps2_recomp.exe");
-            int jobs = Math.Max(1, Environment.ProcessorCount);
+            int jobs = BuildPipelineService.ComputeParallelJobCount();
+            string msbuildParallelArgs = BuildPipelineService.BuildMsBuildParallelArgs(jobs);
+            log($"[updater] Parallel compile: {jobs} worker(s) ({Environment.ProcessorCount} logical CPUs)");
 
             // 5. Execute minimum tier rebuild
             if (cls.Tier == UpdateTier.Tier0NoRebuild)
@@ -548,10 +550,10 @@ public sealed class AutoUpdaterService
                 await EnsurePs2RecompConfiguredAsync(cmakeExe!, ps2Root, ps2BuildDir, vsGenerator, cls.Ps2RecompCMakeChanged, repoRoot, progress, log, ct);
 
                 progress.Report((30, "Building PS2Recomp runtime & IOP (ps2_runtime ps2_iop)..."));
-                log($"[updater] Building PS2Recomp targets: ps2_runtime ps2_iop -j {jobs}");
+                log($"[updater] Building PS2Recomp targets: ps2_runtime ps2_iop {msbuildParallelArgs}");
                 int ps2Exit = await RunStreamingAsync(
                     cmakeExe!,
-                    $"--build \"{ps2BuildDir}\" --config Release --target ps2_runtime ps2_iop -j {jobs}",
+                    $"--build \"{ps2BuildDir}\" --config Release --target ps2_runtime ps2_iop {msbuildParallelArgs}",
                     repoRoot,
                     log,
                     ct);
@@ -579,10 +581,10 @@ public sealed class AutoUpdaterService
                 {
                     string targetList = string.Join(" ", ps2Targets);
                     progress.Report((26, $"Building PS2Recomp ({targetList})..."));
-                    log($"[updater] Building PS2Recomp targets: {targetList} -j {jobs}");
+                    log($"[updater] Building PS2Recomp targets: {targetList} {msbuildParallelArgs}");
                     int ps2Exit = await RunStreamingAsync(
                         cmakeExe!,
-                        $"--build \"{ps2BuildDir}\" --config Release --target {targetList} -j {jobs}",
+                        $"--build \"{ps2BuildDir}\" --config Release --target {targetList} {msbuildParallelArgs}",
                         repoRoot,
                         log,
                         ct);
@@ -811,7 +813,7 @@ public sealed class AutoUpdaterService
             return;
 
         progress.Report((35, "Configuring msae_recomp CMake..."));
-        string args = $"-S \"{msaeDir}\" -B \"{msaeBuildDir}\" -G \"{vsGenerator}\" -A x64 -DMSAE_PGO_MODE=OFF";
+        string args = $"-S \"{msaeDir}\" -B \"{msaeBuildDir}\" -G \"{vsGenerator}\" -A x64 -DMSAE_ENABLE_TRACY=OFF -DMSAE_ENABLE_PDB=OFF -DMSAE_PGO_MODE=OFF";
         log($"[updater] Running: cmake {args}");
         int exit = await RunStreamingAsync(cmakeExe, args, repoRoot, log, ct);
         if (exit != 0)
@@ -837,7 +839,7 @@ public sealed class AutoUpdaterService
             return;
 
         progress.Report((20, "Configuring PS2Recomp CMake..."));
-        string args = $"-S \"{ps2Root}\" -B \"{ps2BuildDir}\" -G \"{vsGenerator}\" -A x64 -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_ANALYZER=OFF";
+        string args = $"-S \"{ps2Root}\" -B \"{ps2BuildDir}\" -G \"{vsGenerator}\" -A x64 -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_ANALYZER=OFF -DPS2X_ENABLE_DEBUG_UI=OFF -DMSAE_ENABLE_PDB=OFF";
         log($"[updater] Running: cmake {args}");
         int exit = await RunStreamingAsync(cmakeExe, args, repoRoot, log, ct);
         if (exit != 0)
@@ -855,8 +857,8 @@ public sealed class AutoUpdaterService
         Action<string> log,
         CancellationToken ct)
     {
-        progress.Report((startPct, "Building msae_recomp (Release)..."));
-        string args = $"--build \"{msaeBuildDir}\" --config Release --target msae_recomp -j {jobs}";
+        progress.Report((startPct, $"Building msae_recomp (Release, {jobs} workers)..."));
+        string args = $"--build \"{msaeBuildDir}\" --config Release --target msae_recomp {BuildPipelineService.BuildMsBuildParallelArgs(jobs)}";
         log($"[updater] Running: cmake {args}");
 
         int tick = 0;
@@ -867,13 +869,14 @@ public sealed class AutoUpdaterService
             line =>
             {
                 log(line);
-                if (line.Contains(".cpp", StringComparison.OrdinalIgnoreCase) ||
+                if (line.Contains(".cxx", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains(".cpp", StringComparison.OrdinalIgnoreCase) ||
                     line.Contains(".obj", StringComparison.OrdinalIgnoreCase) ||
                     line.Contains("Generating code", StringComparison.OrdinalIgnoreCase))
                 {
                     tick++;
-                    double pct = Math.Min(endPct, startPct + (tick * 0.35));
-                    progress.Report((pct, "Building msae_recomp (Release)..."));
+                    double pct = Math.Min(endPct, startPct + (tick * 0.05));
+                    progress.Report((pct, $"Building msae_recomp (Release, {jobs} workers)..."));
                 }
             },
             ct);

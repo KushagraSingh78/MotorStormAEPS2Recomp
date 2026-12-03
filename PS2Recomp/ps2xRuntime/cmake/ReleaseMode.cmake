@@ -27,6 +27,7 @@ function(EnableFastReleaseMode TargetName)
             target_link_options(${TargetName} PRIVATE
                 $<$<CONFIG:Release>:
                     /LTCG # link-time code generation
+                    /cgthreads:8 # multi-threaded LTCG codegen
                     /OPT:REF # remove unreferenced
                     /OPT:ICF # fold identical COMDATs
                 >
