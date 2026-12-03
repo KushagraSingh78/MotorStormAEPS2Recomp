@@ -12,7 +12,7 @@ public sealed class LauncherConfig
 {
     public static readonly string[] ValidFpsCaps = ["30", "60", "120", "180", "Uncapped"];
     public static readonly int[] ValidResScales = [1, 2, 3, 4];
-    public static readonly string[] ValidAspectRatios = ["16:9", "4:3"];
+    public static readonly string[] ValidAspectRatios = ["16:9", "21:9", "32:9", "4:3", "auto"];
     public static readonly string[] ValidWindowModes = ["borderless", "windowed", "fullscreen"];
     public static readonly string[] ValidBackends = ["gl", "cpu"];
     public static readonly string[] ValidAaModes = ["off", "smaa2x", "smaa3x", "smaa4x"];
@@ -275,6 +275,9 @@ public sealed class LauncherConfig
             "fullscreen" => "Fullscreen",
             _ => WindowMode
         };
-        return $"{fpsLabel}  •  {ResScale}x {backendLabel}  •  {AspectRatio}  •  {modeLabel}";
+        string aspectLabel = string.Equals(AspectRatio, "auto", StringComparison.OrdinalIgnoreCase)
+            ? "Auto"
+            : AspectRatio;
+        return $"{fpsLabel}  •  {ResScale}x {backendLabel}  •  {aspectLabel}  •  {modeLabel}";
     }
 }

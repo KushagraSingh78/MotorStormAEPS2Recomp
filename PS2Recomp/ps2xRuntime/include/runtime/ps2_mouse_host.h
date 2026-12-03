@@ -28,7 +28,11 @@ namespace ps2_mouse_host
     };
 
     void pollOnRenderThread();
-    void setPresentViewport(float dstX, float dstY, float dstW, float dstH, float dispW, float dispH);
+    void setPresentViewport(float dstX, float dstY, float dstW, float dstH, float dispW, float dispH,
+                            float presentW = 0.0f, float presentH = 0.0f);
+    void setHostLogicalSize(float logicalW, float logicalH);
+    void setActiveDisplayAspect(float aspect);
+    float getActiveDisplayAspect();
 
     HostMouseSnapshot readSnapshot();
     void consumeMouseDelta(float &outDx, float &outDy);

@@ -259,7 +259,7 @@
 
 ## Current Build/Runtime Errors
 - No build errors; latest clean Release builds (`msae_recomp.exe`, `ps2_runtime.lib`, `MotorStormLauncher` @ `9216257`) compile and link cleanly.
-- Unit tests: `ps2x_tests.exe` (`MSAE_GS_BACKEND=cpu`) passes `PS2IopSubsystem` (MultiStream V7.1 HLE) and `PS2AsyncVif1` (`395/468` total; `73` pre-existing upstream `PS2GS`/`PS2VU1` failures under `cpu` backend). `MotorStormLauncher.Tests` passes **42/42** (including `SaveManagerServiceTests` and `LauncherConfigTests`).
+- Unit tests: `ps2x_tests.exe` (`MSAE_GS_BACKEND=cpu`) passes `PS2IopSubsystem` (MultiStream V7.1 HLE) and `PS2AsyncVif1` (`395/468` total; `73` pre-existing upstream `PS2GS`/`PS2VU1` failures under `cpu` backend). `MotorStormLauncher.Tests` passes **46/46** (including `SaveManagerServiceTests` and `LauncherConfigTests`).
 - One benign `hostHeapAlloc` probe OOM (`size=0x1a3ef0`, `ra=0x113688`) still returns `0` cleanly without halting boot or gameplay; switching to best-fit was tested and reverted after exposing an unrelated guest stack corruption at `0xa476367f` on `DRIVERS UNLOCKED:`.
 - `MSAE_DECOMP_ALL=1` (all 15 decompiled EE modules) and `MSAE_ASYNC_VIF1=1` are now **default-ON** and verified end-to-end with `0` `MSAE_DECOMP_DIFF=1` mismatches. `MSAE_VRAM_RESIDENCY` is **default-OFF** (cross-ring-half bypass caused stale/swapped vehicle & shadow textures, fixed in `1a2c2d1`). `MSAE_MULTISTREAM_HLE` is fixed and **default-OFF** (opt-in via env var).
 - Active host replacements in `msae_recomp/src/runtime/main.cpp`: heap allocator override (`0x233010`/`0x233348`/`0x233880`), bounded MultiStream pre-buffer wait (`0x241EA8`), FFmpeg `AV_CODEC_ID_IPU` frame decoder (`0x25E5E0`), unstubbed `sceMcRead` (`0x295760` -> `ps2_stubs::sceMcRead`), `sceSifFreeIopHeap` wrapper (`0x2A7870`/`0x2A78E8`), real-time BUSCLK timer (`0x2A8DD8`, opt-out `MSAE_REALTIME_TIMER=0`), native `qsort` (`0x299E38`), Card 4 native SSE2 vehicle skinning (`0x286078`/`0x288718`, kill switch `MSAE_SKIN_NATIVE=0`), and `msae::decomp::installAllHooks`.
@@ -497,3 +497,21 @@
   - `MSAE_DECOMP_DIFF=1` 50s run (`logs/menuui_diff_err.log`): `menuui=1 diff=1`, **0** `menuui` or `camctrl` mismatches.
   - Live 55s default-flag run (`logs/menuui_live_err.log`): `menuui=1`, **`119.80–120.63 FPS`** (`sync(dup=0 drop=0 to=0)`), zero crashes/watchdog stalls.
   - `MotorStormLauncher.Tests`: **45/45 passed**.
+
+---
+
+### Step 19 — Ultrawide Aspect Ratios (`21:9`, `32:9`, `auto`) & Fullscreen / High-DPI Scaling Fixes (DONE & VERIFIED)
+- [x] **High-DPI Mouse & Live Aspect Bridge (`ps2_mouse_host.h` / `ps2_mouse_host.cpp`)**:
+  - Added `setHostLogicalSize`, optional physical `presentW`/`presentH` scaling in `setPresentViewport` + `pollOnRenderThread()` so mouse hitboxes stay accurate under Windows High-DPI scaling, and atomic `setActiveDisplayAspect()` / `getActiveDisplayAspect()`.
+- [x] **Exclusive Fullscreen & High-DPI Presentation (`ps2_runtime.cpp`, `gs_gl_backend.cpp`)**:
+  - Fixed `applyHostWindowMode(HostWindowMode::Fullscreen)` by calling `PollInputEvents()` after `SetWindowSize(monW, monH)` and around `ToggleFullscreen()` so Raylib/GLFW does not enter exclusive fullscreen with stale `1280x720` or borderless dimensions; scaled `glSetHostBottomOverscan` by physical `GetRenderHeight() / GetScreenHeight()`.
+  - Updated `useDirectGlPresent` to pass physical `GetRenderWidth(), GetRenderHeight()` to `m_gs.renderDirectHostPresentation(...)` and updated `InitWindow` + CPU fallback `DrawTexturePro` to support `21:9`, `32:9`, and `auto` (`MSAE_ASPECT`).
+  - Updated `GSGlBackend::RenderPresent()` to parse `MSAE_ASPECT` (`21:9`, `32:9`, `auto`, custom ratios), snap within `3%` of the monitor/window aspect (so `2560x1080` and `3440x1440` fill edge-to-edge under `21:9`), and publish live aspect + physical viewport dimensions to `ps2_mouse_host`.
+- [x] **Dynamic Ultrawide 3D Camera & Frustum (`msae_decomp_common.h`, `msae_camera.cpp`)**:
+  - Added `configuredAspectIsAuto()` and updated `hasNonStandardAspect()` + `resolveEffectiveCameraAspect()` so `21:9`, `32:9`, and `auto` (plus 3% snapped ultrawide displays and split-screen multiples) drive true Hor+ 3D projection, frustum culling, and guard-band planes.
+- [x] **Launcher Aspect Options (`launcher/`)**:
+  - Expanded `LauncherConfig.ValidAspectRatios` to `["16:9", "21:9", "32:9", "4:3", "auto"]`, added `"Auto"` formatting in `BuildSummaryText()`, added all 5 segmented radio buttons in `MainWindow.xaml`, and added unit coverage in `LauncherConfigTests.cs`.
+- [x] **Verified Gates**:
+  - Clean Release build (`ps2_runtime.lib` + `msae_recomp.exe`) with 0 errors.
+  - `MotorStormLauncher.Tests`: **46/46 passed**; `dotnet publish` succeeded.
+  - Live 20s runs: `21:9` windowed (`1680x720`, `aspect=2.333`), `32:9` windowed (`2560x720`, `aspect=3.556`), and `auto` fullscreen (`1920x1080`, `camera=1`, `aspect=0.000`).

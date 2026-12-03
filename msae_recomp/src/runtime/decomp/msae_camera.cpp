@@ -1,5 +1,6 @@
 #include "msae_camera.h"
 #include "msae_decomp_common.h"
+#include "runtime/ps2_mouse_host.h"
 
 #include <array>
 #include <cmath>
@@ -17,6 +18,27 @@ namespace msae::decomp::camera
 
         constexpr uint32_t kAddrAspectWide = 0x3FE38E39u; // 16/9
         constexpr uint32_t kAddrAspectStd = 0x3FAAAAABu;  // 4/3
+
+        float resolveEffectiveCameraAspect()
+        {
+            if (configuredAspectIsAuto())
+            {
+                const float live = ps2_mouse_host::getActiveDisplayAspect();
+                if (live >= 1.0f && live <= 4.0f)
+                    return live;
+                return 0.0f;
+            }
+            const float configured = configuredCustomAspect();
+            if (configured <= 0.0f)
+                return 0.0f;
+            const float live = ps2_mouse_host::getActiveDisplayAspect();
+            if (live >= 1.0f && live <= 4.0f &&
+                std::fabs(live - configured) / configured <= 0.035f)
+            {
+                return live;
+            }
+            return configured;
+        }
 
         float callGuestUnaryFloat(uint32_t fnAddr, float x, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
@@ -311,7 +333,7 @@ namespace msae::decomp::camera
                                     farZ,
                                     configuredFovScale(),
                                     configuredFovDeg(),
-                                    configuredCustomAspect(),
+                                    resolveEffectiveCameraAspect(),
                                     configuredDrawDistScale());
 
             writeU32(rdram, 0x32C200u, 0u);
@@ -455,7 +477,7 @@ namespace msae::decomp::camera
                 writeU32(rdram, globalSlot, vp);
 
                 const float stockAspect = bitsToF32(isWidescreen() ? kAddrAspectWide : kAddrAspectStd);
-                const float customAsp = configuredCustomAspect();
+                const float customAsp = resolveEffectiveCameraAspect();
                 const float baseAspect = (customAsp > 0.0f) ? customAsp : stockAspect;
                 const float finalAspect = (aspectMul == 2.0f) ? (baseAspect + baseAspect) : (baseAspect * aspectMul);
 

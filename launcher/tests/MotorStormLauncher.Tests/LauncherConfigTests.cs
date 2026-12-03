@@ -84,4 +84,25 @@ public sealed class LauncherConfigTests
         Assert.That(env["MSAE_TEX_REPLACE"], Is.EqualTo("0"));
         Assert.That(env.ContainsKey("MSAE_TEX_REPLACE_DIR"), Is.False);
     }
+
+    [Test]
+    public void NormalizeAndApplyEnvironment_SupportsUltrawideAndAutoAspects()
+    {
+        foreach (string ratio in new[] { "21:9", "32:9", "auto" })
+        {
+            LauncherConfig cfg = LauncherConfig.CreateDefaults();
+            cfg.AspectRatio = ratio;
+            cfg.Normalize();
+            Assert.That(cfg.AspectRatio, Is.EqualTo(ratio));
+
+            var env = new Dictionary<string, string?>();
+            cfg.ApplyEnvironmentVariables(env);
+            Assert.That(env["MSAE_ASPECT"], Is.EqualTo(ratio));
+        }
+
+        LauncherConfig invalid = LauncherConfig.CreateDefaults();
+        invalid.AspectRatio = "99:1";
+        invalid.Normalize();
+        Assert.That(invalid.AspectRatio, Is.EqualTo("16:9"));
+    }
 }

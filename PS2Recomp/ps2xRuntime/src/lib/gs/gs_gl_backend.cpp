@@ -7549,10 +7549,12 @@ struct GSGlBackend::Impl
                 std::max(0, hostHeight - 1));
             const float screenW = static_cast<float>(std::max(1, hostWidth));
             const float visibleH = static_cast<float>(std::max(1, hostHeight - bottomOverscan));
-            static const float kTargetAspect = []() -> float
+            static const float kConfiguredAspect = []() -> float
             {
                 if (const char *env = std::getenv("MSAE_ASPECT"))
                 {
+                    if (std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0)
+                        return 0.0f;
                     if (env[0] != '\0')
                     {
                         char *end = nullptr;
@@ -7574,12 +7576,19 @@ struct GSGlBackend::Impl
                 }
                 return 16.0f / 9.0f;
             }();
+            const float screenAspect = screenW / std::max(1.0f, visibleH);
+            float targetAspect = (kConfiguredAspect > 0.0f) ? kConfiguredAspect : screenAspect;
+            if (kConfiguredAspect > 0.0f &&
+                std::fabs(screenAspect - targetAspect) / targetAspect <= 0.03f)
+            {
+                targetAspect = screenAspect;
+            }
             float dstW = screenW;
-            float dstH = screenW / kTargetAspect;
+            float dstH = screenW / targetAspect;
             if (dstH > visibleH)
             {
                 dstH = visibleH;
-                dstW = visibleH * kTargetAspect;
+                dstW = visibleH * targetAspect;
             }
             const GLint vpX = static_cast<GLint>((screenW - dstW) * 0.5f);
             const GLint vpY = static_cast<GLint>(bottomOverscan) +
@@ -7588,13 +7597,16 @@ struct GSGlBackend::Impl
             const uint32_t dispW = valid1 && valid2 ? std::max(w1, w2) : (valid1 ? w1 : w2);
             const uint32_t dispH = valid1 && valid2 ? std::max(h1, h2) : (valid1 ? h1 : h2);
             const float topY = (visibleH - dstH) * 0.5f;
+            ps2_mouse_host::setActiveDisplayAspect(dstW / std::max(1.0f, dstH));
             ps2_mouse_host::setPresentViewport(
                 static_cast<float>(vpX),
                 topY,
                 dstW,
                 dstH,
                 static_cast<float>(std::max(1u, dispW)),
-                static_cast<float>(std::max(1u, dispH)));
+                static_cast<float>(std::max(1u, dispH)),
+                screenW,
+                static_cast<float>(std::max(1, hostHeight)));
             const int srcW = std::clamp<int>(static_cast<int>(std::max(1u, dispW) * resScale), 1, 4096);
             const int srcH = std::clamp<int>(static_cast<int>(std::max(1u, dispH) * resScale), 1, 4096);
 

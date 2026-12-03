@@ -198,6 +198,7 @@ namespace
         if (g_hostDisplay.currentMode == HostWindowMode::Fullscreen && IsWindowFullscreen())
         {
             ToggleFullscreen();
+            PollInputEvents();
         }
 
         const int mon = GetCurrentMonitor();
@@ -257,9 +258,11 @@ namespace
             appliedW = monW;
             appliedH = monH;
             SetWindowSize(monW, monH);
+            PollInputEvents();
             if (!IsWindowFullscreen())
             {
                 ToggleFullscreen();
+                PollInputEvents();
             }
             break;
         }
@@ -270,8 +273,14 @@ namespace
         else
             ClearWindowState(FLAG_VSYNC_HINT);
 
+        const int logicalScreenH = std::max(1, GetScreenHeight());
+        const int renderH = std::max(1, GetRenderHeight());
+        const int physBorderlessExtraH =
+            (borderlessExtraH > 0)
+                ? std::max(1, (borderlessExtraH * renderH + logicalScreenH / 2) / logicalScreenH)
+                : 0;
         g_hostDisplay.borderlessExtraH = borderlessExtraH;
-        msae_gs::glSetHostBottomOverscan(borderlessExtraH);
+        msae_gs::glSetHostBottomOverscan(physBorderlessExtraH);
         g_hostDisplay.currentMode = target;
         std::fprintf(stderr, "[msae][display] mode=%s (%dx%d monitor=%d %dx%d vsync=%d)\n",
                      hostWindowModeName(target), appliedW, appliedH, mon, monW, monH,
@@ -1855,13 +1864,32 @@ bool PS2Runtime::initialize(const char *title)
         SetExitKey(KEY_NULL);
 #else
         SetConfigFlags(FLAG_WINDOW_RESIZABLE | (isVsyncEnabled() ? FLAG_VSYNC_HINT : 0u));
-        const bool is4By3Aspect = []() -> bool
+        const auto configuredWindowSize = []() -> std::pair<int, int>
         {
             const char *env = std::getenv("MSAE_ASPECT");
-            return env && std::strcmp(env, "4:3") == 0;
+            if (!env || env[0] == '\0' || std::strcmp(env, "auto") == 0)
+                return {1280, 720};
+            if (std::strcmp(env, "4:3") == 0)
+                return {HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT};
+            char *end = nullptr;
+            const float w = std::strtof(env, &end);
+            if (end != env && w > 0.0f)
+            {
+                float ratio = w;
+                if (*end == ':')
+                {
+                    char *endH = nullptr;
+                    const float h = std::strtof(end + 1, &endH);
+                    if (endH != end + 1 && h > 0.0f)
+                        ratio = w / h;
+                }
+                ratio = std::max(1.0f, std::min(4.0f, ratio));
+                return {std::max(640, static_cast<int>(720.0f * ratio + 0.5f)), 720};
+            }
+            return {1280, 720};
         }();
-        const int initWidth = is4By3Aspect ? HOST_WINDOW_WIDTH : 1280;
-        const int initHeight = is4By3Aspect ? HOST_WINDOW_HEIGHT : 720;
+        const int initWidth = configuredWindowSize.first;
+        const int initHeight = configuredWindowSize.second;
         InitWindow(initWidth, initHeight, title);
         SetExitKey(KEY_NULL);
 #if !defined(PS2X_RUNTIME_HEADLESS)
@@ -3983,11 +4011,14 @@ void PS2Runtime::run()
                     }
                 }
                 ClearBackground(BLACK);
+                ps2_mouse_host::setHostLogicalSize(
+                    static_cast<float>(std::max(1, GetScreenWidth())),
+                    static_cast<float>(std::max(1, GetScreenHeight())));
                 if (useDirectGlPresent)
                 {
                     rlDrawRenderBatchActive();
                     const auto tDirect = std::chrono::steady_clock::now();
-                    m_gs.renderDirectHostPresentation(GetScreenWidth(), GetScreenHeight());
+                    m_gs.renderDirectHostPresentation(GetRenderWidth(), GetRenderHeight());
                     msae_perf::g_presentDirectNs.fetch_add(msae_perf::nsSince(tDirect),
                                                            std::memory_order_relaxed);
                 }
@@ -4002,22 +4033,42 @@ void PS2Runtime::run()
                     const float screenHeight = static_cast<float>(GetScreenHeight());
 #endif
                     // PS2 framebuffers (e.g. 512x512 PAL or 512x448 NTSC) are non-square pixel
-                    // buffers stretched by the GS DISPLAY circuit to the target aspect (16:9 default, 4:3 via MSAE_ASPECT=4:3).
-                    static const float kTargetAspect = []() -> float
+                    // buffers stretched by the GS DISPLAY circuit to the target aspect (16:9 default, 4:3/21:9/32:9/auto via MSAE_ASPECT).
+                    static const float kConfiguredAspect = []() -> float
                     {
                         if (const char *env = std::getenv("MSAE_ASPECT"))
                         {
-                            if (std::strcmp(env, "4:3") == 0)
-                                return 4.0f / 3.0f;
+                            if (std::strcmp(env, "auto") == 0)
+                                return 0.0f;
+                            if (env[0] != '\0')
+                            {
+                                char *end = nullptr;
+                                const float w = std::strtof(env, &end);
+                                if (end != env && w > 0.0f)
+                                {
+                                    float ratio = w;
+                                    if (*end == ':')
+                                    {
+                                        char *endH = nullptr;
+                                        const float h = std::strtof(end + 1, &endH);
+                                        if (endH != end + 1 && h > 0.0f)
+                                            ratio = w / h;
+                                    }
+                                    return std::max(1.0f, std::min(4.0f, ratio));
+                                }
+                            }
                         }
                         return 16.0f / 9.0f;
                     }();
+                    const float targetAspect = (kConfiguredAspect > 0.0f)
+                                                   ? kConfiguredAspect
+                                                   : (screenWidth / std::max(1.0f, screenHeight));
                     float dstWidth = screenWidth;
-                    float dstHeight = screenWidth / kTargetAspect;
+                    float dstHeight = screenWidth / targetAspect;
                     if (dstHeight > screenHeight)
                     {
                         dstHeight = screenHeight;
-                        dstWidth = screenHeight * kTargetAspect;
+                        dstWidth = screenHeight * targetAspect;
                     }
                     const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
                     const Rectangle dstRect{
@@ -4025,6 +4076,7 @@ void PS2Runtime::run()
                         (screenHeight - dstHeight) * 0.5f,
                         dstWidth,
                         dstHeight};
+                    ps2_mouse_host::setActiveDisplayAspect(dstWidth / std::max(1.0f, dstHeight));
                     ps2_mouse_host::setPresentViewport(dstRect.x, dstRect.y, dstRect.width, dstRect.height, srcWidth, srcHeight);
                     DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
                 }

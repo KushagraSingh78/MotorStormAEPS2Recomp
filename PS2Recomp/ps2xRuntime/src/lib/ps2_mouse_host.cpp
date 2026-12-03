@@ -33,6 +33,11 @@ namespace ps2_mouse_host
         float g_vpDstH = 720.0f;
         float g_vpDispW = 512.0f;
         float g_vpDispH = 512.0f;
+        float g_vpPresentW = 0.0f;
+        float g_vpPresentH = 0.0f;
+        float g_hostLogicalW = 0.0f;
+        float g_hostLogicalH = 0.0f;
+        std::atomic<float> g_activeDisplayAspect{16.0f / 9.0f};
 
         std::atomic<uint8_t> g_desiredCursorMode{static_cast<uint8_t>(CursorMode::Normal)};
         CursorMode g_appliedCursorMode = CursorMode::Normal;
@@ -58,7 +63,8 @@ namespace ps2_mouse_host
         }
     } // namespace
 
-    void setPresentViewport(float dstX, float dstY, float dstW, float dstH, float dispW, float dispH)
+    void setPresentViewport(float dstX, float dstY, float dstW, float dstH, float dispW, float dispH,
+                            float presentW, float presentH)
     {
         if (dstW <= 1.0f || dstH <= 1.0f || dispW <= 1.0f || dispH <= 1.0f)
             return;
@@ -70,6 +76,28 @@ namespace ps2_mouse_host
         g_vpDstH = dstH;
         g_vpDispW = dispW;
         g_vpDispH = dispH;
+        g_vpPresentW = presentW;
+        g_vpPresentH = presentH;
+    }
+
+    void setHostLogicalSize(float logicalW, float logicalH)
+    {
+        if (logicalW <= 1.0f || logicalH <= 1.0f)
+            return;
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_hostLogicalW = logicalW;
+        g_hostLogicalH = logicalH;
+    }
+
+    void setActiveDisplayAspect(float aspect)
+    {
+        if (std::isfinite(aspect) && aspect > 0.1f)
+            g_activeDisplayAspect.store(aspect, std::memory_order_release);
+    }
+
+    float getActiveDisplayAspect()
+    {
+        return g_activeDisplayAspect.load(std::memory_order_acquire);
     }
 
     void pollOnRenderThread()
@@ -121,6 +149,8 @@ namespace ps2_mouse_host
         float dstH = g_vpDstH;
         float dispW = g_vpDispW;
         float dispH = g_vpDispH;
+        float mappedX = pos.x;
+        float mappedY = pos.y;
         if (!g_hasViewport)
         {
             dstX = 0.0f;
@@ -130,9 +160,20 @@ namespace ps2_mouse_host
             dispW = 512.0f;
             dispH = 512.0f;
         }
+        else if (g_vpPresentW > 1.0f && g_vpPresentH > 1.0f)
+        {
+            const float logicalW = (g_hostLogicalW > 1.0f)
+                                       ? g_hostLogicalW
+                                       : static_cast<float>(std::max(1, GetScreenWidth()));
+            const float logicalH = (g_hostLogicalH > 1.0f)
+                                       ? g_hostLogicalH
+                                       : static_cast<float>(std::max(1, GetScreenHeight()));
+            mappedX = pos.x * (g_vpPresentW / logicalW);
+            mappedY = pos.y * (g_vpPresentH / logicalH);
+        }
 
-        const float normX = (pos.x - dstX) / dstW;
-        const float normY = (pos.y - dstY) / dstH;
+        const float normX = (mappedX - dstX) / dstW;
+        const float normY = (mappedY - dstY) / dstH;
         const bool inside = (normX >= 0.0f && normX <= 1.0f && normY >= 0.0f && normY <= 1.0f);
 
         g_snapshot.windowX = pos.x;

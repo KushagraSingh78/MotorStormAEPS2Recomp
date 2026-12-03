@@ -470,8 +470,11 @@
                                                 </Grid.ColumnDefinitions>
                                                 <TextBlock Grid.Column="0" Text="Aspect Ratio" Style="{StaticResource SettingTitleStyle}" />
                                                 <StackPanel x:Name="AspectRatioPanel" Grid.Column="1" Orientation="Horizontal">
-                                                    <RadioButton Content="16:9 Widescreen" Tag="16:9" GroupName="AspectRatio" Style="{StaticResource SegmentedRadioButtonStyle}" Checked="SettingControl_Changed" />
-                                                    <RadioButton Content="4:3 Original" Tag="4:3" GroupName="AspectRatio" Style="{StaticResource SegmentedRadioButtonStyle}" Margin="0" Checked="SettingControl_Changed" />
+                                                    <RadioButton Content="16:9" Tag="16:9" GroupName="AspectRatio" Style="{StaticResource SegmentedRadioButtonStyle}" Checked="SettingControl_Changed" />
+                                                    <RadioButton Content="21:9" Tag="21:9" GroupName="AspectRatio" Style="{StaticResource SegmentedRadioButtonStyle}" Checked="SettingControl_Changed" />
+                                                    <RadioButton Content="32:9" Tag="32:9" GroupName="AspectRatio" Style="{StaticResource SegmentedRadioButtonStyle}" Checked="SettingControl_Changed" />
+                                                    <RadioButton Content="4:3" Tag="4:3" GroupName="AspectRatio" Style="{StaticResource SegmentedRadioButtonStyle}" Checked="SettingControl_Changed" />
+                                                    <RadioButton Content="Auto" Tag="auto" GroupName="AspectRatio" Style="{StaticResource SegmentedRadioButtonStyle}" Margin="0" Checked="SettingControl_Changed" />
                                                 </StackPanel>
                                             </Grid>
 

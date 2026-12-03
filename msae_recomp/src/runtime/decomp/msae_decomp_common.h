@@ -225,6 +225,18 @@ namespace msae::decomp
         return val;
     }
 
+    inline bool configuredAspectIsAuto()
+    {
+        if (diffVerifyEnabled())
+            return false;
+        static const bool isAuto = []() -> bool
+        {
+            const char *env = std::getenv("MSAE_ASPECT");
+            return env && (std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0);
+        }();
+        return isAuto;
+    }
+
     inline float configuredCustomAspect()
     {
         if (diffVerifyEnabled())
@@ -235,6 +247,8 @@ namespace msae::decomp
 
     inline bool hasNonStandardAspect()
     {
+        if (configuredAspectIsAuto())
+            return true;
         const float aspect = configuredCustomAspect();
         if (aspect <= 0.0f)
             return false;
