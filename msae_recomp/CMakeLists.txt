@@ -176,6 +176,7 @@ set(MSAE_DECOMP_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_camera_ctrl.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_collision.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_culling.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_custom_music.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_decomp_init.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_frame_pacing.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_lighting.cpp"

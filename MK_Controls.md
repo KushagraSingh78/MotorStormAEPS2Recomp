@@ -29,7 +29,9 @@ Native mouse and keyboard controls are enabled by default alongside Port 1 contr
 | Action | Input |
 | :--- | :--- |
 | **Previous / Next Song** | `Q` / `E`, `Left` / `Right` (`A` / `D`), Controller **D-Pad Left / Right** or **`L1` / `R1`** |
-| **Mouse Click** | Click **`PREV`** or **`NEXT`** inside the top-right `NOW PLAYING` box |
+| **Mouse Click** | Click **`PREV`** or **`NEXT`** inside the top-right `NOW PLAYING` / `CUSTOM MUSIC` box |
+
+- **Custom Soundtrack**: Place custom audio files in the **`Music`** folder next to the launcher (or choose any folder in the launcher's **Custom Music** card). Supports `.mp3`, `.flac`, `.ogg`, `.opus`, `.wav`, `.m4a`, `.aac`, `.wma`, `.aiff`, `.alac`, `.wv`, `.ape`, `.ac3`, `.dts`, `.mka`, `.mp4`, `.mkv`, `.webm`, `.dsf`, and more via FFmpeg, with **Mix with OST** or **Custom Only** playback modes.
 
 ---
 

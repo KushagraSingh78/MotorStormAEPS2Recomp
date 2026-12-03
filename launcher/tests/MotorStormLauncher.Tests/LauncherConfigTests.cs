@@ -105,4 +105,33 @@ public sealed class LauncherConfigTests
         invalid.Normalize();
         Assert.That(invalid.AspectRatio, Is.EqualTo("16:9"));
     }
+
+    [Test]
+    public void CustomMusic_DefaultsNormalizeAndApplyEnvironment()
+    {
+        LauncherConfig cfg = LauncherConfig.CreateDefaults();
+        Assert.That(cfg.CustomMusicEnabled, Is.True);
+        Assert.That(cfg.CustomMusicDir, Is.EqualTo(string.Empty));
+        Assert.That(cfg.CustomMusicMode, Is.EqualTo("mix"));
+
+        var env = new Dictionary<string, string?>();
+        cfg.ApplyEnvironmentVariables(env);
+        Assert.That(env["MSAE_CUSTOM_MUSIC"], Is.EqualTo("1"));
+        Assert.That(env["MSAE_CUSTOM_MUSIC_MODE"], Is.EqualTo("mix"));
+        Assert.That(env["MSAE_CUSTOM_MUSIC_DIR"], Is.EqualTo(
+            MotorStormLauncher.Services.WorkspaceLocator.ResolveDefaultMusicDir()));
+
+        cfg.CustomMusicDir = @"D:\MyMusic";
+        cfg.CustomMusicMode = "custom_only";
+        cfg.ApplyEnvironmentVariables(env);
+        Assert.That(env["MSAE_CUSTOM_MUSIC_DIR"], Is.EqualTo(@"D:\MyMusic"));
+        Assert.That(env["MSAE_CUSTOM_MUSIC_MODE"], Is.EqualTo("custom_only"));
+
+        cfg.CustomMusicEnabled = false;
+        cfg.CustomMusicMode = "invalid_mode";
+        cfg.ApplyEnvironmentVariables(env);
+        Assert.That(env["MSAE_CUSTOM_MUSIC"], Is.EqualTo("0"));
+        Assert.That(env["MSAE_CUSTOM_MUSIC_MODE"], Is.EqualTo("mix"));
+        Assert.That(env.ContainsKey("MSAE_CUSTOM_MUSIC_DIR"), Is.False);
+    }
 }

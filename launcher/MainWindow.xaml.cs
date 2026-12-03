@@ -21,6 +21,7 @@ public partial class MainWindow : Window
     private readonly AutoUpdaterService _updaterService = new();
     private readonly SaveManagerService _saveManager = SaveManagerService.CreateDefault();
     private readonly TexturePackService _texturePackService = TexturePackService.CreateDefault();
+    private readonly CustomMusicService _customMusicService = new();
 
     private readonly StringBuilder _logBuffer = new();
     private readonly object _logLock = new();
@@ -119,6 +120,7 @@ public partial class MainWindow : Window
         ApplyConfigToUi();
         RefreshSavesList();
         RefreshTexturesUi();
+        RefreshCustomMusicUi(ensureDefaultDir: true);
         RefreshPlayButtonsState();
     }
 
@@ -149,6 +151,9 @@ public partial class MainWindow : Window
             RumbleToggle.IsChecked = _config.Rumble;
             ShowFpsToggle.IsChecked = _config.ShowFpsMeter;
             AutoUpdateToggle.IsChecked = _config.AutoUpdateOnStartup;
+            CustomMusicToggle.IsChecked = _config.CustomMusicEnabled;
+            SelectRadioByTag(CustomMusicModePanel, _config.CustomMusicMode);
+            CustomMusicDirBox.Text = WorkspaceLocator.ResolveCustomMusicDir(_config.CustomMusicDir);
 
             UpdateDependentGraphicsControlStates();
 
@@ -244,10 +249,13 @@ public partial class MainWindow : Window
         _config.Rumble = RumbleToggle.IsChecked == true;
         _config.ShowFpsMeter = ShowFpsToggle.IsChecked == true;
         _config.AutoUpdateOnStartup = AutoUpdateToggle.IsChecked == true;
+        _config.CustomMusicEnabled = CustomMusicToggle.IsChecked == true;
+        _config.CustomMusicMode = GetSelectedRadioTag(CustomMusicModePanel) ?? "mix";
 
         UpdateDependentGraphicsControlStates();
         _config.Save();
         ActiveSummaryText.Text = _config.BuildSummaryText();
+        RefreshCustomMusicUi();
     }
 
     private void AaModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e) =>
@@ -794,6 +802,11 @@ public partial class MainWindow : Window
         }
 
         _config.Save();
+
+        if (_config.CustomMusicEnabled)
+        {
+            _customMusicService.EnsureDirectory(WorkspaceLocator.ResolveCustomMusicDir(_config.CustomMusicDir));
+        }
 
         var psi = new ProcessStartInfo
         {
@@ -1367,5 +1380,62 @@ public partial class MainWindow : Window
         _updateElapsedTimer.Stop();
 
         base.OnClosing(e);
+    }
+
+    private void RefreshCustomMusicUi(bool ensureDefaultDir = false)
+    {
+        string dir = WorkspaceLocator.ResolveCustomMusicDir(_config.CustomMusicDir);
+        if (ensureDefaultDir && string.IsNullOrWhiteSpace(_config.CustomMusicDir))
+        {
+            _customMusicService.EnsureDirectory(dir);
+        }
+
+        CustomMusicDirBox.Text = dir;
+        CustomMusicScanResult scan = _customMusicService.ScanDirectory(dir);
+        CustomMusicSummaryText.Text = scan.SummaryLine;
+        CustomMusicTracksListBox.ItemsSource = scan.TrackNames;
+        CustomMusicEmptyText.Visibility = scan.TrackCount == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void RefreshCustomMusicButton_Click(object sender, RoutedEventArgs e)
+    {
+        RefreshCustomMusicUi();
+    }
+
+    private void BrowseCustomMusicButton_Click(object sender, RoutedEventArgs e)
+    {
+        string currentDir = WorkspaceLocator.ResolveCustomMusicDir(_config.CustomMusicDir);
+        var dialog = new OpenFolderDialog
+        {
+            Title = "Select Custom Music Folder"
+        };
+        if (Directory.Exists(currentDir))
+            dialog.InitialDirectory = currentDir;
+
+        if (dialog.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dialog.FolderName))
+            return;
+
+        _config.CustomMusicDir = dialog.FolderName.Trim();
+        _config.Save();
+        RefreshCustomMusicUi();
+    }
+
+    private void ResetCustomMusicDirButton_Click(object sender, RoutedEventArgs e)
+    {
+        _config.CustomMusicDir = string.Empty;
+        _config.Save();
+        RefreshCustomMusicUi(ensureDefaultDir: true);
+    }
+
+    private void OpenCustomMusicFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        string dir = WorkspaceLocator.ResolveCustomMusicDir(_config.CustomMusicDir);
+        _customMusicService.EnsureDirectory(dir);
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = "explorer.exe",
+            Arguments = $"\"{dir}\"",
+            UseShellExecute = true
+        });
     }
 }

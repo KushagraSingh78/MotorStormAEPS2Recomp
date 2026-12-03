@@ -958,6 +958,111 @@
                                         </StackPanel>
                                     </Border>
 
+                                    <!-- Custom Music (Soundtrack) Card -->
+                                    <Border Background="{StaticResource GlassPanelBrush}"
+                                            BorderBrush="#337DD3FC"
+                                            BorderThickness="1"
+                                            CornerRadius="8"
+                                            Padding="16,14"
+                                            Margin="0,0,0,12">
+                                        <StackPanel>
+                                            <Grid Margin="0,0,0,6">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0"
+                                                           Text="CUSTOM MUSIC (SOUNDTRACK)"
+                                                           Style="{StaticResource SectionLabelStyle}"
+                                                           Margin="0"
+                                                           VerticalAlignment="Center" />
+                                                <CheckBox x:Name="CustomMusicToggle"
+                                                          Grid.Column="1"
+                                                          Content="Enable Custom Music"
+                                                          Style="{StaticResource ArcticToggleSwitchStyle}"
+                                                          Margin="0,0,10,0"
+                                                          VerticalAlignment="Center"
+                                                          Checked="SettingControl_Changed"
+                                                          Unchecked="SettingControl_Changed" />
+                                                <Button x:Name="RefreshCustomMusicButton"
+                                                        Grid.Column="2"
+                                                        Content="Refresh"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Click="RefreshCustomMusicButton_Click" />
+                                            </Grid>
+
+                                            <Grid Margin="0,0,0,8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="115" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="Playback Mode" Style="{StaticResource SettingTitleStyle}" />
+                                                <StackPanel x:Name="CustomMusicModePanel" Grid.Column="1" Orientation="Horizontal">
+                                                    <RadioButton Content="Mix with OST" Tag="mix" GroupName="CustomMusicMode" Style="{StaticResource SegmentedRadioButtonStyle}" Checked="SettingControl_Changed" />
+                                                    <RadioButton Content="Custom Only" Tag="custom_only" GroupName="CustomMusicMode" Style="{StaticResource SegmentedRadioButtonStyle}" Margin="0" Checked="SettingControl_Changed" />
+                                                </StackPanel>
+                                            </Grid>
+
+                                            <Grid Margin="0,0,0,6">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBox x:Name="CustomMusicDirBox"
+                                                         Grid.Column="0"
+                                                         Style="{StaticResource ArcticTextBoxStyle}"
+                                                         IsReadOnly="True"
+                                                         FontSize="11" />
+                                                <Button x:Name="BrowseCustomMusicButton"
+                                                        Grid.Column="1"
+                                                        Content="Browse..."
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Margin="6,0,0,0"
+                                                        Click="BrowseCustomMusicButton_Click" />
+                                                <Button x:Name="ResetCustomMusicDirButton"
+                                                        Grid.Column="2"
+                                                        Content="Default"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Margin="6,0,0,0"
+                                                        Click="ResetCustomMusicDirButton_Click" />
+                                                <Button x:Name="OpenCustomMusicFolderButton"
+                                                        Grid.Column="3"
+                                                        Content="Open Folder"
+                                                        Style="{StaticResource CompactFrostButtonStyle}"
+                                                        Margin="6,0,0,0"
+                                                        Click="OpenCustomMusicFolderButton_Click" />
+                                            </Grid>
+
+                                            <TextBlock x:Name="CustomMusicSummaryText"
+                                                       Text="0 tracks found — supports MP3, FLAC, OGG, OPUS, WAV, M4A, AAC, WMA, AIFF, WV, APE, &amp; more"
+                                                       FontFamily="{StaticResource MonoFont}"
+                                                       FontSize="10.5"
+                                                       Foreground="{StaticResource IceLightBrush}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       Margin="0,0,0,6" />
+
+                                            <Grid MinHeight="56" MaxHeight="96">
+                                                <ListBox x:Name="CustomMusicTracksListBox"
+                                                         Style="{StaticResource ArcticListBoxStyle}"
+                                                         SelectionMode="Single" />
+                                                <TextBlock x:Name="CustomMusicEmptyText"
+                                                           Text="Drop MP3, FLAC, OGG, OPUS, WAV, M4A, AAC, WMA, AIFF, or other audio files into the selected Music folder."
+                                                           FontSize="11"
+                                                           Foreground="{StaticResource MutedIceBrush}"
+                                                           HorizontalAlignment="Center"
+                                                           VerticalAlignment="Center"
+                                                           TextAlignment="Center"
+                                                           TextWrapping="Wrap"
+                                                           Margin="12"
+                                                           IsHitTestVisible="False"
+                                                           Visibility="Collapsed" />
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+
                                     <!-- ISO Image Card -->
                                     <Border Background="{StaticResource GlassPanelBrush}"
                                             BorderBrush="#337DD3FC"

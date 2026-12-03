@@ -793,8 +793,11 @@ namespace msae::decomp::menuui
             if (fontPtr != 0u)
             {
                 const float hdrScale = fontBaseScale * 0.72f;
-                drawNativeText(rdram, &frameCtx, runtime, frameSp, fontPtr, "NOW PLAYING",
-                               x0 + 19.5f, 15.0f, hdrScale, 0x10u, 0xFF186080u, 0xFF104080u);
+                const char *hdrText = track.isCustom ? "CUSTOM MUSIC" : "NOW PLAYING";
+                const uint32_t hdrTop = track.isCustom ? 0xFF806820u : 0xFF186080u;
+                const uint32_t hdrBot = track.isCustom ? 0xFF805014u : 0xFF104080u;
+                drawNativeText(rdram, &frameCtx, runtime, frameSp, fontPtr, hdrText,
+                               x0 + 19.5f, 15.0f, hdrScale, 0x10u, hdrTop, hdrBot);
 
                 char idxBuf[24];
                 std::snprintf(idxBuf, sizeof(idxBuf), "%02d / %02d", track.index + 1, track.totalTracks);

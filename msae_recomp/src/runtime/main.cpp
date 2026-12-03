@@ -18,6 +18,7 @@
 #include "texture_dumper.h"
 #include "decomp/msae_decomp_common.h"
 #include "decomp/msae_decomp_init.h"
+#include "decomp/msae_music_stream.h"
 
 #include "ps2_runtime.h"
 #include "ps2_stubs.h"
@@ -2189,6 +2190,13 @@ int main(int argc, char *argv[])
         // Strict 1:1 clean-room C++ decompiled Graphics & Audio EE pipeline hooks.
         // Default OFF unless MSAE_DECOMP_ALL=1 or individual MSAE_DECOMP_<MOD>=1 is set.
         msae::decomp::installAllHooks(runtime);
+        {
+            std::error_code exeEc;
+            const std::string exeDir = (argc > 0 && argv && argv[0])
+                                           ? std::filesystem::path(argv[0]).parent_path().string()
+                                           : std::filesystem::current_path(exeEc).string();
+            msae::decomp::music::initCustomMusic(exeDir);
+        }
 
         // Required bring-up shim: keeps the bootstrap allocator control object
         // and owner node outside the region its constructor clears.
@@ -2445,6 +2453,7 @@ int main(int argc, char *argv[])
 
         startEeSamplerIfEnabled(watchStop);
         runtime.run();
+        msae::decomp::music::shutdownCustomMusic();
 
         watchStop.store(true);
         joinEeSampler();

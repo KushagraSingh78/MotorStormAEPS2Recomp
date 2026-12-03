@@ -1,10 +1,14 @@
 #include "msae_music_stream.h"
+#include "msae_custom_music.h"
 #include "msae_decomp_common.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <vector>
 
@@ -14,6 +18,7 @@ namespace msae::decomp::music
     {
         PS2Runtime::RecompiledFunction g_orig12FDB8 = nullptr;
         PS2Runtime::RecompiledFunction g_orig12FD58 = nullptr;
+        PS2Runtime::RecompiledFunction g_orig12FD88 = nullptr;
         PS2Runtime::RecompiledFunction g_orig241778 = nullptr;
         PS2Runtime::RecompiledFunction g_orig241848 = nullptr;
         PS2Runtime::RecompiledFunction g_orig241EA8 = nullptr;
@@ -36,6 +41,10 @@ namespace msae::decomp::music
         std::atomic<bool> g_pauseMenuOpen{false};
         std::atomic<bool> g_pausePreviewActive{false};
         std::atomic<int32_t> g_pendingTrackIdx{-1};
+        std::atomic<int32_t> g_activeCustomIdx{-1};
+        bool g_customOnlyMode = false;
+        int32_t g_nextAutoCustomIdx = 0;
+        uint32_t g_mixCounter = 0u;
 
         std::string readGuestAscii(const uint8_t *rdram, uint32_t ptr, size_t maxLen = 128u)
         {
@@ -150,6 +159,77 @@ namespace msae::decomp::music
             setRegU32(&sub, 5, a1);
             callGuestAddress(addr, rdram, &sub, runtime);
             return getRegU32(&sub, 2);
+        }
+
+        void stopNativeMusicStream(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const int32_t active = readS32(rdram, 0x327CA4u);
+            if (active >= 0)
+            {
+                const uint32_t pool = readU32(rdram, 0x330648u);
+                if (pool != 0u)
+                {
+                    call2ArgRet(0x241D58u, pool + (static_cast<uint32_t>(active) << 5), 0u, rdram, ctx, runtime);
+                }
+                call1ArgRet(0x241CF8u, static_cast<uint32_t>(active), rdram, ctx, runtime);
+                writeS32(rdram, 0x327CA4u, -1);
+            }
+            writeS32(rdram, 0x327CA8u, -1);
+            writeS32(rdram, 0x327CACu, -1);
+            writeU32(rdram, 0x327CA0u, 0u);
+        }
+
+        void syncCustomMusicVolume(const uint8_t *rdram)
+        {
+            float vol = readF32(rdram, 0x32D584u);
+            const uint32_t profile = readU32(rdram, 0x32692Cu);
+            if (!std::isfinite(vol) || vol < 0.0f)
+                vol = 0.0f;
+            if (profile != 0u)
+            {
+                const uint32_t volInt = readU32(rdram, profile + 0x28A4u);
+                if (volInt == 0u)
+                {
+                    vol = 0.0f;
+                }
+                else if (vol <= 0.0f && readU32(rdram, 0x32D588u) == 0u)
+                {
+                    vol = u32ToF32Exact(volInt) * bitsToF32(0x3DCCCCCDu); // 0.1f
+                }
+            }
+            else if (vol <= 0.0f)
+            {
+                vol = 0.85f;
+            }
+            custom_music::setVolume(std::clamp(vol, 0.0f, 1.0f));
+        }
+
+        int32_t getBuiltInTrackCount(const uint8_t *rdram)
+        {
+            const uint32_t musicListPtr = readU32(rdram, 0x32D408u);
+            int32_t totalTracks = (musicListPtr != 0u) ? readS32(rdram, musicListPtr + 0x08u) : 0;
+            if (totalTracks <= 0)
+            {
+                std::lock_guard<std::mutex> lock(g_trackCacheMutex);
+                totalTracks = static_cast<int32_t>(g_cachedTracks.size());
+            }
+            return totalTracks;
+        }
+
+        bool startCustomTrackIndex(int32_t customIdx, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (customIdx < 0 || static_cast<size_t>(customIdx) >= custom_music::trackCount())
+                return false;
+            stopNativeMusicStream(rdram, ctx, runtime);
+            g_pendingTrackIdx.store(-1, std::memory_order_release);
+            g_activeCustomIdx.store(customIdx, std::memory_order_release);
+            syncCustomMusicVolume(rdram);
+            if (!custom_music::playTrack(static_cast<size_t>(customIdx)))
+            {
+                g_activeCustomIdx.store(-1, std::memory_order_release);
+                return false;
+            }
+            return true;
         }
 
         // 0x241EA8: Check whether stream object is in state==1 (pre-buffering),
@@ -386,7 +466,68 @@ namespace msae::decomp::music
             // Step fade envelope first (0x1301B8).
             callNoArg(0x1301B8u, rdram, &frameCtx, runtime);
 
+            const int32_t customCount = static_cast<int32_t>(custom_music::trackCount());
+            if (!diffVerifyEnabled() && customCount > 0)
+            {
+                syncCustomMusicVolume(rdram);
+                const int32_t activeCustom = g_activeCustomIdx.load(std::memory_order_acquire);
+                if (activeCustom >= 0)
+                {
+                    if (readU32(rdram, 0x32D588u) != 0u && readU32(rdram, 0x32D50Cu) == 0u)
+                    {
+                        custom_music::stop();
+                        g_activeCustomIdx.store(-1, std::memory_order_release);
+                    }
+                    else if (custom_music::consumeFinished())
+                    {
+                        stepTrack(rdram, &frameCtx, runtime, 1);
+                    }
+                    else if (readU32(rdram, 0x327CA0u) != 0u)
+                    {
+                        if (g_customOnlyMode)
+                        {
+                            const int32_t nextC = g_nextAutoCustomIdx % customCount;
+                            g_nextAutoCustomIdx = (nextC + 1) % customCount;
+                            startCustomTrackIndex(nextC, rdram, &frameCtx, runtime);
+                        }
+                        else
+                        {
+                            custom_music::stop();
+                            g_activeCustomIdx.store(-1, std::memory_order_release);
+                        }
+                    }
+                    if (g_activeCustomIdx.load(std::memory_order_acquire) >= 0)
+                    {
+                        finishHookReturn(ctx);
+                        return;
+                    }
+                }
+            }
+
             const uint32_t state = readU32(rdram, 0x327CA0u);
+            if (!diffVerifyEnabled() && state == 4u && readU32(rdram, 0x32D588u) == 0u && customCount > 0)
+            {
+                const int32_t builtInCount = std::max<int32_t>(getBuiltInTrackCount(rdram), 1);
+                const int32_t reqIdx = readS32(rdram, 0x327CACu);
+                bool pickCustom = g_customOnlyMode;
+                if (!pickCustom && reqIdx < 0)
+                {
+                    ++g_mixCounter;
+                    const uint32_t total = static_cast<uint32_t>(builtInCount + customCount);
+                    pickCustom = ((g_mixCounter % total) < static_cast<uint32_t>(customCount));
+                }
+                if (pickCustom)
+                {
+                    const int32_t nextC = g_nextAutoCustomIdx % customCount;
+                    g_nextAutoCustomIdx = (nextC + 1) % customCount;
+                    if (startCustomTrackIndex(nextC, rdram, &frameCtx, runtime))
+                    {
+                        finishHookReturn(ctx);
+                        return;
+                    }
+                }
+            }
+
             switch (state)
             {
             case 0u: // Idle / Playing
@@ -680,8 +821,27 @@ namespace msae::decomp::music
                 finishHookReturn(ctx);
                 return;
             }
+            if (!diffVerifyEnabled() && g_activeCustomIdx.load(std::memory_order_acquire) >= 0)
+            {
+                custom_music::setPaused(true);
+                finishHookReturn(ctx);
+                return;
+            }
             if (g_orig12FD58)
                 g_orig12FD58(rdram, ctx, runtime);
+        }
+
+        // 0x12FD88: Resume active MultiStream music stream.
+        void hook12FD88(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (!diffVerifyEnabled() && g_activeCustomIdx.load(std::memory_order_acquire) >= 0)
+            {
+                custom_music::setPaused(false);
+                finishHookReturn(ctx);
+                return;
+            }
+            if (g_orig12FD88)
+                g_orig12FD88(rdram, ctx, runtime);
         }
     } // namespace
 
@@ -726,6 +886,49 @@ namespace msae::decomp::music
         return (activeHandle >= 0) ? 2u : 4u;
     }
 
+    void initCustomMusic(const std::string &exeDirFallback)
+    {
+        if (diffVerifyEnabled())
+            return;
+        if (const char *en = std::getenv("MSAE_CUSTOM_MUSIC"); en && en[0] == '0')
+            return;
+
+        if (const char *modeEnv = std::getenv("MSAE_CUSTOM_MUSIC_MODE"))
+        {
+            g_customOnlyMode = (std::strcmp(modeEnv, "custom_only") == 0);
+        }
+        else
+        {
+            g_customOnlyMode = false;
+        }
+
+        std::string dir;
+        if (const char *dirEnv = std::getenv("MSAE_CUSTOM_MUSIC_DIR"); dirEnv && dirEnv[0] != '\0')
+        {
+            dir = dirEnv;
+        }
+        else
+        {
+            std::error_code ec;
+            const std::filesystem::path exeMusic = std::filesystem::path(exeDirFallback) / "Music";
+            const std::filesystem::path cwdMusic = std::filesystem::current_path(ec) / "Music";
+            if (std::filesystem::exists(exeMusic, ec))
+                dir = exeMusic.string();
+            else if (std::filesystem::exists(cwdMusic, ec))
+                dir = cwdMusic.string();
+            else
+                dir = exeMusic.string();
+        }
+
+        custom_music::init(dir);
+    }
+
+    void shutdownCustomMusic()
+    {
+        g_activeCustomIdx.store(-1, std::memory_order_release);
+        custom_music::shutdown();
+    }
+
     void setPauseMenuOpen(bool open)
     {
         g_pauseMenuOpen.store(open, std::memory_order_release);
@@ -743,18 +946,38 @@ namespace msae::decomp::music
         const uint32_t profile = readU32(rdram, 0x32692Cu);
         const uint32_t fsmState = readU32(rdram, 0x327CA0u);
 
-        int32_t totalTracks = (musicListPtr != 0u) ? readS32(rdram, musicListPtr + 0x08u) : 0;
+        int32_t builtInTracks = (musicListPtr != 0u) ? readS32(rdram, musicListPtr + 0x08u) : 0;
         std::vector<CachedTrack> cachedCopy;
         {
             std::lock_guard<std::mutex> lock(g_trackCacheMutex);
             cachedCopy = g_cachedTracks;
         }
-        if (totalTracks <= 0)
-            totalTracks = static_cast<int32_t>(cachedCopy.size());
+        if (builtInTracks <= 0)
+            builtInTracks = static_cast<int32_t>(cachedCopy.size());
+
+        const int32_t customCount = static_cast<int32_t>(custom_music::trackCount());
+        const bool customOnly = g_customOnlyMode && (customCount > 0);
+        const int32_t totalTracks = customOnly ? customCount : (builtInTracks + customCount);
         if (totalTracks <= 0)
             return info;
 
         info.totalTracks = totalTracks;
+
+        const int32_t activeCustom = g_activeCustomIdx.load(std::memory_order_acquire);
+        if (activeCustom >= 0 && activeCustom < customCount)
+        {
+            const custom_music::CustomTrackMeta meta = custom_music::getTrackMeta(static_cast<size_t>(activeCustom));
+            info.index = customOnly ? activeCustom : (builtInTracks + activeCustom);
+            info.title = meta.title;
+            info.artist = meta.artist;
+            info.isSwitching = false;
+            info.isCustom = true;
+            return info;
+        }
+
+        if (builtInTracks <= 0)
+            return info;
+
         const int32_t pendingLocal = g_pendingTrackIdx.load(std::memory_order_acquire);
         const int32_t reqIdx = readS32(rdram, 0x327CACu);
         int32_t idx = -1;
@@ -765,11 +988,12 @@ namespace msae::decomp::music
         else if (profile != 0u)
             idx = readS32(rdram, profile + 0x290Cu);
 
-        if (idx < 0 || idx >= totalTracks)
+        if (idx < 0 || idx >= builtInTracks)
             idx = 0;
 
         info.index = idx;
         info.isSwitching = (fsmState != 0u) || (pendingLocal >= 0);
+        info.isCustom = false;
 
         if (static_cast<size_t>(idx) < cachedCopy.size())
         {
@@ -834,40 +1058,52 @@ namespace msae::decomp::music
         if (!rdram || !ctx || !runtime || delta == 0)
             return false;
 
-        const uint32_t musicListPtr = readU32(rdram, 0x32D408u);
         const uint32_t profile = readU32(rdram, 0x32692Cu);
-        int32_t totalTracks = (musicListPtr != 0u) ? readS32(rdram, musicListPtr + 0x08u) : 0;
-        if (totalTracks <= 0)
-        {
-            std::lock_guard<std::mutex> lock(g_trackCacheMutex);
-            totalTracks = static_cast<int32_t>(g_cachedTracks.size());
-        }
+        const int32_t builtInTracks = getBuiltInTrackCount(rdram);
+        const int32_t customCount = static_cast<int32_t>(custom_music::trackCount());
+        const bool customOnly = g_customOnlyMode && (customCount > 0);
+        const int32_t totalTracks = customOnly ? customCount : (builtInTracks + customCount);
         if (totalTracks <= 0)
             return false;
 
-        int32_t curIdx = g_pendingTrackIdx.load(std::memory_order_acquire);
-        if (curIdx < 0)
-            curIdx = readS32(rdram, 0x327CACu);
-        if (curIdx < 0 && profile != 0u)
-            curIdx = readS32(rdram, profile + 0x290Cu);
-        if (curIdx < 0 || curIdx >= totalTracks)
+        int32_t curIdx = -1;
+        const int32_t activeCustom = g_activeCustomIdx.load(std::memory_order_acquire);
+        if (activeCustom >= 0 && activeCustom < customCount)
+        {
+            curIdx = customOnly ? activeCustom : (builtInTracks + activeCustom);
+        }
+        else if (!customOnly)
+        {
+            curIdx = g_pendingTrackIdx.load(std::memory_order_acquire);
+            if (curIdx < 0)
+                curIdx = readS32(rdram, 0x327CACu);
+            if (curIdx < 0 && profile != 0u)
+                curIdx = readS32(rdram, profile + 0x290Cu);
+            if (curIdx < 0 || curIdx >= builtInTracks)
+                curIdx = 0;
+        }
+        else
+        {
             curIdx = 0;
+        }
 
         auto isTrackEnabled = [&](int32_t idx) -> bool {
+            if (customOnly || idx >= builtInTracks)
+                return true;
             if (profile == 0u || idx < 0 || idx >= 128)
                 return true;
             const uint32_t word = readU32(rdram, profile + 0x2910u + static_cast<uint32_t>(idx >> 5) * 4u);
             return ((word >> (idx & 31)) & 1u) != 0u;
         };
 
-        bool anyEnabled = false;
+        bool anyBuiltInEnabled = false;
         if (profile != 0u)
         {
             for (int32_t w = 0; w < 4; ++w)
             {
                 if (readU32(rdram, profile + 0x2910u + static_cast<uint32_t>(w) * 4u) != 0u)
                 {
-                    anyEnabled = true;
+                    anyBuiltInEnabled = true;
                     break;
                 }
             }
@@ -878,11 +1114,21 @@ namespace msae::decomp::music
         for (int32_t tries = 0; tries < totalTracks; ++tries)
         {
             nextIdx = (nextIdx + step + totalTracks) % totalTracks;
-            if (!anyEnabled || isTrackEnabled(nextIdx))
+            if (customOnly || nextIdx >= builtInTracks || !anyBuiltInEnabled || isTrackEnabled(nextIdx))
                 break;
         }
 
         g_pausePreviewActive.store(true, std::memory_order_release);
+
+        if (customOnly || nextIdx >= builtInTracks)
+        {
+            const int32_t customIdx = customOnly ? nextIdx : (nextIdx - builtInTracks);
+            g_nextAutoCustomIdx = (customIdx + 1) % customCount;
+            return startCustomTrackIndex(customIdx, rdram, ctx, runtime);
+        }
+
+        custom_music::stop();
+        g_activeCustomIdx.store(-1, std::memory_order_release);
         if (readU32(rdram, 0x327CA0u) == 0u)
         {
             g_pendingTrackIdx.store(-1, std::memory_order_release);
@@ -915,6 +1161,9 @@ namespace msae::decomp::music
             g_orig12FD58 = runtime.hasFunction(0x12FD58u) ? runtime.lookupFunction(0x12FD58u) : nullptr;
             if (g_orig12FD58)
                 runtime.replaceFunction(0x12FD58u, hook12FD58);
+            g_orig12FD88 = runtime.hasFunction(0x12FD88u) ? runtime.lookupFunction(0x12FD88u) : nullptr;
+            if (g_orig12FD88)
+                runtime.replaceFunction(0x12FD88u, hook12FD88);
         }
 
         if (pumpEnabled)

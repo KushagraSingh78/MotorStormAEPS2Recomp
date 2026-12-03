@@ -14,9 +14,13 @@ namespace msae::decomp::music
         std::string title;
         std::string artist;
         bool isSwitching = false;
+        bool isCustom = false;
     };
 
     bool isEnabled();
+
+    void initCustomMusic(const std::string &exeDirFallback);
+    void shutdownCustomMusic();
 
     TrackInfo getCurrentTrackInfo(const uint8_t *rdram);
     bool stepTrack(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, int32_t delta);

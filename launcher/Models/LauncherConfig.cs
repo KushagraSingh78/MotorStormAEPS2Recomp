@@ -18,6 +18,7 @@ public sealed class LauncherConfig
     public static readonly string[] ValidAaModes = ["off", "smaa2x", "smaa3x", "smaa4x"];
     public static readonly string[] ValidFsrModes = ["off", "easu_rcas", "rcas"];
     public static readonly int[] ValidAnisoLevels = [2, 4, 8, 16];
+    public static readonly string[] ValidCustomMusicModes = ["mix", "custom_only"];
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -45,6 +46,9 @@ public sealed class LauncherConfig
     public bool Rumble { get; set; } = true;
     public bool ShowFpsMeter { get; set; } = false;
     public bool AutoUpdateOnStartup { get; set; } = false;
+    public bool CustomMusicEnabled { get; set; } = true;
+    public string CustomMusicDir { get; set; } = string.Empty;
+    public string CustomMusicMode { get; set; } = "mix";
 
     public static string ConfigFilePath =>
         Path.Combine(AppContext.BaseDirectory, "launcher_config.json");
@@ -69,7 +73,10 @@ public sealed class LauncherConfig
         AsyncVif1 = true,
         Rumble = true,
         ShowFpsMeter = false,
-        AutoUpdateOnStartup = false
+        AutoUpdateOnStartup = false,
+        CustomMusicEnabled = true,
+        CustomMusicDir = string.Empty,
+        CustomMusicMode = "mix"
     };
 
     public void Normalize()
@@ -94,6 +101,9 @@ public sealed class LauncherConfig
         FsrSharpness = Math.Clamp(FsrSharpness, 0.0, 1.0);
         if (Array.IndexOf(ValidAnisoLevels, AnisoLevel) < 0)
             AnisoLevel = 16;
+        CustomMusicDir = string.IsNullOrWhiteSpace(CustomMusicDir) ? string.Empty : CustomMusicDir.Trim();
+        if (Array.IndexOf(ValidCustomMusicModes, CustomMusicMode) < 0)
+            CustomMusicMode = "mix";
     }
 
     public static LauncherConfig Load()
@@ -164,6 +174,14 @@ public sealed class LauncherConfig
             env["MSAE_TEX_REPLACE_DIR"] = WorkspaceLocator.ResolveTexturesReplacementDir();
         else
             env.Remove("MSAE_TEX_REPLACE_DIR");
+
+        // Custom soundtrack directory & playback mode
+        env["MSAE_CUSTOM_MUSIC"] = CustomMusicEnabled ? "1" : "0";
+        env["MSAE_CUSTOM_MUSIC_MODE"] = CustomMusicMode;
+        if (CustomMusicEnabled)
+            env["MSAE_CUSTOM_MUSIC_DIR"] = WorkspaceLocator.ResolveCustomMusicDir(CustomMusicDir);
+        else
+            env.Remove("MSAE_CUSTOM_MUSIC_DIR");
 
         // Graphics & display pacing
         env["MSAE_GS_BACKEND"] = GsBackend;

@@ -96,6 +96,11 @@ public static class WorkspaceLocator
 
     public static string ResolveTexturesReplacementDir() => Path.Combine(ResolveTexturesRootDir(), "replacement");
 
+    public static string ResolveDefaultMusicDir() => Path.Combine(LauncherDir, "Music");
+
+    public static string ResolveCustomMusicDir(string? configuredDir) =>
+        !string.IsNullOrWhiteSpace(configuredDir) ? configuredDir.Trim() : ResolveDefaultMusicDir();
+
     public static string? ResolvePlayableGameDataDir()
     {
         if (File.Exists(Path.Combine(LocalGameDataDir, "FE.PAK")) ||

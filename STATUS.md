@@ -528,3 +528,17 @@
   - Clean Release build (`ps2_runtime.lib` + `msae_recomp.exe`) with 0 errors.
   - `MSAE_DECOMP_DIFF=1` (45s): 0 `music`/`menuui` mismatches.
   - Live Pause Menu screenshot verification (`MSAE_AUTOPAD_PAUSE_SEC=67`, `MSAE_AUTOPAD_SKIP_TEST=1`): `pause_music_1.png` (`04 / 20`, `I WISH I WAS SOMEONE BETT...` / `BLOOD RED SHOES`) advances cleanly to `pause_music_2.png` (`05 / 20`, `BLOOD SPLASHING (FAKE BLOO...` / `FAKE BLOOD`).
+
+### Step 21: Custom Soundtrack Streaming & Launcher Directory Picker
+- [x] **FFmpeg Streaming Decoder (`msae_recomp/src/runtime/decomp/msae_custom_music.h/.cpp`)**:
+  - Added background FFmpeg (`libavformat`/`libavcodec`/`libswresample`) + Raylib `AudioStream` (48 kHz stereo S16) ring-buffer decoder supporting `.mp3`, `.flac`, `.ogg`, `.oga`, `.opus`, `.wav`, `.m4a`, `.aac`, `.wma`, `.aiff`, `.alac`, `.wv`, `.ape`, `.mpc`, `.ac3`, `.eac3`, `.dts`, `.mp2`, `.mka`, `.webm`, `.mp4`, `.mkv`, `.tta`, `.caf`, `.au`, `.amr`, `.spx`, `.dsf`, `.dff`, and more.
+  - Reads ID3/Vorbis/MP4 title & artist tags with filename fallback and smooth per-sample gain ramping.
+- [x] **Music FSM & Pause Menu Integration (`msae_recomp/src/runtime/decomp/msae_music_stream.h/.cpp`, `msae_menu_ui.cpp`, `main.cpp`)**:
+  - Integrated custom tracks into `getCurrentTrackInfo()`, `stepTrack()`, `hook12FDB8`, `hook12FD58`, and `hook12FD88` with **`mix`** (alongside the 20 built-in OST tracks) and **`custom_only`** modes, defaulting to `<exeDir>/Music` (`MSAE_CUSTOM_MUSIC`, `MSAE_CUSTOM_MUSIC_DIR`, `MSAE_CUSTOM_MUSIC_MODE`).
+  - Pause Menu widget displays `CUSTOM MUSIC` in ice-cyan when playing custom tracks.
+- [x] **WPF Launcher Integration (`launcher/`)**:
+  - Added `CustomMusicService`, `WorkspaceLocator.ResolveDefaultMusicDir()` (`<LauncherDir>\Music`), `LauncherConfig` persistence + env var export, and the **CUSTOM MUSIC (SOUNDTRACK)** card in `MainWindow.xaml` (toggle, `Mix with OST` / `Custom Only`, folder picker, `Default` reset, `Open Folder`, and track/format preview).
+- [x] **Verified Gates**:
+  - Clean Release build (`msae_recomp.exe`) with 0 errors.
+  - `MotorStormLauncher.Tests`: **49/49 passed**; `dotnet publish` succeeded.
+  - Live multi-format verification (`01_test.mp3`, `02_test.flac`, `03_test.ogg`, `04_test.m4a` with `custom_only`): `custom_music_1.png` (`CUSTOM MUSIC 01 / 04` `ARCTIC THUNDER` / `TEST MP3 BAND`) -> `custom_music_2.png` (`CUSTOM MUSIC 02 / 04` `GLACIER DRIFT` / `TEST FLAC ARTIST`).
