@@ -40,6 +40,7 @@ namespace ps2_mouse_host
 
         std::atomic<int64_t> g_lastMenuActiveMs{0};
         std::atomic<bool> g_startScreenActive{false};
+        std::atomic<bool> g_pauseMenuActive{false};
 
         struct PadPulseEntry
         {
@@ -241,6 +242,7 @@ namespace ps2_mouse_host
         {
             g_lastMenuActiveMs.store(0, std::memory_order_relaxed);
             g_startScreenActive.store(false, std::memory_order_relaxed);
+            g_pauseMenuActive.store(false, std::memory_order_relaxed);
         }
     }
 
@@ -260,6 +262,16 @@ namespace ps2_mouse_host
     bool isStartScreenActive()
     {
         return isMenuActive() && g_startScreenActive.load(std::memory_order_relaxed);
+    }
+
+    void setPauseMenuActive(bool active)
+    {
+        g_pauseMenuActive.store(active, std::memory_order_relaxed);
+    }
+
+    bool isPauseMenuActive()
+    {
+        return isMenuActive() && g_pauseMenuActive.load(std::memory_order_relaxed);
     }
 
     void injectMenuPadPulse(uint16_t padMask, int durationMs)
@@ -321,6 +333,7 @@ namespace ps2_mouse_host
         g_desiredCursorMode.store(static_cast<uint8_t>(CursorMode::Normal), std::memory_order_release);
         g_lastMenuActiveMs.store(0, std::memory_order_relaxed);
         g_startScreenActive.store(false, std::memory_order_relaxed);
+        g_pauseMenuActive.store(false, std::memory_order_relaxed);
 
         std::lock_guard<std::mutex> lock(g_mutex);
         g_snapshot = HostMouseSnapshot{};

@@ -43,7 +43,7 @@ Native mouse and keyboard controls are enabled by default alongside Port 1 contr
 | **Horn / Secondary** | `H` or `F` | `Circle` |
 | **Reset Vehicle** | `R` or `Tab` | `Select` |
 | **Bike / ATV Air Pitch** | `Left Ctrl` (lean forward) / `Left Alt` (lean back) | Left Stick Y |
-| **Pause Race** | `Escape` or `Enter` / `Numpad Enter` | `Start` |
+| **Pause / Resume Race** | `Escape` *(press to pause, press again to resume; `Enter` does not pause)* | `Start` |
 
 > **Note**: Pressing `Escape` during a race opens the **Pause** menu instead of closing the game window.
 

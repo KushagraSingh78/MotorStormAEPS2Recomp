@@ -676,6 +676,10 @@ namespace msae::decomp::menuui
                     ps2_mouse_host::setMenuActive(true);
                     ps2_mouse_host::setDesiredCursorMode(ps2_mouse_host::CursorMode::Normal);
                     ps2_mouse_host::setStartScreenActive(isMenuNamed(rdram, ctx, runtime, mgrPtr, 0x309730u));
+                    const bool isPauseMenu = isMenuNamed(rdram, ctx, runtime, mgrPtr, 0x2E4330u) ||
+                                             isMenuNamed(rdram, ctx, runtime, mgrPtr, 0x2E4340u) ||
+                                             isMenuNamed(rdram, ctx, runtime, mgrPtr, 0x2E45B8u);
+                    ps2_mouse_host::setPauseMenuActive(isPauseMenu);
                 }
                 else
                 {

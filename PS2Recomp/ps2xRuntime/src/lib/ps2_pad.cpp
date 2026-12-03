@@ -126,11 +126,18 @@ bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
     {
         const bool inMenu = ps2_mouse_host::isMenuActive();
         const bool onStartScreen = inMenu && ps2_mouse_host::isStartScreenActive();
+        const bool onPauseMenu = inMenu && ps2_mouse_host::isPauseMenuActive();
         const bool escDown = IsKeyDown(KEY_ESCAPE);
 
-        static bool s_escOpenedPause = false;
+        enum class EscLatch : uint8_t
+        {
+            None = 0,
+            OpenedPause = 1,
+            ClosedPause = 2
+        };
+        static EscLatch s_escLatch = EscLatch::None;
         if (!escDown)
-            s_escOpenedPause = false;
+            s_escLatch = EscLatch::None;
 
         static float s_kbSteerX = 0.0f;
         static auto s_lastSteerTick = std::chrono::steady_clock::now();
@@ -155,8 +162,21 @@ bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
                 clearBit(PAD_RIGHT);
             if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
                 clearBit(PAD_CROSS);
-            if (IsKeyDown(KEY_C) || IsKeyDown(KEY_BACKSPACE) || (escDown && !s_escOpenedPause))
+            if (IsKeyDown(KEY_C) || IsKeyDown(KEY_BACKSPACE))
                 clearBit(PAD_CIRCLE);
+            if (escDown && s_escLatch != EscLatch::OpenedPause)
+            {
+                if (onPauseMenu)
+                {
+                    s_escLatch = EscLatch::ClosedPause;
+                    clearBit(PAD_START);
+                    clearBit(PAD_CIRCLE);
+                }
+                else
+                {
+                    clearBit(PAD_CIRCLE);
+                }
+            }
             if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
                 clearBit(PAD_SQUARE);
             if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
@@ -266,14 +286,12 @@ bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
             // Reset Vehicle (Select): R / Tab
             if (IsKeyDown(KEY_R) || IsKeyDown(KEY_TAB))
                 clearBit(PAD_SELECT);
-            // Pause (Start): Escape / Enter
-            if (escDown)
+            // Pause (Start): Escape only (Enter does not trigger Pause in-race)
+            if (escDown && s_escLatch != EscLatch::ClosedPause)
             {
-                s_escOpenedPause = true;
+                s_escLatch = EscLatch::OpenedPause;
                 clearBit(PAD_START);
             }
-            if (IsKeyDown(KEY_ENTER) || IsKeyDown(KEY_KP_ENTER))
-                clearBit(PAD_START);
             // Bike / ATV Air Pitch (Left Stick Y): Left Ctrl (lean forward) / Left Alt (lean back)
             if (ly == kPadStickCenter)
             {

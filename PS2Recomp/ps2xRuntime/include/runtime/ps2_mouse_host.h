@@ -41,6 +41,8 @@ namespace ps2_mouse_host
     bool isMenuActive();
     void setStartScreenActive(bool active);
     bool isStartScreenActive();
+    void setPauseMenuActive(bool active);
+    bool isPauseMenuActive();
 
     void injectMenuPadPulse(uint16_t padMask, int durationMs = 65);
     uint16_t consumeInjectedPadMask();
