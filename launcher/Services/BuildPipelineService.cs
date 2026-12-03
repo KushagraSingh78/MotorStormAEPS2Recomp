@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -10,6 +11,59 @@ namespace MotorStormLauncher.Services;
 
 public sealed class BuildPipelineService
 {
+    public static bool ResetBuildCacheIfGeneratorMismatch(
+        string buildDir,
+        string expectedGenerator,
+        Action<string>? log = null)
+    {
+        if (string.IsNullOrWhiteSpace(buildDir) || string.IsNullOrWhiteSpace(expectedGenerator))
+            return false;
+
+        string cachePath = Path.Combine(buildDir, "CMakeCache.txt");
+        if (!File.Exists(cachePath))
+            return false;
+
+        string? cachedGenerator = null;
+        bool hasProjectName = false;
+        try
+        {
+            foreach (string rawLine in File.ReadLines(cachePath))
+            {
+                if (rawLine.StartsWith("CMAKE_GENERATOR:INTERNAL=", StringComparison.OrdinalIgnoreCase))
+                {
+                    cachedGenerator = rawLine["CMAKE_GENERATOR:INTERNAL=".Length..].Trim();
+                }
+                else if (rawLine.StartsWith("CMAKE_PROJECT_NAME:STATIC=", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasProjectName = rawLine.Length > "CMAKE_PROJECT_NAME:STATIC=".Length;
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        bool mismatch = string.IsNullOrWhiteSpace(cachedGenerator) ||
+                        !string.Equals(cachedGenerator, expectedGenerator, StringComparison.OrdinalIgnoreCase) ||
+                        !hasProjectName;
+        if (!mismatch)
+            return false;
+
+        try
+        {
+            File.Delete(cachePath);
+            string cmakeFilesDir = Path.Combine(buildDir, "CMakeFiles");
+            if (Directory.Exists(cmakeFilesDir))
+                Directory.Delete(cmakeFilesDir, recursive: true);
+            log?.Invoke($"[cmake] Cleared stale/mismatched CMake cache in {buildDir} (cached='{cachedGenerator ?? "<none>"}', expected='{expectedGenerator}').");
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
     public static int ComputeParallelJobCount() =>
         ComputeParallelJobCount(Environment.ProcessorCount, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
 
@@ -112,12 +166,22 @@ public sealed class BuildPipelineService
 
         if (needsPs2Build)
         {
+            string? resolvedGit = !string.IsNullOrWhiteSpace(toolchain.GitExe)
+                ? toolchain.GitExe
+                : WorkspaceLocator.FindGitExe();
+            if (string.IsNullOrWhiteSpace(resolvedGit))
+            {
+                throw new InvalidOperationException(
+                    "Git for Windows is required to fetch PS2Recomp dependencies (raylib/elfio/fmt/libdwarf/rabbitizer). Please install Git from https://git-scm.com and retry.");
+            }
+
             ps2BuildTask = Task.Run(async () =>
             {
+                ResetBuildCacheIfGeneratorMismatch(ps2RecompBuild, toolchain.VisualStudioGenerator, log);
                 log("[cmake] Configuring PS2Recomp toolchain in Release mode...");
                 await RunProcessAsync(
                     toolchain.CmakeExe,
-                    $"-S \"{ps2RecompRoot}\" -B \"{ps2RecompBuild}\" -G \"{toolchain.VisualStudioGenerator}\" -A x64 -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_ANALYZER=OFF -DPS2X_ENABLE_DEBUG_UI=OFF -DMSAE_ENABLE_PDB=OFF",
+                    $"-S \"{ps2RecompRoot}\" -B \"{ps2RecompBuild}\" -G \"{toolchain.VisualStudioGenerator}\" -A x64 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DGIT_EXECUTABLE=\"{resolvedGit}\" -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_ANALYZER=OFF -DPS2X_ENABLE_DEBUG_UI=OFF -DMSAE_ENABLE_PDB=OFF",
                     repoRoot,
                     log,
                     ct);
@@ -191,6 +255,7 @@ public sealed class BuildPipelineService
 
         // Stage 6 (62% - 100%): CMake Configure, Release Build, and Stage Runtime
         string msaeBuildDir = Path.Combine(msaeRecompDir, "build");
+        ResetBuildCacheIfGeneratorMismatch(msaeBuildDir, toolchain.VisualStudioGenerator, log);
         progress.Report((63, "Step 6/6: Configuring CMake Release build (AVX2 / LTCG)..."));
         log("[cmake] Configuring msae_recomp Release build...");
         await RunProcessAsync(
@@ -323,16 +388,42 @@ public sealed class BuildPipelineService
         using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
         var outputTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var errorTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var errorTailLock = new object();
+        var errorTail = new Queue<string>(8);
+
+        void RecordErrorLine(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+                return;
+            lock (errorTailLock)
+            {
+                if (errorTail.Count >= 8)
+                    errorTail.Dequeue();
+                errorTail.Enqueue(line.Trim());
+            }
+        }
 
         process.OutputDataReceived += (_, e) =>
         {
             if (e.Data is null) outputTcs.TrySetResult();
-            else log(e.Data);
+            else
+            {
+                log(e.Data);
+                if (e.Data.Contains("CMake Error", StringComparison.OrdinalIgnoreCase) ||
+                    e.Data.Contains(": error ", StringComparison.OrdinalIgnoreCase))
+                {
+                    RecordErrorLine(e.Data);
+                }
+            }
         };
         process.ErrorDataReceived += (_, e) =>
         {
             if (e.Data is null) errorTcs.TrySetResult();
-            else log(e.Data);
+            else
+            {
+                log(e.Data);
+                RecordErrorLine(e.Data);
+            }
         };
 
         if (!process.Start())
@@ -361,8 +452,15 @@ public sealed class BuildPipelineService
 
         if (process.ExitCode != 0)
         {
+            string details;
+            lock (errorTailLock)
+            {
+                details = errorTail.Count > 0
+                    ? $"\nDetails:\n{string.Join('\n', errorTail)}"
+                    : string.Empty;
+            }
             throw new InvalidOperationException(
-                $"Command failed (exit code {process.ExitCode}): {Path.GetFileName(fileName)} {arguments}");
+                $"Command failed (exit code {process.ExitCode}): {Path.GetFileName(fileName)} {arguments}{details}");
         }
     }
 }

@@ -16,7 +16,7 @@ public static class ToolchainBootstrapper
 {
     private const string VsBuildToolsUrl = "https://aka.ms/vs/17/release/vs_BuildTools.exe";
     private const string CmakeApiLatestUrl = "https://api.github.com/repos/Kitware/CMake/releases/latest";
-    private const string CmakeFallbackZipUrl = "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-windows-x86_64.zip";
+    private const string CmakeFallbackZipUrl = "https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1-windows-x86_64.zip";
 
     private static readonly HttpClient Http = CreateHttpClient();
 
@@ -37,11 +37,11 @@ public static class ToolchainBootstrapper
     {
         // 1. Visual Studio C++ Build Tools (MSVC x64)
         progress.Report((2, "Checking MSVC C++ Build Tools..."));
-        VisualStudioInfo? vs = WorkspaceLocator.DetectVisualStudio();
-        if (vs is null)
+        IReadOnlyList<VisualStudioInfo> vsInstalls = WorkspaceLocator.DetectAllVisualStudios();
+        if (vsInstalls.Count == 0)
         {
             log("[tools] Visual Studio C++ Build Tools not detected. Installing Microsoft Build Tools (VCTools)...");
-            progress.Report((4, "Downloading Visual Studio 2022 C++ Build Tools..."));
+            progress.Report((4, "Downloading Visual Studio C++ Build Tools..."));
 
             string installerPath = Path.Combine(Path.GetTempPath(), "vs_BuildTools.exe");
             await DownloadFileAsync(VsBuildToolsUrl, installerPath, progress, 4, 8, "Downloading VS Build Tools...", log, ct);
@@ -77,43 +77,79 @@ public static class ToolchainBootstrapper
             }
 
             WorkspaceLocator.RefreshProcessPathFromRegistry();
-            vs = WorkspaceLocator.DetectVisualStudio();
-            if (vs is null)
+            vsInstalls = WorkspaceLocator.DetectAllVisualStudios();
+            if (vsInstalls.Count == 0)
             {
                 throw new InvalidOperationException(
                     "MSVC C++ Build Tools are still not detected after installation. A system restart or manual VCTools install may be required.");
             }
         }
-        log($"[tools] Visual Studio C++ tools: {vs.GeneratorName} ({vs.Version})");
 
-        // 2. CMake
-        progress.Report((10, "Checking CMake..."));
-        string? cmakeExe = WorkspaceLocator.FindCmakeExe();
-        if (string.IsNullOrEmpty(cmakeExe))
+        foreach (VisualStudioInfo detectedVs in vsInstalls)
+            log($"[tools] Detected Visual Studio C++ tools: {detectedVs.GeneratorName} ({detectedVs.Version}) at {detectedVs.InstallationPath}");
+
+        // 2. CMake (ensure the selected CMake supports an installed Visual Studio generator)
+        progress.Report((10, "Checking CMake & Visual Studio generator compatibility..."));
+        IReadOnlyList<string> cmakeCandidates = WorkspaceLocator.FindAllCmakeCandidates(vsInstalls);
+        (string CmakeExe, VisualStudioInfo Vs)? matched = WorkspaceLocator.ResolveCompatibleToolchain(
+            vsInstalls,
+            cmakeCandidates,
+            WorkspaceLocator.CmakeSupportsGenerator);
+
+        if (matched is null)
         {
-            log("[tools] CMake not found. Attempting installation...");
-            string? winget = WorkspaceLocator.FindWingetExe();
-            if (!string.IsNullOrEmpty(winget))
+            if (cmakeCandidates.Count > 0)
             {
-                progress.Report((11, "Installing CMake via winget..."));
-                int exitCode = await RunSilentToolAsync(
-                    winget,
-                    "install --id Kitware.CMake -e --source winget --accept-package-agreements --accept-source-agreements --silent",
-                    WorkspaceLocator.LauncherDir,
-                    log,
-                    ct);
-                log($"[tools] winget CMake exit code: {exitCode}");
-                WorkspaceLocator.RefreshProcessPathFromRegistry();
-                cmakeExe = WorkspaceLocator.FindCmakeExe();
+                log($"[tools] Found CMake at '{cmakeCandidates[0]}', but it does not support generator '{vsInstalls[0].GeneratorName}'. Downloading latest portable CMake (v4.x)...");
+            }
+            else
+            {
+                log("[tools] CMake not found. Attempting installation...");
+                string? winget = WorkspaceLocator.FindWingetExe();
+                if (!string.IsNullOrEmpty(winget))
+                {
+                    progress.Report((11, "Installing CMake via winget..."));
+                    int exitCode = await RunSilentToolAsync(
+                        winget,
+                        "install --id Kitware.CMake -e --source winget --accept-package-agreements --accept-source-agreements --silent",
+                        WorkspaceLocator.LauncherDir,
+                        log,
+                        ct);
+                    log($"[tools] winget CMake exit code: {exitCode}");
+                    WorkspaceLocator.RefreshProcessPathFromRegistry();
+                    cmakeCandidates = WorkspaceLocator.FindAllCmakeCandidates(vsInstalls);
+                    matched = WorkspaceLocator.ResolveCompatibleToolchain(
+                        vsInstalls,
+                        cmakeCandidates,
+                        WorkspaceLocator.CmakeSupportsGenerator);
+                }
             }
 
-            if (string.IsNullOrEmpty(cmakeExe))
+            if (matched is null)
             {
-                log("[tools] Downloading portable CMake ZIP into launcher/tools/cmake...");
-                cmakeExe = await InstallPortableCmakeAsync(progress, log, ct);
+                log("[tools] Downloading latest portable CMake ZIP into launcher/tools/cmake...");
+                string portableCmake = await InstallPortableCmakeAsync(progress, log, ct);
+                foreach (VisualStudioInfo candidateVs in vsInstalls)
+                {
+                    if (WorkspaceLocator.CmakeSupportsGenerator(portableCmake, candidateVs.GeneratorName))
+                    {
+                        matched = (portableCmake, candidateVs);
+                        break;
+                    }
+                }
+
+                if (matched is null)
+                {
+                    throw new InvalidOperationException(
+                        $"CMake at '{portableCmake}' does not support detected Visual Studio generator '{vsInstalls[0].GeneratorName}'. Update CMake or install Visual Studio 2022 C++ Build Tools.");
+                }
             }
         }
-        log($"[tools] CMake: {cmakeExe}");
+
+        string cmakeExe = matched.Value.CmakeExe;
+        VisualStudioInfo selectedVs = matched.Value.Vs;
+        log($"[tools] CMake (verified): {cmakeExe}");
+        log($"[tools] Generator         : {selectedVs.GeneratorName}");
 
         // 3. Git (optional — ZIP source download fallback is available if missing)
         progress.Report((13, "Checking Git..."));
@@ -143,7 +179,7 @@ public static class ToolchainBootstrapper
             log($"[tools] Git: {gitExe}");
 
         progress.Report((15, "Build toolchain ready."));
-        return new ToolchainInfo(cmakeExe, gitExe, vs.GeneratorName);
+        return new ToolchainInfo(cmakeExe, gitExe, selectedVs.GeneratorName);
     }
 
     public static async Task<string> EnsureSourceCodeAsync(
@@ -262,9 +298,9 @@ public static class ToolchainBootstrapper
 
             ZipFile.ExtractToDirectory(tempZip, cmakeRoot, overwriteFiles: true);
 
-            string? cmakeExe = WorkspaceLocator.FindCmakeExe();
+            string? cmakeExe = WorkspaceLocator.FindPortableCmakeExe();
             if (string.IsNullOrEmpty(cmakeExe))
-                throw new InvalidOperationException("Portable CMake extraction succeeded but bin/cmake.exe was not found.");
+                throw new InvalidOperationException("Portable CMake extraction succeeded but launcher/tools/cmake/*/bin/cmake.exe was not found.");
 
             return cmakeExe;
         }

@@ -456,11 +456,30 @@ public sealed class AutoUpdaterService
             string vsGenerator = "Visual Studio 17 2022";
             if (cls.Tier >= UpdateTier.Tier1GameRuntime)
             {
-                cmakeExe = WorkspaceLocator.FindCmakeExe();
-                if (string.IsNullOrEmpty(cmakeExe))
+                IReadOnlyList<VisualStudioInfo> vsInstalls = WorkspaceLocator.DetectAllVisualStudios();
+                IReadOnlyList<string> cmakeCandidates = WorkspaceLocator.FindAllCmakeCandidates(vsInstalls);
+                if (cmakeCandidates.Count == 0)
                 {
                     WorkspaceLocator.RefreshProcessPathFromRegistry();
-                    cmakeExe = WorkspaceLocator.FindCmakeExe();
+                    vsInstalls = WorkspaceLocator.DetectAllVisualStudios();
+                    cmakeCandidates = WorkspaceLocator.FindAllCmakeCandidates(vsInstalls);
+                }
+
+                (string CmakeExe, VisualStudioInfo Vs)? matched = WorkspaceLocator.ResolveCompatibleToolchain(
+                    vsInstalls,
+                    cmakeCandidates,
+                    WorkspaceLocator.CmakeSupportsGenerator);
+
+                if (matched is not null)
+                {
+                    cmakeExe = matched.Value.CmakeExe;
+                    vsGenerator = matched.Value.Vs.GeneratorName;
+                }
+                else
+                {
+                    cmakeExe = cmakeCandidates.FirstOrDefault();
+                    if (vsInstalls.Count > 0)
+                        vsGenerator = vsInstalls[0].GeneratorName;
                 }
 
                 if (string.IsNullOrEmpty(cmakeExe))
@@ -471,14 +490,15 @@ public sealed class AutoUpdaterService
                         BlockedByDirtyTree: false,
                         BlockedByRunningGame: false,
                         StatusSummary: "CMake not found",
-                        Detail: "CMake was not found in PATH, launcher/tools/cmake, or standard Visual Studio 2022 install locations. Install CMake or Visual Studio C++ Build Tools.",
+                        Detail: "CMake was not found in PATH, launcher/tools/cmake, or standard Visual Studio install locations. Install CMake or Visual Studio C++ Build Tools.",
                         NewBuiltSha: null,
                         Elapsed: sw.Elapsed);
                 }
 
-                VisualStudioInfo? vs = WorkspaceLocator.DetectVisualStudio();
-                if (vs is not null)
-                    vsGenerator = vs.GeneratorName;
+                if (vsInstalls.Count > 0 && matched is null)
+                {
+                    log($"[updater] Warning: CMake '{cmakeExe}' did not advertise generator '{vsGenerator}'; continuing configure attempt.");
+                }
 
                 log($"[updater] CMake: {cmakeExe}");
                 log($"[updater] Generator: {vsGenerator}");
@@ -805,7 +825,9 @@ public sealed class AutoUpdaterService
         Action<string> log,
         CancellationToken ct)
     {
-        bool needsConfigure = !Directory.Exists(msaeBuildDir) ||
+        bool clearedCache = BuildPipelineService.ResetBuildCacheIfGeneratorMismatch(msaeBuildDir, vsGenerator, log);
+        bool needsConfigure = clearedCache ||
+                              !Directory.Exists(msaeBuildDir) ||
                               !File.Exists(Path.Combine(msaeBuildDir, "CMakeCache.txt")) ||
                               msaeCMakeChanged;
 
@@ -829,17 +851,25 @@ public sealed class AutoUpdaterService
         string repoRoot,
         IProgress<(double? Percent, string Status)> progress,
         Action<string> log,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? gitExe = null)
     {
-        bool needsConfigure = !Directory.Exists(ps2BuildDir) ||
+        bool clearedCache = BuildPipelineService.ResetBuildCacheIfGeneratorMismatch(ps2BuildDir, vsGenerator, log);
+        bool needsConfigure = clearedCache ||
+                              !Directory.Exists(ps2BuildDir) ||
                               !File.Exists(Path.Combine(ps2BuildDir, "CMakeCache.txt")) ||
                               ps2CMakeChanged;
 
         if (!needsConfigure)
             return;
 
+        string? resolvedGit = !string.IsNullOrWhiteSpace(gitExe) ? gitExe : WorkspaceLocator.FindGitExe();
+        string gitArg = !string.IsNullOrWhiteSpace(resolvedGit)
+            ? $" -DGIT_EXECUTABLE=\"{resolvedGit}\""
+            : string.Empty;
+
         progress.Report((20, "Configuring PS2Recomp CMake..."));
-        string args = $"-S \"{ps2Root}\" -B \"{ps2BuildDir}\" -G \"{vsGenerator}\" -A x64 -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_ANALYZER=OFF -DPS2X_ENABLE_DEBUG_UI=OFF -DMSAE_ENABLE_PDB=OFF";
+        string args = $"-S \"{ps2Root}\" -B \"{ps2BuildDir}\" -G \"{vsGenerator}\" -A x64 -DCMAKE_POLICY_VERSION_MINIMUM=3.5{gitArg} -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_ANALYZER=OFF -DPS2X_ENABLE_DEBUG_UI=OFF -DMSAE_ENABLE_PDB=OFF";
         log($"[updater] Running: cmake {args}");
         int exit = await RunStreamingAsync(cmakeExe, args, repoRoot, log, ct);
         if (exit != 0)
