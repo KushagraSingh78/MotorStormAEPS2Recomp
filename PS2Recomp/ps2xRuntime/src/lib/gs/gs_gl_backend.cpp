@@ -80,7 +80,8 @@ namespace
     constexpr uint32_t kMaxCoalescedVerts = 65532u;
     constexpr GLenum kGlTextureMaxAnisotropyExt = 0x84FE;
     constexpr GLenum kGlMaxTextureMaxAnisotropyExt = 0x84FF;
-    constexpr size_t kHostRgbaTexCacheCapacity = 2048u;
+    constexpr size_t kHostRgbaTexCacheCapacity = 8192u;
+    constexpr uint32_t kLruNull = UINT32_MAX;
 
     struct RawGifDesc
     {
@@ -206,6 +207,8 @@ namespace
         }
     };
 
+    inline bool isIndexedPsm(uint8_t psm);
+
     inline GlDrawKey makeDrawKey(const GSDrawState &s) noexcept
     {
         const GSContext &c = s.context;
@@ -249,6 +252,55 @@ namespace
         k.clamp = c.clamp;
         k.alpha = c.alpha;
         k.test = c.test;
+
+        if (k.tme == 0u)
+        {
+            k.tbp0 = 0u;
+            k.cbp = 0u;
+            k.texW = 1u;
+            k.texH = 1u;
+            k.tbw = 1u;
+            k.tpsm = 0u;
+            k.tcc = 0u;
+            k.tfx = 0u;
+            k.cpsm = 0u;
+            k.csm = 0u;
+            k.csa = 0u;
+            k.linearFilter = 0u;
+            k.ta0 = 0u;
+            k.ta1 = 0u;
+            k.aem = 0u;
+            k.clamp = 0ull;
+        }
+        else
+        {
+            if (!isIndexedPsm(k.tpsm))
+            {
+                k.cbp = 0u;
+                k.cpsm = 0u;
+                k.csm = 0u;
+                k.csa = 0u;
+            }
+            if (k.tpsm == GS_PSM_CT32)
+            {
+                k.ta0 = 0u;
+                k.ta1 = 0u;
+                k.aem = 0u;
+            }
+            if ((k.clamp & 3u) <= 1u && ((k.clamp >> 2u) & 3u) <= 1u)
+                k.clamp &= 0xFull;
+        }
+        if (k.abe == 0u)
+        {
+            k.alpha = 0ull;
+            k.pabe = 0u;
+        }
+        if (k.fge == 0u)
+        {
+            k.fogR = 0u;
+            k.fogG = 0u;
+            k.fogB = 0u;
+        }
         return k;
     }
 
@@ -1702,7 +1754,8 @@ void main()
     {
         ClutKey key{};
         GLuint glTex = 0u;
-        uint64_t lastUsedSeq = 0ull;
+        uint32_t lruPrev = kLruNull;
+        uint32_t lruNext = kLruNull;
     };
 
     struct HostRgbaTexKey
@@ -1745,9 +1798,15 @@ void main()
     {
         HostRgbaTexKey key{};
         GLuint glTex = 0u;
-        uint64_t lastUsedSeq = 0ull;
+        uint32_t allocW = 0u;
+        uint32_t allocH = 0u;
+        uint8_t allocLevels = 0u;
         uint8_t lastWrapS = 0xFFu;
         uint8_t lastWrapT = 0xFFu;
+        uint8_t lastHasMipmaps = 0xFFu;
+        uint8_t lastLinear = 0xFFu;
+        uint32_t lruPrev = kLruNull;
+        uint32_t lruNext = kLruNull;
     };
 
     struct AsyncPboKey
@@ -1810,6 +1869,23 @@ void main()
         uint64_t alpha = UINT64_MAX;
         int lastAteMode[3]{-1, -1, -1}; // [0]=gsProgram, [1]=gsVu1Program, [2]=gsVu1ReflProgram
 
+        int8_t cullFaceEnabled = -1;
+        int8_t scissorTestEnabled = -1;
+        int8_t depthTestEnabled = -1;
+        int8_t primRestartEnabled = -1;
+        int8_t blendEnabled = -1;
+        GLenum blendEqRgb = 0u;
+        GLenum blendEqAlpha = 0u;
+        GLenum blendSrcRgb = 0u;
+        GLenum blendDstRgb = 0u;
+        GLenum blendSrcAlpha = 0u;
+        GLenum blendDstAlpha = 0u;
+        bool blendColorValid = false;
+        float blendColorFix = -1.0f;
+        bool reflLightingValid = false;
+        float lastReflSunDir[3]{0.0f, 0.0f, 0.0f};
+        float lastReflAmbientRgb[3]{0.0f, 0.0f, 0.0f};
+
         bool gsUboValid = false;
         GsStateUbo lastGsUbo{};
         uint64_t lastVu1UboOffset = UINT64_MAX;
@@ -1829,6 +1905,16 @@ void main()
             lastAteMode[0] = -1;
             lastAteMode[1] = -1;
             lastAteMode[2] = -1;
+            cullFaceEnabled = -1;
+            scissorTestEnabled = -1;
+            depthTestEnabled = -1;
+            primRestartEnabled = -1;
+            blendEnabled = -1;
+            blendEqRgb = blendEqAlpha = 0u;
+            blendSrcRgb = blendDstRgb = blendSrcAlpha = blendDstAlpha = 0u;
+            blendColorValid = false;
+            blendColorFix = -1.0f;
+            reflLightingValid = false;
             gsUboValid = false;
             lastVu1UboOffset = UINT64_MAX;
         }
@@ -1910,6 +1996,8 @@ struct GSGlBackend::Impl
     uint32_t openDrawIndexCount = 0u;
     uint64_t openVu1UboOffset = 0ull;
     uint32_t openVu1BatchCount = 0u;
+    uint64_t activeVu1UboOffset = UINT64_MAX;
+    uint32_t activeVu1UboUsed = 0u;
     std::atomic<uint64_t> pendingVtxRingDraws{0ull};
     uint32_t packetDepth = 0u;
     std::array<uint32_t, 2> producerClutCbp{UINT32_MAX, UINT32_MAX};
@@ -2147,6 +2235,7 @@ struct GSGlBackend::Impl
     std::vector<GLint> mdaFirst;
     std::vector<GLsizei> mdaCount;
     std::vector<const void *> mdeIndices;
+    std::vector<GLint> mdeBaseVertices;
 
     GLuint fallbackWhiteTex = 0u;
     GLuint fallbackIdxTex = 0u;
@@ -2292,17 +2381,155 @@ struct GSGlBackend::Impl
     uint64_t hostRgbaCacheEvictGen = 1ull;
     PendingUploadDirty pendingUploadDirty{};
 
+    struct PooledTexKey
+    {
+        uint32_t w = 0u;
+        uint32_t h = 0u;
+        uint8_t levels = 1u;
+        bool operator==(const PooledTexKey &o) const noexcept { return w == o.w && h == o.h && levels == o.levels; }
+    };
+    struct PooledTexKeyHash
+    {
+        size_t operator()(const PooledTexKey &k) const noexcept
+        {
+            return (static_cast<size_t>(k.w) * 73856093u) ^ (static_cast<size_t>(k.h) * 19349663u) ^ (static_cast<size_t>(k.levels) * 83492791u);
+        }
+    };
+    struct PooledTexItem
+    {
+        GLuint glTex = 0u;
+        uint8_t lastWrapS = 0xFFu;
+        uint8_t lastWrapT = 0xFFu;
+        uint8_t lastHasMipmaps = 0xFFu;
+        uint8_t lastLinear = 0xFFu;
+    };
+    struct DynTexTrack
+    {
+        uint32_t tbp0 = UINT32_MAX;
+        uint16_t texW = 0u;
+        uint16_t texH = 0u;
+        uint64_t lastDirtyGen = 0ull;
+        uint64_t lastFrame = 0ull;
+        uint8_t updates = 0u;
+    };
+
     std::unordered_map<FboKey, FboEntry, FboKeyHash> fboTargets;
     std::unordered_map<DepthKey, GLuint, DepthKeyHash> depthTargets;
     std::unordered_map<GlFboPairKey, GLuint, GlFboPairHash> fbos;
     std::unordered_map<TexCacheKey, TexCacheEntry, TexCacheHash> texCache;
     std::vector<HostRgbaTexEntry> hostRgbaTexCache;
     std::unordered_map<HostRgbaTexKey, size_t, HostRgbaTexHash> hostRgbaTexIndex;
-    uint64_t hostRgbaLruSeq = 1ull;
+    uint32_t hostRgbaLruHead = kLruNull;
+    uint32_t hostRgbaLruTail = kLruNull;
+    std::unordered_map<PooledTexKey, std::vector<PooledTexItem>, PooledTexKeyHash> hostRgbaTexPool;
+    size_t hostRgbaTexPoolTotal = 0u;
+    static constexpr size_t kHostRgbaTexPoolMaxPerBucket = 16u;
+    static constexpr size_t kHostRgbaTexPoolMaxTotal = 256u;
+    std::array<DynTexTrack, 512> dynTexTracker{};
+    uint64_t rtFrameCounter = 0ull;
     std::unordered_map<AsyncPboKey, AsyncPboReadbackSlot, AsyncPboKeyHash> asyncPboSlots;
     std::vector<ClutCacheEntry> clutCache;
     std::unordered_map<ClutKey, size_t, ClutKeyHash> clutCacheIndex;
-    uint64_t clutLruSeq = 1ull;
+    uint32_t clutLruHead = kLruNull;
+    uint32_t clutLruTail = kLruNull;
+
+    static GLsizei calcMipLevels(uint32_t w, uint32_t h) noexcept
+    {
+        uint32_t m = std::max(w, h);
+        GLsizei levels = 1;
+        while (m > 1u)
+        {
+            m >>= 1u;
+            ++levels;
+        }
+        return levels;
+    }
+
+    static void allocTex2DStorage(GLenum internalFmt, GLsizei levels, GLsizei w, GLsizei h, GLenum fallbackFmt, GLenum fallbackType)
+    {
+        if (glTexStorage2D)
+        {
+            glTexStorage2D(GL_TEXTURE_2D, levels, internalFmt, w, h);
+        }
+        else
+        {
+            glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(internalFmt), w, h, 0, fallbackFmt, fallbackType, nullptr);
+        }
+    }
+
+    template <typename EntryT>
+    static void lruPushFront(std::vector<EntryT> &vec, uint32_t &head, uint32_t &tail, uint32_t idx) noexcept
+    {
+        vec[idx].lruPrev = kLruNull;
+        vec[idx].lruNext = head;
+        if (head != kLruNull)
+            vec[head].lruPrev = idx;
+        else
+            tail = idx;
+        head = idx;
+    }
+
+    template <typename EntryT>
+    static void lruTouch(std::vector<EntryT> &vec, uint32_t &head, uint32_t &tail, uint32_t idx) noexcept
+    {
+        if (head == idx)
+            return;
+        const uint32_t p = vec[idx].lruPrev;
+        const uint32_t n = vec[idx].lruNext;
+        if (p != kLruNull)
+            vec[p].lruNext = n;
+        if (n != kLruNull)
+            vec[n].lruPrev = p;
+        else
+            tail = p;
+        vec[idx].lruPrev = kLruNull;
+        vec[idx].lruNext = head;
+        if (head != kLruNull)
+            vec[head].lruPrev = idx;
+        else
+            tail = idx;
+        head = idx;
+    }
+
+    void pushFrontHostRgbaLru(uint32_t idx) noexcept { lruPushFront(hostRgbaTexCache, hostRgbaLruHead, hostRgbaLruTail, idx); }
+    void touchHostRgbaLru(uint32_t idx) noexcept { lruTouch(hostRgbaTexCache, hostRgbaLruHead, hostRgbaLruTail, idx); }
+    void pushFrontClutLru(uint32_t idx) noexcept { lruPushFront(clutCache, clutLruHead, clutLruTail, idx); }
+    void touchClutLru(uint32_t idx) noexcept { lruTouch(clutCache, clutLruHead, clutLruTail, idx); }
+
+    void acquireImmutableRgbaTex(uint32_t w, uint32_t h, uint8_t levels, PooledTexItem &outItem)
+    {
+        const PooledTexKey pk{w, h, levels};
+        auto it = hostRgbaTexPool.find(pk);
+        if (it != hostRgbaTexPool.end() && !it->second.empty())
+        {
+            outItem = it->second.back();
+            it->second.pop_back();
+            --hostRgbaTexPoolTotal;
+            return;
+        }
+        outItem = PooledTexItem{};
+        glGenTextures(1, &outItem.glTex);
+        glBindTexture(GL_TEXTURE_2D, outItem.glTex);
+        allocTex2DStorage(GL_RGBA8, static_cast<GLsizei>(levels), static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA, GL_UNSIGNED_BYTE);
+    }
+
+    void recycleImmutableRgbaTex(uint32_t w, uint32_t h, uint8_t levels, const PooledTexItem &item)
+    {
+        if (item.glTex == 0u)
+            return;
+        if (hostRgbaTexPoolTotal < kHostRgbaTexPoolMaxTotal)
+        {
+            const PooledTexKey pk{w, h, levels};
+            auto &bucket = hostRgbaTexPool[pk];
+            if (bucket.size() < kHostRgbaTexPoolMaxPerBucket)
+            {
+                bucket.push_back(item);
+                ++hostRgbaTexPoolTotal;
+                return;
+            }
+        }
+        glDeleteTextures(1, &item.glTex);
+    }
     RtStateCache rtStateCache{};
     std::vector<uint8_t> texScratch;
     std::vector<uint8_t> presentScratch;
@@ -2453,7 +2680,18 @@ struct GSGlBackend::Impl
             if (e.glTex) glDeleteTextures(1, &e.glTex);
         hostRgbaTexCache.clear();
         hostRgbaTexIndex.clear();
+        hostRgbaLruHead = kLruNull;
+        hostRgbaLruTail = kLruNull;
+        for (auto &kv : hostRgbaTexPool)
+        {
+            for (auto &item : kv.second)
+                if (item.glTex) glDeleteTextures(1, &item.glTex);
+        }
+        hostRgbaTexPool.clear();
+        hostRgbaTexPoolTotal = 0u;
+        dynTexTracker.fill({});
         hwRgbaL1Cache.fill({});
+        dynTexTracker.fill({});
         ++rtClutEpoch;
         ++hostRgbaCacheEvictGen;
         pendingUploadDirty.active = false;
@@ -2470,7 +2708,11 @@ struct GSGlBackend::Impl
             glDeleteTextures(1, &c.glTex);
         clutCache.clear();
         clutCacheIndex.clear();
+        clutLruHead = kLruNull;
+        clutLruTail = kLruNull;
         rtStateCache.invalidateTarget();
+        activeVu1UboOffset = UINT64_MAX;
+        activeVu1UboUsed = 0u;
         if (fallbackWhiteTex) glDeleteTextures(1, &fallbackWhiteTex);
         if (fallbackIdxTex) glDeleteTextures(1, &fallbackIdxTex);
         if (fallbackClutTex) glDeleteTextures(1, &fallbackClutTex);
@@ -3279,6 +3521,7 @@ struct GSGlBackend::Impl
         writeEpoch = 1ull;
         clut.fill(0u);
         hwRgbaL1Cache.fill({});
+        dynTexTracker.fill({});
         ++rtClutEpoch;
         ++hostRgbaCacheEvictGen;
         pendingUploadDirty.active = false;
@@ -3296,6 +3539,8 @@ struct GSGlBackend::Impl
         producerLastLocalToHostKey = {};
         lastWrittenMainFbp = UINT32_MAX;
         rtStateCache.invalidateTarget();
+        activeVu1UboOffset = UINT64_MAX;
+        activeVu1UboUsed = 0u;
         if (glInitialized.load(std::memory_order_relaxed))
         {
             for (auto &kv : fboTargets)
@@ -4566,7 +4811,7 @@ struct GSGlBackend::Impl
         hwTexCacheEnabled = !diffActive && parseBoolEnvLocal("MSAE_HW_TEX_CACHE", gfxEnhActive || anisoLevel > 1);
         asyncReadbackEnabled = !diffActive && parseBoolEnvLocal("MSAE_ASYNC_READBACK", gfxEnhActive);
         uboStateEnabled = parseBoolEnvLocal("MSAE_GL_UBO_STATE", glBindBufferRange != nullptr && glUniformBlockBinding != nullptr && glGetUniformBlockIndex != nullptr);
-        multiDrawEnabled = parseBoolEnvLocal("MSAE_GL_MULTIDRAW", glMultiDrawArrays != nullptr && glMultiDrawElements != nullptr);
+        multiDrawEnabled = parseBoolEnvLocal("MSAE_GL_MULTIDRAW", glMultiDrawArrays != nullptr && (glMultiDrawElementsBaseVertex != nullptr || glMultiDrawElements != nullptr));
         directStripEnabled = parseBoolEnvLocal("MSAE_DIRECT_STRIP", glPrimitiveRestartIndex != nullptr);
 
         GLint uboAlign = 256;
@@ -4724,6 +4969,11 @@ struct GSGlBackend::Impl
         mdaFirst.reserve(1024u);
         mdaCount.reserve(1024u);
         mdeIndices.reserve(1024u);
+        mdeBaseVertices.reserve(1024u);
+        activeVu1UboOffset = UINT64_MAX;
+        activeVu1UboUsed = 0u;
+        hostRgbaTexCache.reserve(kHostRgbaTexCacheCapacity);
+        hostRgbaTexIndex.reserve(kHostRgbaTexCacheCapacity);
 
         glGenVertexArrays(1, &emptyVao);
 
@@ -4805,14 +5055,18 @@ struct GSGlBackend::Impl
         {
             if (mirrorUploadTex == 0u || mirrorUploadW < pw || mirrorUploadH < ph)
             {
-                if (mirrorUploadTex == 0u)
-                    glGenTextures(1, &mirrorUploadTex);
+                if (mirrorUploadTex != 0u)
+                {
+                    glDeleteTextures(1, &mirrorUploadTex);
+                    mirrorUploadTex = 0u;
+                }
+                glGenTextures(1, &mirrorUploadTex);
                 mirrorUploadW = std::max(mirrorUploadW, pw);
                 mirrorUploadH = std::max(mirrorUploadH, ph);
                 glActiveTexture(GL_TEXTURE4);
                 glBindTexture(GL_TEXTURE_2D, mirrorUploadTex);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(mirrorUploadW), static_cast<GLsizei>(mirrorUploadH),
-                             0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                allocTex2DStorage(GL_RGBA8, 1, static_cast<GLsizei>(mirrorUploadW), static_cast<GLsizei>(mirrorUploadH),
+                                  GL_RGBA, GL_UNSIGNED_BYTE);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -4846,10 +5100,12 @@ struct GSGlBackend::Impl
             if (haveTarget)
             {
                 glEnable(GL_SCISSOR_TEST);
+                rtStateCache.scissorTestEnabled = 1;
                 rtStateCache.colorMaskBits = 0x0Fu;
             }
             else
             {
+                rtStateCache.scissorTestEnabled = 0;
                 rtStateCache.colorMaskBits = 0xFFu;
             }
         }
@@ -4950,14 +5206,18 @@ struct GSGlBackend::Impl
         {
             if (mirrorUploadTex == 0u || mirrorUploadW < pw || mirrorUploadH < ph)
             {
-                if (mirrorUploadTex == 0u)
-                    glGenTextures(1, &mirrorUploadTex);
+                if (mirrorUploadTex != 0u)
+                {
+                    glDeleteTextures(1, &mirrorUploadTex);
+                    mirrorUploadTex = 0u;
+                }
+                glGenTextures(1, &mirrorUploadTex);
                 mirrorUploadW = std::max(mirrorUploadW, pw);
                 mirrorUploadH = std::max(mirrorUploadH, ph);
                 glActiveTexture(GL_TEXTURE4);
                 glBindTexture(GL_TEXTURE_2D, mirrorUploadTex);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(mirrorUploadW),
-                             static_cast<GLsizei>(mirrorUploadH), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                allocTex2DStorage(GL_RGBA8, 1, static_cast<GLsizei>(mirrorUploadW), static_cast<GLsizei>(mirrorUploadH),
+                                  GL_RGBA, GL_UNSIGNED_BYTE);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -4991,10 +5251,12 @@ struct GSGlBackend::Impl
             if (haveTarget)
             {
                 glEnable(GL_SCISSOR_TEST);
+                rtStateCache.scissorTestEnabled = 1;
                 rtStateCache.colorMaskBits = 0x0Fu;
             }
             else
             {
+                rtStateCache.scissorTestEnabled = 0;
                 rtStateCache.colorMaskBits = 0xFFu;
             }
         }
@@ -5194,6 +5456,7 @@ struct GSGlBackend::Impl
                 fbos.clear();
             }
             glDeleteFramebuffers(1, &tmpFbo);
+            rtStateCache.scissorTestEnabled = 0;
             rtStateCache.colorMaskBits = 0xFFu;
         }
         else if (entry.needsVramResync)
@@ -5233,6 +5496,7 @@ struct GSGlBackend::Impl
         glClearDepth(0.0);
         glClear(GL_DEPTH_BUFFER_BIT);
         glDeleteFramebuffers(1, &tmpFbo);
+        rtStateCache.scissorTestEnabled = 0;
         rtStateCache.depthMaskVal = 0xFFu;
 
         depthTargets.emplace(key, depthTex);
@@ -5352,9 +5616,9 @@ struct GSGlBackend::Impl
         auto idxIt = clutCacheIndex.find(ckey);
         if (idxIt != clutCacheIndex.end())
         {
-            auto &e = clutCache[idxIt->second];
-            e.lastUsedSeq = ++clutLruSeq;
-            return e.glTex;
+            const uint32_t slotIdx = static_cast<uint32_t>(idxIt->second);
+            touchClutLru(slotIdx);
+            return clutCache[slotIdx].glTex;
         }
 
         std::array<uint32_t, 256> decoded{};
@@ -5364,26 +5628,25 @@ struct GSGlBackend::Impl
         glActiveTexture(GL_TEXTURE4);
         if (clutCache.size() >= 512u)
         {
-            auto oldest = std::min_element(clutCache.begin(), clutCache.end(),
-                                           [](const ClutCacheEntry &a, const ClutCacheEntry &b)
-                                           { return a.lastUsedSeq < b.lastUsedSeq; });
-            const size_t slotIdx = static_cast<size_t>(oldest - clutCache.begin());
-            clutCacheIndex.erase(oldest->key);
-            tex = oldest->glTex;
-            oldest->key = ckey;
-            oldest->lastUsedSeq = ++clutLruSeq;
-            clutCacheIndex.emplace(ckey, slotIdx);
+            const uint32_t slotIdx = clutLruTail;
+            ClutCacheEntry &oldest = clutCache[slotIdx];
+            clutCacheIndex.erase(oldest.key);
+            tex = oldest.glTex;
+            oldest.key = ckey;
+            touchClutLru(slotIdx);
+            clutCacheIndex.emplace(ckey, static_cast<size_t>(slotIdx));
         }
         else
         {
             glGenTextures(1, &tex);
             glBindTexture(GL_TEXTURE_2D, tex);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            allocTex2DStorage(GL_RGBA8, 1, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            const size_t slotIdx = clutCache.size();
-            clutCache.push_back({ckey, tex, ++clutLruSeq});
-            clutCacheIndex.emplace(ckey, slotIdx);
+            const uint32_t slotIdx = static_cast<uint32_t>(clutCache.size());
+            clutCache.push_back({ckey, tex, kLruNull, kLruNull});
+            pushFrontClutLru(slotIdx);
+            clutCacheIndex.emplace(ckey, static_cast<size_t>(slotIdx));
         }
         glBindTexture(GL_TEXTURE_2D, tex);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
@@ -5455,15 +5718,21 @@ struct GSGlBackend::Impl
             l1.cacheSlot < hostRgbaTexCache.size())
         {
             HostRgbaTexEntry &entry = hostRgbaTexCache[l1.cacheSlot];
-            entry.lastUsedSeq = ++hostRgbaLruSeq;
+            touchHostRgbaLru(l1.cacheSlot);
             if (entry.lastWrapS != wrapS || entry.lastWrapT != wrapT)
             {
                 glActiveTexture(GL_TEXTURE4);
                 glBindTexture(GL_TEXTURE_2D, entry.glTex);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (wrapS == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (wrapT == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
-                entry.lastWrapS = wrapS;
-                entry.lastWrapT = wrapT;
+                if (entry.lastWrapS != wrapS)
+                {
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (wrapS == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                    entry.lastWrapS = wrapS;
+                }
+                if (entry.lastWrapT != wrapT)
+                {
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (wrapT == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                    entry.lastWrapT = wrapT;
+                }
             }
             return entry.glTex;
         }
@@ -5520,18 +5789,25 @@ struct GSGlBackend::Impl
         auto idxIt = hostRgbaTexIndex.find(key);
         if (idxIt != hostRgbaTexIndex.end())
         {
-            HostRgbaTexEntry &entry = hostRgbaTexCache[idxIt->second];
-            entry.lastUsedSeq = ++hostRgbaLruSeq;
+            const uint32_t slotIdx = static_cast<uint32_t>(idxIt->second);
+            HostRgbaTexEntry &entry = hostRgbaTexCache[slotIdx];
+            touchHostRgbaLru(slotIdx);
             if (entry.lastWrapS != wrapS || entry.lastWrapT != wrapT)
             {
                 glActiveTexture(GL_TEXTURE4);
                 glBindTexture(GL_TEXTURE_2D, entry.glTex);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (wrapS == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (wrapT == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
-                entry.lastWrapS = wrapS;
-                entry.lastWrapT = wrapT;
+                if (entry.lastWrapS != wrapS)
+                {
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (wrapS == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                    entry.lastWrapS = wrapS;
+                }
+                if (entry.lastWrapT != wrapT)
+                {
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (wrapT == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                    entry.lastWrapT = wrapT;
+                }
             }
-            fillL1(static_cast<uint32_t>(idxIt->second), entry.glTex);
+            fillL1(slotIdx, entry.glTex);
             return entry.glTex;
         }
 
@@ -5648,32 +5924,6 @@ struct GSGlBackend::Impl
                     dst[y * w + x] = applyTexa(texa, k.tpsm, ReadVramPixel(k.tpsm, tbp0, bw, x, y));
         }
 
-        GLuint tex = 0u;
-        size_t resolvedSlotIdx = 0u;
-        glActiveTexture(GL_TEXTURE4);
-        if (hostRgbaTexCache.size() >= kHostRgbaTexCacheCapacity)
-        {
-            auto oldest = std::min_element(hostRgbaTexCache.begin(), hostRgbaTexCache.end(),
-                                           [](const HostRgbaTexEntry &a, const HostRgbaTexEntry &b)
-                                           { return a.lastUsedSeq < b.lastUsedSeq; });
-            resolvedSlotIdx = static_cast<size_t>(oldest - hostRgbaTexCache.begin());
-            hostRgbaTexIndex.erase(oldest->key);
-            ++hostRgbaCacheEvictGen;
-            tex = oldest->glTex;
-            oldest->key = key;
-            oldest->lastUsedSeq = ++hostRgbaLruSeq;
-            oldest->lastWrapS = wrapS;
-            oldest->lastWrapT = wrapT;
-            hostRgbaTexIndex.emplace(key, resolvedSlotIdx);
-        }
-        else
-        {
-            glGenTextures(1, &tex);
-            resolvedSlotIdx = hostRgbaTexCache.size();
-            hostRgbaTexCache.push_back({key, tex, ++hostRgbaLruSeq, wrapS, wrapT});
-            hostRgbaTexIndex.emplace(key, resolvedSlotIdx);
-        }
-
         const uint32_t *uploadPixels = dst;
         uint32_t uploadW = w;
         uint32_t uploadH = h;
@@ -5712,30 +5962,142 @@ struct GSGlBackend::Impl
             }
         }
 
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(uploadW), static_cast<GLsizei>(uploadH), 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, uploadPixels);
-        if (replaced)
-            UnloadImage(replImg);
-        if (replaced || k.linearFilter != 0)
+        const uint32_t dtHash = (tbp0 * 2654435761u) ^ (static_cast<uint32_t>(k.texW) << 16u) ^ k.texH;
+        DynTexTrack &dt = dynTexTracker[dtHash & 511u];
+        if (dt.tbp0 == tbp0 && dt.texW == k.texW && dt.texH == k.texH)
         {
-            glGenerateMipmap(GL_TEXTURE_2D);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            if (anisoLevel > 1)
-                glTexParameterf(GL_TEXTURE_2D, kGlTextureMaxAnisotropyExt, static_cast<float>(anisoLevel));
+            if (dt.lastDirtyGen != dirtyGen)
+            {
+                if (rtFrameCounter - dt.lastFrame <= 16ull)
+                    dt.updates = (dt.updates < 16u) ? static_cast<uint8_t>(dt.updates + 1u) : 16u;
+                else
+                    dt.updates = 1u;
+                dt.lastDirtyGen = dirtyGen;
+                dt.lastFrame = rtFrameCounter;
+            }
         }
         else
         {
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            dt.tbp0 = tbp0;
+            dt.texW = k.texW;
+            dt.texH = k.texH;
+            dt.lastDirtyGen = dirtyGen;
+            dt.lastFrame = rtFrameCounter;
+            dt.updates = 1u;
         }
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (wrapS == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (wrapT == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+        const bool isDynamicTex = !replaced && (dt.updates >= 3u);
+        const uint8_t ztst = static_cast<uint8_t>((k.test >> 17u) & 3u);
+        const bool isUiOr2d = !replaced && (k.fst != 0u || (ztst == 1u && k.zmask != 0u && k.fge == 0u));
+        const bool wantLinear = (replaced || k.linearFilter != 0u);
+        const bool wantMipmaps = wantLinear && !isDynamicTex && !isUiOr2d && (uploadW > 16u && uploadH > 16u);
+        const uint8_t wantLevels = static_cast<uint8_t>(wantMipmaps ? calcMipLevels(uploadW, uploadH) : 1);
+
+        size_t resolvedSlotIdx = 0u;
+        glActiveTexture(GL_TEXTURE4);
+        if (hostRgbaTexCache.size() >= kHostRgbaTexCacheCapacity)
+        {
+            const uint32_t evictIdx = hostRgbaLruTail;
+            resolvedSlotIdx = static_cast<size_t>(evictIdx);
+            HostRgbaTexEntry &oldest = hostRgbaTexCache[evictIdx];
+            hostRgbaTexIndex.erase(oldest.key);
+            ++hostRgbaCacheEvictGen;
+
+            if (oldest.allocW == uploadW && oldest.allocH == uploadH && oldest.allocLevels == wantLevels && oldest.glTex != 0u)
+            {
+                glBindTexture(GL_TEXTURE_2D, oldest.glTex);
+            }
+            else
+            {
+                PooledTexItem oldItem{oldest.glTex, oldest.lastWrapS, oldest.lastWrapT, oldest.lastHasMipmaps, oldest.lastLinear};
+                recycleImmutableRgbaTex(oldest.allocW, oldest.allocH, oldest.allocLevels, oldItem);
+                PooledTexItem newItem{};
+                acquireImmutableRgbaTex(uploadW, uploadH, wantLevels, newItem);
+                oldest.glTex = newItem.glTex;
+                oldest.allocW = uploadW;
+                oldest.allocH = uploadH;
+                oldest.allocLevels = wantLevels;
+                oldest.lastWrapS = newItem.lastWrapS;
+                oldest.lastWrapT = newItem.lastWrapT;
+                oldest.lastHasMipmaps = newItem.lastHasMipmaps;
+                oldest.lastLinear = newItem.lastLinear;
+                glBindTexture(GL_TEXTURE_2D, oldest.glTex);
+            }
+            oldest.key = key;
+            touchHostRgbaLru(evictIdx);
+            hostRgbaTexIndex.emplace(key, resolvedSlotIdx);
+        }
+        else
+        {
+            PooledTexItem newItem{};
+            acquireImmutableRgbaTex(uploadW, uploadH, wantLevels, newItem);
+            const uint32_t newIdx = static_cast<uint32_t>(hostRgbaTexCache.size());
+            resolvedSlotIdx = static_cast<size_t>(newIdx);
+            hostRgbaTexCache.push_back({
+                key,
+                newItem.glTex,
+                uploadW,
+                uploadH,
+                wantLevels,
+                newItem.lastWrapS,
+                newItem.lastWrapT,
+                newItem.lastHasMipmaps,
+                newItem.lastLinear,
+                kLruNull,
+                kLruNull});
+            pushFrontHostRgbaLru(newIdx);
+            hostRgbaTexIndex.emplace(key, resolvedSlotIdx);
+            glBindTexture(GL_TEXTURE_2D, newItem.glTex);
+        }
+
+        HostRgbaTexEntry &entry = hostRgbaTexCache[resolvedSlotIdx];
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(uploadW), static_cast<GLsizei>(uploadH),
+                        GL_RGBA, GL_UNSIGNED_BYTE, uploadPixels);
+        if (replaced)
+            UnloadImage(replImg);
+
+        if (wantMipmaps)
+            glGenerateMipmap(GL_TEXTURE_2D);
+
+        const uint8_t wantMipFlag = wantMipmaps ? 1u : 0u;
+        const uint8_t wantLinFlag = wantLinear ? 1u : 0u;
+        if (entry.lastHasMipmaps != wantMipFlag || entry.lastLinear != wantLinFlag)
+        {
+            if (wantMipmaps)
+            {
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                if (anisoLevel > 1)
+                    glTexParameterf(GL_TEXTURE_2D, kGlTextureMaxAnisotropyExt, static_cast<float>(anisoLevel));
+            }
+            else if (wantLinear)
+            {
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                if (anisoLevel > 1)
+                    glTexParameterf(GL_TEXTURE_2D, kGlTextureMaxAnisotropyExt, 1.0f);
+            }
+            else
+            {
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            }
+            entry.lastHasMipmaps = wantMipFlag;
+            entry.lastLinear = wantLinFlag;
+        }
+        if (entry.lastWrapS != wrapS)
+        {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (wrapS == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+            entry.lastWrapS = wrapS;
+        }
+        if (entry.lastWrapT != wrapT)
+        {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (wrapT == 0u) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+            entry.lastWrapT = wrapT;
+        }
         ++dgTexUploadCalls;
-        fillL1(static_cast<uint32_t>(resolvedSlotIdx), tex);
-        return tex;
+        fillL1(static_cast<uint32_t>(resolvedSlotIdx), entry.glTex);
+        return entry.glTex;
     }
 
     GLuint GetOrUploadTexture(const GlDrawKey &k, bool &outIsPaletted, uint32_t &outActualW, uint32_t &outActualH, bool &outIsRtt)
@@ -5827,11 +6189,13 @@ struct GSGlBackend::Impl
             glBindTexture(GL_TEXTURE_2D, entry.glTex);
             if (paletted)
             {
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_R8UI, k.texW, k.texH, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nullptr);
+                allocTex2DStorage(GL_R8UI, 1, static_cast<GLsizei>(k.texW), static_cast<GLsizei>(k.texH),
+                                  GL_RED_INTEGER, GL_UNSIGNED_BYTE);
             }
             else
             {
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, k.texW, k.texH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                allocTex2DStorage(GL_RGBA8, 1, static_cast<GLsizei>(k.texW), static_cast<GLsizei>(k.texH),
+                                  GL_RGBA, GL_UNSIGNED_BYTE);
             }
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -6031,14 +6395,22 @@ struct GSGlBackend::Impl
                (a == 2u && b == 1u && d == 2u);
     }
 
-    void ApplyBlendState(const GlDrawKey &k)
+    void ApplyBlendState(const GlDrawKey &k, RtStateCache &sc)
     {
         if (k.abe == 0u)
         {
-            glDisable(GL_BLEND);
+            if (sc.blendEnabled != 0)
+            {
+                glDisable(GL_BLEND);
+                sc.blendEnabled = 0;
+            }
             return;
         }
-        glEnable(GL_BLEND);
+        if (sc.blendEnabled != 1)
+        {
+            glEnable(GL_BLEND);
+            sc.blendEnabled = 1;
+        }
         const uint8_t a = static_cast<uint8_t>(k.alpha & 0x3u);
         const uint8_t b = static_cast<uint8_t>((k.alpha >> 2u) & 0x3u);
         const uint8_t c = static_cast<uint8_t>((k.alpha >> 4u) & 0x3u);
@@ -6065,7 +6437,12 @@ struct GSGlBackend::Impl
         else
         {
             const float fixF = std::clamp(static_cast<float>(fix) / 128.0f, 0.0f, 1.0f);
-            glBlendColor(fixF, fixF, fixF, fixF);
+            if (!sc.blendColorValid || sc.blendColorFix != fixF)
+            {
+                glBlendColor(fixF, fixF, fixF, fixF);
+                sc.blendColorFix = fixF;
+                sc.blendColorValid = true;
+            }
             cSrc = GL_CONSTANT_ALPHA;
             cOneMinus = GL_ONE_MINUS_CONSTANT_ALPHA;
         }
@@ -6165,28 +6542,47 @@ struct GSGlBackend::Impl
             dstFactor = cOneMinus;
         }
 
-        glBlendEquationSeparate(eq, GL_FUNC_ADD);
-        glBlendFuncSeparate(srcFactor, dstFactor, GL_ONE, GL_ZERO);
+        if (sc.blendEqRgb != eq || sc.blendEqAlpha != GL_FUNC_ADD)
+        {
+            glBlendEquationSeparate(eq, GL_FUNC_ADD);
+            sc.blendEqRgb = eq;
+            sc.blendEqAlpha = GL_FUNC_ADD;
+        }
+        if (sc.blendSrcRgb != srcFactor || sc.blendDstRgb != dstFactor ||
+            sc.blendSrcAlpha != GL_ONE || sc.blendDstAlpha != GL_ZERO)
+        {
+            glBlendFuncSeparate(srcFactor, dstFactor, GL_ONE, GL_ZERO);
+            sc.blendSrcRgb = srcFactor;
+            sc.blendDstRgb = dstFactor;
+            sc.blendSrcAlpha = GL_ONE;
+            sc.blendDstAlpha = GL_ZERO;
+        }
     }
 
     void EnsurePipelineBound(RtStateCache &sc, GLuint wantProgram, GLuint wantVao)
     {
-        if (!sc.initialized)
+        if (sc.cullFaceEnabled != 0)
         {
             glDisable(GL_CULL_FACE);
-            glEnable(GL_SCISSOR_TEST);
-            glEnable(GL_DEPTH_TEST);
-            if (glPrimitiveRestartIndex)
-            {
-                glEnable(GL_PRIMITIVE_RESTART);
-                glPrimitiveRestartIndex(kPrimRestartIdx);
-            }
-            sc.boundProgram = 0u;
-            sc.boundVao = 0u;
-            sc.gsUboValid = false;
-            sc.lastVu1UboOffset = UINT64_MAX;
-            sc.initialized = true;
+            sc.cullFaceEnabled = 0;
         }
+        if (sc.scissorTestEnabled != 1)
+        {
+            glEnable(GL_SCISSOR_TEST);
+            sc.scissorTestEnabled = 1;
+        }
+        if (sc.depthTestEnabled != 1)
+        {
+            glEnable(GL_DEPTH_TEST);
+            sc.depthTestEnabled = 1;
+        }
+        if (glPrimitiveRestartIndex && sc.primRestartEnabled != 1)
+        {
+            glEnable(GL_PRIMITIVE_RESTART);
+            glPrimitiveRestartIndex(kPrimRestartIdx);
+            sc.primRestartEnabled = 1;
+        }
+        sc.initialized = true;
         if (sc.boundVao != wantVao)
         {
             glBindVertexArray(wantVao);
@@ -6254,7 +6650,6 @@ struct GSGlBackend::Impl
             sc.zbp = k.zbp;
             sc.fbW = colorTarget->width;
             sc.fbH = colorTarget->height;
-            sc.initialized = false; // BindFbo might create a new target using temp FBO
             EnsurePipelineBound(sc, wantProgram, wantVao);
             if (s_blendAuditOn)
                 ++rtFboBinds;
@@ -6305,7 +6700,8 @@ struct GSGlBackend::Impl
                     glDeleteTextures(1, &dateCopyTex);
                 glGenTextures(1, &dateCopyTex);
                 glBindTexture(GL_TEXTURE_2D, dateCopyTex);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, copyW, copyH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                allocTex2DStorage(GL_RGBA8, 1, static_cast<GLsizei>(copyW), static_cast<GLsizei>(copyH),
+                                  GL_RGBA, GL_UNSIGNED_BYTE);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
                 dateCopyW = copyW;
@@ -6495,13 +6891,17 @@ struct GSGlBackend::Impl
         {
             if (sc.abe != 0u)
             {
-                glDisable(GL_BLEND);
+                if (sc.blendEnabled != 0)
+                {
+                    glDisable(GL_BLEND);
+                    sc.blendEnabled = 0;
+                }
                 sc.abe = 0u;
             }
         }
         else if (sc.abe != k.abe || (k.abe && (sc.alpha != k.alpha || sc.pabe != k.pabe)))
         {
-            ApplyBlendState(k);
+            ApplyBlendState(k, sc);
             sc.abe = k.abe;
             sc.alpha = k.alpha;
             sc.pabe = k.pabe;
@@ -6637,6 +7037,7 @@ struct GSGlBackend::Impl
                                        uint64_t vu1UboOffset,
                                        const GLsizei *counts,
                                        const void *const *indices,
+                                       const GLint *baseVertices,
                                        GLsizei drawCount,
                                        RtStateCache &sc)
     {
@@ -6669,14 +7070,33 @@ struct GSGlBackend::Impl
                     std::memcpy(ambRgb, latestShadowAmbient, sizeof(ambRgb));
                 }
             }
-            if (locVu1ReflSunDir >= 0)
+            const bool sunChanged = !sc.reflLightingValid ||
+                                    sunDir[0] != sc.lastReflSunDir[0] ||
+                                    sunDir[1] != sc.lastReflSunDir[1] ||
+                                    sunDir[2] != sc.lastReflSunDir[2];
+            const bool ambChanged = !sc.reflLightingValid ||
+                                    ambRgb[0] != sc.lastReflAmbientRgb[0] ||
+                                    ambRgb[1] != sc.lastReflAmbientRgb[1] ||
+                                    ambRgb[2] != sc.lastReflAmbientRgb[2];
+            if (sunChanged && locVu1ReflSunDir >= 0)
+            {
                 glUniform3f(locVu1ReflSunDir, sunDir[0], sunDir[1], sunDir[2]);
-            if (locVu1ReflAmbientRgb >= 0)
+                std::memcpy(sc.lastReflSunDir, sunDir, sizeof(sunDir));
+            }
+            if (ambChanged && locVu1ReflAmbientRgb >= 0)
+            {
                 glUniform3f(locVu1ReflAmbientRgb, ambRgb[0], ambRgb[1], ambRgb[2]);
+                std::memcpy(sc.lastReflAmbientRgb, ambRgb, sizeof(ambRgb));
+            }
+            sc.reflLightingValid = true;
         }
         EmitTwoPassOrSingle(k, sc, dynamicAte, afail, wR, wG, wB, wA, zWrite, locAteMode, progIdx, [&]()
         {
-            if (drawCount > 1 && multiDrawEnabled && glMultiDrawElements)
+            if (drawCount > 1 && multiDrawEnabled && glMultiDrawElementsBaseVertex && baseVertices)
+            {
+                glMultiDrawElementsBaseVertex(GL_TRIANGLE_STRIP, counts, GL_UNSIGNED_INT, indices, drawCount, baseVertices);
+            }
+            else if (drawCount > 1 && multiDrawEnabled && glMultiDrawElements)
             {
                 glMultiDrawElements(GL_TRIANGLE_STRIP, counts, GL_UNSIGNED_INT, indices, drawCount);
             }
@@ -6878,6 +7298,7 @@ struct GSGlBackend::Impl
                 uint64_t endR = r;
                 mdaCount.clear();
                 mdeIndices.clear();
+                mdeBaseVertices.clear();
                 while (endR < w)
                 {
                     const GlCmd &dc = cmdRing[endR & kCmdRingMask];
@@ -6891,6 +7312,7 @@ struct GSGlBackend::Impl
                     {
                         mdaCount.push_back(static_cast<GLsizei>(dc.u0));
                         mdeIndices.push_back(reinterpret_cast<const void *>(static_cast<uintptr_t>(dc.uploadOffset * sizeof(uint32_t))));
+                        mdeBaseVertices.push_back(0);
                         ++rtDraws;
                         rtVerts += dc.u0;
                     }
@@ -6904,7 +7326,7 @@ struct GSGlBackend::Impl
                                                 : gsProgram;
                     const GLuint wantVao = (runType == GlCmdType::DrawGpuVu1Strip) ? vu1Vao : vao;
                     ExecuteMultiDrawStripElements(dk, wantProg, wantVao, runVu1Off,
-                                                  mdaCount.data(), mdeIndices.data(),
+                                                  mdaCount.data(), mdeIndices.data(), mdeBaseVertices.data(),
                                                   static_cast<GLsizei>(mdaCount.size()), rtStateCache);
                     if (perfOn)
                         rtDrawNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -7017,7 +7439,8 @@ struct GSGlBackend::Impl
                 glDeleteTextures(1, &tex);
             glGenTextures(1, &tex);
             glBindTexture(GL_TEXTURE_2D, tex);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            allocTex2DStorage(GL_RGBA8, 1, static_cast<GLsizei>(width), static_cast<GLsizei>(height),
+                              GL_RGBA, GL_UNSIGNED_BYTE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -7493,6 +7916,8 @@ struct GSGlBackend::Impl
     {
         if (!EnsureGlInitialized())
             return false;
+
+        ++rtFrameCounter;
 
         const bool perfOn = msae_perf::enabled();
         const auto perfT0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -9793,9 +10218,11 @@ namespace msae_gs
         const size_t vtxBytes = static_cast<size_t>(vertexCount) * sizeof(GpuVu1Vertex);
         const size_t idxBytes = static_cast<size_t>(maxIndices) * sizeof(uint32_t);
 
+        const bool needNewUboSlice = (impl->activeVu1UboOffset == UINT64_MAX || impl->activeVu1UboUsed >= kGpuVu1MaxBatches);
         if (impl->openDrawValid &&
-            (impl->openDrawMode != OpenDrawMode::GpuVu1Strip ||
-             impl->openVu1BatchCount >= kGpuVu1MaxBatches ||
+            (needNewUboSlice ||
+             impl->openDrawMode != OpenDrawMode::GpuVu1Strip ||
+             impl->openVu1UboOffset != impl->activeVu1UboOffset ||
              !(allowCoalesce && impl->openDrawState == key && impl->openDrawIndexCount + maxIndices <= kMaxCoalescedVerts)))
         {
             impl->FlushOpenDraw();
@@ -9803,14 +10230,19 @@ namespace msae_gs
 
         impl->EnsurePersistentVu1VboSpace(vtxBytes, /*drainBeforeWrap=*/true);
         impl->EnsurePersistentEboSpace(idxBytes, /*drainBeforeWrap=*/true);
-        if (!impl->openDrawValid || impl->openDrawMode != OpenDrawMode::GpuVu1Strip)
+        if (impl->activeVu1UboOffset == UINT64_MAX || impl->activeVu1UboUsed >= kGpuVu1MaxBatches)
         {
+            if (impl->openDrawValid)
+                impl->FlushOpenDraw();
             impl->EnsurePersistentVu1BatchUboSpace(impl->vu1BatchUboStride, /*drainBeforeWrap=*/true);
+            impl->activeVu1UboOffset = static_cast<uint64_t>(impl->vu1BatchUboCursor);
+            impl->vu1BatchUboCursor += impl->vu1BatchUboStride;
+            impl->activeVu1UboUsed = 0u;
         }
 
-        const bool coalescing = (impl->openDrawValid && impl->openDrawMode == OpenDrawMode::GpuVu1Strip);
-        uint64_t uboOffset = coalescing ? impl->openVu1UboOffset : static_cast<uint64_t>(impl->vu1BatchUboCursor);
-        uint32_t batchSlot = coalescing ? impl->openVu1BatchCount : 0u;
+        const bool coalescing = (impl->openDrawValid &&
+                                 impl->openDrawMode == OpenDrawMode::GpuVu1Strip &&
+                                 impl->openVu1UboOffset == impl->activeVu1UboOffset);
         const uint32_t firstVtx = static_cast<uint32_t>(impl->vu1VboCursor / sizeof(GpuVu1Vertex));
         const uint64_t firstIdx = impl->eboCursor / sizeof(uint32_t);
 
@@ -9820,6 +10252,9 @@ namespace msae_gs
             vertexCount, /*prependRestart=*/coalescing, idxDst, maxIndices);
         if (emittedIdx == 0u)
             return true;
+
+        const uint64_t uboOffset = impl->activeVu1UboOffset;
+        const uint32_t batchSlot = impl->activeVu1UboUsed++;
 
         Vu1BatchData bd{};
         std::memcpy(bd.mvp, hdr.mvp, sizeof(hdr.mvp));
@@ -9931,7 +10366,6 @@ namespace msae_gs
         }
         if (!coalescing)
         {
-            impl->vu1BatchUboCursor += impl->vu1BatchUboStride;
             impl->openDrawValid = true;
             impl->openDrawMode = OpenDrawMode::GpuVu1Strip;
             impl->openDrawState = key;
@@ -9943,7 +10377,7 @@ namespace msae_gs
         else
         {
             impl->openDrawIndexCount += emittedIdx;
-            impl->openVu1BatchCount = batchSlot + 1u;
+            ++impl->openVu1BatchCount;
         }
         if (!allowCoalesce)
             impl->FlushOpenDraw();

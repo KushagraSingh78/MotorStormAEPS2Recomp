@@ -333,15 +333,17 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 break;
             }
 
-            const uint32_t chunkQw = std::min<uint32_t>(m_vif1PendingPath2ImageQwc, availableQw);
-            std::vector<uint8_t> imagePacket(16u + static_cast<size_t>(chunkQw) * 16u, 0u);
+            const uint32_t chunkQw = std::min<uint32_t>({m_vif1PendingPath2ImageQwc, availableQw, 0x7FFFu});
+            thread_local std::vector<uint8_t> s_path2ImageScratch;
+            s_path2ImageScratch.resize(16u + static_cast<size_t>(chunkQw) * 16u);
             const uint64_t imageTag =
                 static_cast<uint64_t>(chunkQw & 0x7FFFu) |
                 ((m_vif1PendingPath2ImageQwc == chunkQw) ? (1ull << 15) : 0ull) |
                 (static_cast<uint64_t>(kGifFmtImage) << 58);
-            std::memcpy(imagePacket.data(), &imageTag, sizeof(imageTag));
-            std::memcpy(imagePacket.data() + 16u, data + pos, static_cast<size_t>(chunkQw) * 16u);
-            submitGifPacket(GifPathId::Path2, imagePacket.data(), static_cast<uint32_t>(imagePacket.size()), true, m_vif1PendingPath2DirectHl);
+            std::memcpy(s_path2ImageScratch.data(), &imageTag, sizeof(imageTag));
+            std::memset(s_path2ImageScratch.data() + 8u, 0, 8u);
+            std::memcpy(s_path2ImageScratch.data() + 16u, data + pos, static_cast<size_t>(chunkQw) * 16u);
+            submitGifPacket(GifPathId::Path2, s_path2ImageScratch.data(), static_cast<uint32_t>(s_path2ImageScratch.size()), true, m_vif1PendingPath2DirectHl);
 
             pos += chunkQw * 16u;
             m_vif1PendingPath2ImageQwc -= chunkQw;
@@ -596,9 +598,68 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             if (qwCount > 0)
             {
                 const bool directHl = (opcode == VIF_DIRECTHL);
-                submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);
+                const uint32_t firstBytes = qwCount * 16u;
+                const uint32_t pendingImageQw = pendingGifImageQwc(data + pos, firstBytes);
 
-                const uint32_t pendingImageQw = pendingGifImageQwc(data + pos, qwCount * 16u);
+                if (!irq && !truncated && pendingImageQw == 0u && !s_vifLog)
+                {
+                    constexpr uint32_t kMaxBatchedPath2Bytes = 262144u;
+                    thread_local std::vector<uint8_t> s_path2DirectBatch;
+                    bool merged = false;
+                    uint32_t mergedEndPos = pos + firstBytes;
+                    uint32_t scanPos = mergedEndPos;
+
+                    while (scanPos + 4u <= sizeBytes)
+                    {
+                        uint32_t nextCmd = 0u;
+                        std::memcpy(&nextCmd, data + scanPos, 4u);
+                        const uint8_t nextOp = (nextCmd >> 24) & 0x7Fu;
+                        const bool nextIrq = (nextCmd & 0x80000000u) != 0u;
+                        if (nextOp == VIF_NOP && !nextIrq)
+                        {
+                            scanPos += 4u;
+                            continue;
+                        }
+                        if (nextOp != opcode || nextIrq)
+                            break;
+
+                        const uint16_t nextImm = static_cast<uint16_t>(nextCmd & 0xFFFFu);
+                        const uint32_t nextQw = (nextImm == 0u) ? 65536u : static_cast<uint32_t>(nextImm);
+                        const uint64_t nextBytes64 = static_cast<uint64_t>(nextQw) * 16ull;
+                        const uint32_t payloadStart = scanPos + 4u;
+                        if (nextQw == 0u || nextBytes64 > static_cast<uint64_t>(sizeBytes - payloadStart))
+                            break;
+
+                        const uint32_t nextBytes = static_cast<uint32_t>(nextBytes64);
+                        const uint32_t currentBatchBytes = merged ? static_cast<uint32_t>(s_path2DirectBatch.size()) : firstBytes;
+                        if (currentBatchBytes + nextBytes > kMaxBatchedPath2Bytes)
+                            break;
+                        if (pendingGifImageQwc(data + payloadStart, nextBytes) != 0u)
+                            break;
+
+                        if (!merged)
+                        {
+                            s_path2DirectBatch.clear();
+                            s_path2DirectBatch.insert(s_path2DirectBatch.end(), data + pos, data + pos + firstBytes);
+                            merged = true;
+                        }
+                        s_path2DirectBatch.insert(s_path2DirectBatch.end(), data + payloadStart, data + payloadStart + nextBytes);
+                        vif1_regs.code = nextCmd;
+                        vif1_regs.num = static_cast<uint8_t>((nextCmd >> 16) & 0xFFu);
+                        scanPos = payloadStart + nextBytes;
+                        mergedEndPos = scanPos;
+                    }
+
+                    if (merged)
+                    {
+                        submitGifPacket(GifPathId::Path2, s_path2DirectBatch.data(),
+                                        static_cast<uint32_t>(s_path2DirectBatch.size()), true, directHl);
+                        pos = mergedEndPos;
+                        continue;
+                    }
+                }
+
+                submitGifPacket(GifPathId::Path2, data + pos, firstBytes, true, directHl);
                 if (pendingImageQw != 0u)
                 {
                     m_vif1PendingPath2ImageQwc = pendingImageQw;
