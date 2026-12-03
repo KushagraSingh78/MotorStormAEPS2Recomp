@@ -3,10 +3,24 @@
 #include "ps2_runtime.h"
 
 #include <cstdint>
+#include <string>
 
 namespace msae::decomp::music
 {
+    struct TrackInfo
+    {
+        int32_t index = -1;
+        int32_t totalTracks = 0;
+        std::string title;
+        std::string artist;
+        bool isSwitching = false;
+    };
+
     bool isEnabled();
+
+    TrackInfo getCurrentTrackInfo(const uint8_t *rdram);
+    bool stepTrack(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, int32_t delta);
+    void setPauseMenuOpen(bool open);
 
     // Pure helpers (unit-testable without full PS2Runtime).
     struct StreamWaitBoundState

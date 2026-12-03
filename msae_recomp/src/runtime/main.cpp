@@ -23,6 +23,7 @@
 #include "ps2_stubs.h"
 #include "Stubs/Pad.h"
 #include "runtime/ps2_frame_pacing.h"
+#include "runtime/ps2_mouse_host.h"
 
 #include <filesystem>
 #include <iostream>
@@ -2290,6 +2291,24 @@ int main(int argc, char *argv[])
                     }
                     else
                     {
+                        double pauseAtSec = 0.0;
+                        if (const char *pauseEnv = std::getenv("MSAE_AUTOPAD_PAUSE_SEC"))
+                        {
+                            pauseAtSec = std::atof(pauseEnv);
+                        }
+                        if (pauseAtSec > 0.0 && sec >= pauseAtSec)
+                        {
+                            ps2_stubs::setPadOverrideState(0xFFF7u, 128, 128, 128, 128); // Start -> Pause Menu
+                            std::this_thread::sleep_for(std::chrono::milliseconds(220));
+                            ps2_stubs::clearPadOverrideState();
+                            if (const char *skipTest = std::getenv("MSAE_AUTOPAD_SKIP_TEST");
+                                skipTest && skipTest[0] != '\0' && skipTest[0] != '0')
+                            {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+                                ps2_mouse_host::injectMenuPadPulse(0x0800u, 180); // R1 -> Next track
+                            }
+                            break;
+                        }
                         // In-race: hold R2 (accelerate) and tap Cross (boost), never press Start.
                         ps2_stubs::setPadOverrideState(0xBDFFu, 128, 128, 128, 128); // R2 + Cross
                         std::this_thread::sleep_for(hold(250));

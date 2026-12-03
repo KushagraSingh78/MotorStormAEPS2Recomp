@@ -51,6 +51,9 @@ namespace ps2_mouse_host
     void injectMenuPadPulse(uint16_t padMask, int durationMs = 65);
     uint16_t consumeInjectedPadMask();
 
+    void setLastPadButtons(uint16_t activeHighMask);
+    uint16_t getLastPadButtons();
+
     void reset();
 } // namespace ps2_mouse_host
 

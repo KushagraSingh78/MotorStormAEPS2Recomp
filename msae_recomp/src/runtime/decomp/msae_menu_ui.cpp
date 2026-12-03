@@ -1,11 +1,16 @@
 #include "msae_menu_ui.h"
+#include "msae_music_stream.h"
 #include "msae_decomp_common.h"
 #include "runtime/ps2_mouse_host.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
 #include <vector>
 
 namespace msae::decomp::menuui
@@ -17,8 +22,25 @@ namespace msae::decomp::menuui
         constexpr uint16_t kPadDown = 0x0040u;
         constexpr uint16_t kPadLeft = 0x0080u;
         constexpr uint16_t kPadStart = 0x0008u;
+        constexpr uint16_t kPadL1 = 0x0400u;
+        constexpr uint16_t kPadR1 = 0x0800u;
         constexpr uint16_t kPadCircle = 0x2000u;
         constexpr uint16_t kPadCross = 0x4000u;
+
+        MenuItemBox g_musicPrevBox{};
+        MenuItemBox g_musicNextBox{};
+        bool g_hoverMusicPrev = false;
+        bool g_hoverMusicNext = false;
+        uint16_t g_prevPausePadMask = 0u;
+        int64_t g_flashPrevUntilMs = 0;
+        int64_t g_flashNextUntilMs = 0;
+
+        int64_t menuNowMs()
+        {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        }
 
         PS2Runtime::RecompiledFunction g_orig1C57D0 = nullptr;
         PS2Runtime::RecompiledFunction g_orig1CC260 = nullptr;
@@ -154,6 +176,38 @@ namespace msae::decomp::menuui
             if (rightClicked)
             {
                 ps2_mouse_host::injectMenuPadPulse(kPadCircle, 65);
+            }
+
+            if (ps2_mouse_host::isPauseMenuActive())
+            {
+                auto inBox = [&](const MenuItemBox &b) -> bool {
+                    return b.valid &&
+                           snap.gsX >= (b.minX - 3.0f) && snap.gsX <= (b.maxX + 3.0f) &&
+                           snap.gsY >= (b.minY - 3.0f) && snap.gsY <= (b.maxY + 3.0f);
+                };
+                g_hoverMusicPrev = inBox(g_musicPrevBox);
+                g_hoverMusicNext = !g_hoverMusicPrev && inBox(g_musicNextBox);
+
+                if (leftClicked && (g_hoverMusicPrev || g_hoverMusicNext))
+                {
+                    const int32_t delta = g_hoverMusicPrev ? -1 : 1;
+                    if (music::stepTrack(rdram, ctx, runtime, delta))
+                    {
+                        const int64_t until = menuNowMs() + 180;
+                        if (g_hoverMusicPrev)
+                            g_flashPrevUntilMs = until;
+                        else
+                            g_flashNextUntilMs = until;
+                        const uint32_t sfxItem = getItemByIndexImpl(rdram, menuPtr, std::max(0, curSel));
+                        playHighlightSfx(rdram, ctx, runtime, sfxItem);
+                    }
+                    return;
+                }
+            }
+            else
+            {
+                g_hoverMusicPrev = false;
+                g_hoverMusicNext = false;
             }
 
             if (std::fabs(wheel) >= 0.5f && curSel >= 0)
@@ -451,6 +505,334 @@ namespace msae::decomp::menuui
             finishHookReturn(ctx);
         }
 
+        void drawNativeQuad(uint8_t *rdram,
+                            R5900Context *frameCtx,
+                            PS2Runtime *runtime,
+                            uint32_t frameSp,
+                            float x0,
+                            float y0,
+                            float x1,
+                            float y1,
+                            uint32_t colTop,
+                            uint32_t colBot,
+                            MenuItemBox *optOutGsBox = nullptr)
+        {
+            const uint32_t blitter = readU32(rdram, 0x32C138u);
+            if (blitter == 0u)
+                return;
+
+            const uint32_t vbufGlobalAddr = gpRelAddr(frameCtx, -0x24B4);
+            const uint32_t vbufBefore = optOutGsBox ? readU32(rdram, vbufGlobalAddr) : 0u;
+            const uint32_t vStart = (optOutGsBox && vbufBefore != 0u) ? readU32(rdram, vbufBefore + 0x04u) : 0u;
+
+            const float z = readF32(rdram, 0x32C120u);
+            const uint32_t vtxAddr = frameSp + 0x10u;
+            auto writeVtx = [&](uint32_t idx, uint32_t col, float vx, float vy) {
+                const uint32_t base = vtxAddr + idx * 0x10u;
+                writeU32(rdram, base + 0x00u, col);
+                writeF32(rdram, base + 0x04u, vx);
+                writeF32(rdram, base + 0x08u, vy);
+                writeF32(rdram, base + 0x0Cu, z);
+            };
+            writeVtx(0u, colTop, x0, y0);
+            writeVtx(1u, colTop, x1, y0);
+            writeVtx(2u, colBot, x0, y1);
+            writeVtx(3u, colBot, x1, y1);
+
+            {
+                R5900Context sub = *frameCtx;
+                setRegU32(&sub, 4, 1u);
+                setRegU32(&sub, 5, 0u);
+                setRegU32(&sub, 6, 0u);
+                setRegU32(&sub, 7, 0u);
+                callGuestAddress(0x24E760u, rdram, &sub, runtime);
+            }
+            {
+                R5900Context sub = *frameCtx;
+                setRegU32(&sub, 4, blitter);
+                setRegU32(&sub, 5, vtxAddr);
+                setRegU32(&sub, 6, 4u);
+                callGuestAddress(0x2448A8u, rdram, &sub, runtime);
+            }
+
+            if (optOutGsBox)
+            {
+                MenuItemBox box{};
+                box.minX = 1e9f;
+                box.minY = 1e9f;
+                box.maxX = -1e9f;
+                box.maxY = -1e9f;
+                const uint32_t vbufAfter = readU32(rdram, vbufGlobalAddr);
+                if (vbufAfter != 0u)
+                {
+                    const uint32_t vEnd = readU32(rdram, vbufAfter + 0x04u);
+                    const uint32_t vData = readU32(rdram, vbufAfter + 0x10u);
+                    const uint32_t scanStart = (vEnd >= vStart) ? vStart : 0u;
+                    if (vData != 0u && vEnd > scanStart)
+                    {
+                        for (uint32_t v = scanStart; v < vEnd; ++v)
+                        {
+                            const uint32_t vAddr = vData + v * 0x18u;
+                            const float vx = readF32(rdram, vAddr + 0x00u);
+                            const float vy = readF32(rdram, vAddr + 0x04u);
+                            if (std::isfinite(vx) && std::isfinite(vy) &&
+                                vx >= -64.0f && vx <= 1024.0f && vy >= -64.0f && vy <= 1024.0f)
+                            {
+                                box.minX = std::min(box.minX, vx);
+                                box.minY = std::min(box.minY, vy);
+                                box.maxX = std::max(box.maxX, vx);
+                                box.maxY = std::max(box.maxY, vy);
+                                box.valid = true;
+                            }
+                        }
+                    }
+                }
+                if (box.valid && box.maxX > box.minX && box.maxY > box.minY)
+                    *optOutGsBox = box;
+                else
+                    *optOutGsBox = MenuItemBox{};
+            }
+        }
+
+        uint32_t resolveNativeFont(uint8_t *rdram,
+                                   R5900Context *frameCtx,
+                                   PS2Runtime *runtime,
+                                   uint32_t preferredId,
+                                   float &outScale)
+        {
+            const uint32_t candidates[6] = {preferredId, 4u, 1u, 0u, 2u, 3u};
+            for (uint32_t id : candidates)
+            {
+                R5900Context sub = *frameCtx;
+                setRegU32(&sub, 4, id);
+                callGuestAddress(0x139EE0u, rdram, &sub, runtime);
+                const uint32_t fontPtr = getRegU32(&sub, 2);
+                if (fontPtr != 0u)
+                {
+                    R5900Context subScale = *frameCtx;
+                    setRegU32(&subScale, 4, id);
+                    callGuestAddress(0x139F28u, rdram, &subScale, runtime);
+                    const float sc = subScale.f[0];
+                    outScale = (std::isfinite(sc) && sc > 0.05f && sc < 5.0f) ? sc : 0.6f;
+                    return fontPtr;
+                }
+            }
+            outScale = 0.6f;
+            return 0u;
+        }
+
+        float measureNativeText(uint8_t *rdram,
+                                R5900Context *frameCtx,
+                                PS2Runtime *runtime,
+                                uint32_t frameSp,
+                                uint32_t fontPtr,
+                                const std::string &text,
+                                float scale)
+        {
+            if (fontPtr == 0u || text.empty())
+                return 0.0f;
+            const uint32_t strAddr = frameSp + 0x80u;
+            const size_t copyLen = std::min<size_t>(text.size(), 95u);
+            std::memcpy(rdram + (strAddr & kRdramMask), text.data(), copyLen);
+            rdram[(strAddr + static_cast<uint32_t>(copyLen)) & kRdramMask] = 0u;
+
+            R5900Context sub = *frameCtx;
+            setRegU32(&sub, 4, fontPtr);
+            setRegU32(&sub, 5, 0u);
+            setRegU32(&sub, 6, strAddr);
+            sub.f[12] = scale;
+            callGuestAddress(0x230B70u, rdram, &sub, runtime);
+            return std::isfinite(sub.f[0]) ? sub.f[0] : 0.0f;
+        }
+
+        void drawNativeText(uint8_t *rdram,
+                            R5900Context *frameCtx,
+                            PS2Runtime *runtime,
+                            uint32_t frameSp,
+                            uint32_t fontPtr,
+                            const std::string &text,
+                            float x,
+                            float y,
+                            float scale,
+                            uint32_t alignFlags,
+                            uint32_t colTop,
+                            uint32_t colBot)
+        {
+            if (fontPtr == 0u || text.empty())
+                return;
+
+            const uint32_t posAddr = frameSp + 0x60u;
+            writeF32(rdram, posAddr + 0x00u, x);
+            writeF32(rdram, posAddr + 0x04u, y);
+
+            const uint32_t strAddr = frameSp + 0x80u;
+            const size_t copyLen = std::min<size_t>(text.size(), 95u);
+            std::memcpy(rdram + (strAddr & kRdramMask), text.data(), copyLen);
+            rdram[(strAddr + static_cast<uint32_t>(copyLen)) & kRdramMask] = 0u;
+
+            const float z = readF32(rdram, 0x32C120u);
+            R5900Context sub = *frameCtx;
+            setRegU32(&sub, 4, fontPtr);
+            setRegU32(&sub, 5, 0u);
+            setRegU32(&sub, 6, posAddr);
+            setRegU32(&sub, 7, colTop);
+            setRegU32(&sub, 8, colBot);
+            setRegU32(&sub, 9, alignFlags);
+            setRegU32(&sub, 10, strAddr);
+            sub.f[12] = scale;
+            sub.f[13] = scale;
+            sub.f[14] = z;
+            sub.f[15] = 0.0f;
+            callGuestAddress(0x22FC58u, rdram, &sub, runtime);
+        }
+
+        std::string fitTextToWidth(uint8_t *rdram,
+                                   R5900Context *frameCtx,
+                                   PS2Runtime *runtime,
+                                   uint32_t frameSp,
+                                   uint32_t fontPtr,
+                                   const std::string &text,
+                                   float maxWidth,
+                                   float baseScale,
+                                   float &outScale)
+        {
+            outScale = baseScale;
+            if (text.empty() || fontPtr == 0u)
+                return text;
+            const float w = measureNativeText(rdram, frameCtx, runtime, frameSp, fontPtr, text, baseScale);
+            if (w <= maxWidth || w <= 1.0f)
+                return text;
+
+            const float minScale = baseScale * 0.78f;
+            const float shrunk = std::max(minScale, baseScale * (maxWidth / w));
+            outScale = shrunk;
+            if (measureNativeText(rdram, frameCtx, runtime, frameSp, fontPtr, text, shrunk) <= maxWidth)
+                return text;
+
+            std::string trimmed = text;
+            while (trimmed.size() > 3u)
+            {
+                trimmed.pop_back();
+                std::string cand = trimmed + "...";
+                if (measureNativeText(rdram, frameCtx, runtime, frameSp, fontPtr, cand, shrunk) <= maxWidth)
+                    return cand;
+            }
+            return text.substr(0u, 3u);
+        }
+
+        void drawPauseMusicPlayerNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (!ps2_mouse_host::isPauseMenuActive() || diffVerifyEnabled())
+                return;
+
+            const music::TrackInfo track = music::getCurrentTrackInfo(rdram);
+            if (track.totalTracks <= 0)
+            {
+                g_musicPrevBox = MenuItemBox{};
+                g_musicNextBox = MenuItemBox{};
+                return;
+            }
+
+            const uint32_t savedSp = getRegU32(ctx, 29);
+            const uint32_t frameSp = savedSp - 0x240u;
+            R5900Context frameCtx = *ctx;
+            setRegU32(&frameCtx, 29, frameSp);
+
+            float fontBaseScale = 0.6f;
+            const uint32_t fontPtr = resolveNativeFont(rdram, &frameCtx, runtime, 4u, fontBaseScale);
+
+            // Top-right native widget in 480x272 virtual UI coordinates (clear of "game paused" banner).
+            constexpr float x0 = 314.0f;
+            constexpr float y0 = 12.0f;
+            constexpr float x1 = 474.0f;
+            constexpr float y1 = 70.0f;
+
+            // 1) Drop shadow + main dark obsidian gradient panel
+            drawNativeQuad(rdram, &frameCtx, runtime, frameSp, x0 + 2.0f, y0 + 2.0f, x1 + 2.0f, y1 + 2.0f,
+                           0x68000000u, 0x68000000u);
+            drawNativeQuad(rdram, &frameCtx, runtime, frameSp, x0, y0, x1, y1,
+                           0xDC1C1511u, 0xE8100C09u);
+
+            // 2) Crisp outer steel border + Arctic Edge flame-orange left accent bar
+            drawNativeQuad(rdram, &frameCtx, runtime, frameSp, x0, y0, x1, y0 + 1.0f, 0xB86A625Au, 0xB86A625Au);
+            drawNativeQuad(rdram, &frameCtx, runtime, frameSp, x0, y1 - 1.0f, x1, y1, 0xB8544E48u, 0xB8544E48u);
+            drawNativeQuad(rdram, &frameCtx, runtime, frameSp, x1 - 1.0f, y0, x1, y1, 0xB8605850u, 0xB8605850u);
+            drawNativeQuad(rdram, &frameCtx, runtime, frameSp, x0, y0, x0 + 3.5f, y1, 0xFF1A8CFFu, 0xFF0C52D8u);
+
+            // 3) Subtle horizontal dividers & footer bar
+            drawNativeQuad(rdram, &frameCtx, runtime, frameSp, x0 + 6.0f, 26.5f, x1 - 5.0f, 27.3f, 0x55706860u, 0x55706860u);
+            drawNativeQuad(rdram, &frameCtx, runtime, frameSp, x0 + 3.5f, 54.0f, x1 - 1.0f, y1 - 1.0f, 0xA0080605u, 0xA0080605u);
+            drawNativeQuad(rdram, &frameCtx, runtime, frameSp, x0 + 6.0f, 54.0f, x1 - 5.0f, 54.8f, 0x55706860u, 0x55706860u);
+
+            // 4) Animated 3-bar equalizer glyph next to "NOW PLAYING"
+            const int64_t nowMs = menuNowMs();
+            const float t = static_cast<float>(nowMs % 6000) * 0.006283185f;
+            for (int b = 0; b < 3; ++b)
+            {
+                const float phase = t + static_cast<float>(b) * 1.45f;
+                const float h = track.isSwitching ? 3.5f : (3.0f + 5.5f * (0.5f + 0.5f * std::sin(phase)));
+                const float bx = x0 + 8.0f + static_cast<float>(b) * 3.0f;
+                drawNativeQuad(rdram, &frameCtx, runtime, frameSp, bx, 23.0f - h, bx + 2.0f, 23.0f,
+                               0xFF2090FFu, 0xFF0E5AE0u);
+            }
+
+            // 5) Clickable Previous [<] and Next [>] buttons in footer
+            const bool prevLit = g_hoverMusicPrev || (nowMs < g_flashPrevUntilMs);
+            const bool nextLit = g_hoverMusicNext || (nowMs < g_flashNextUntilMs);
+            const uint32_t prevTop = prevLit ? 0xE82478D0u : 0xB82A2420u;
+            const uint32_t prevBot = prevLit ? 0xE8144A90u : 0xB81A1614u;
+            const uint32_t nextTop = nextLit ? 0xE82478D0u : 0xB82A2420u;
+            const uint32_t nextBot = nextLit ? 0xE8144A90u : 0xB81A1614u;
+
+            drawNativeQuad(rdram, &frameCtx, runtime, frameSp, 318.0f, 55.5f, 348.0f, 68.0f,
+                           prevTop, prevBot, &g_musicPrevBox);
+            drawNativeQuad(rdram, &frameCtx, runtime, frameSp, 440.0f, 55.5f, 470.0f, 68.0f,
+                           nextTop, nextBot, &g_musicNextBox);
+
+            // 6) Native game font text (PS2 GS font tint uses 0x80 = 1.0x intensity)
+            if (fontPtr != 0u)
+            {
+                const float hdrScale = fontBaseScale * 0.72f;
+                drawNativeText(rdram, &frameCtx, runtime, frameSp, fontPtr, "NOW PLAYING",
+                               x0 + 19.5f, 15.0f, hdrScale, 0x10u, 0xFF186080u, 0xFF104080u);
+
+                char idxBuf[24];
+                std::snprintf(idxBuf, sizeof(idxBuf), "%02d / %02d", track.index + 1, track.totalTracks);
+                drawNativeText(rdram, &frameCtx, runtime, frameSp, fontPtr, idxBuf,
+                               x1 - 6.0f, 15.0f, hdrScale, 0x14u, 0xFF68625Cu, 0xFF524C48u);
+
+                const float textMaxW = (x1 - 6.0f) - (x0 + 8.0f);
+                float titleScale = fontBaseScale * 0.88f;
+                const std::string titleText = fitTextToWidth(rdram, &frameCtx, runtime, frameSp, fontPtr,
+                                                             track.title, textMaxW, titleScale, titleScale);
+                drawNativeText(rdram, &frameCtx, runtime, frameSp, fontPtr, titleText,
+                               x0 + 8.5f, 30.0f, titleScale, 0x10u, 0xB0000000u, 0xB0000000u);
+                drawNativeText(rdram, &frameCtx, runtime, frameSp, fontPtr, titleText,
+                               x0 + 8.0f, 29.5f, titleScale, 0x10u, 0xFF808080u, 0xFF6E7680u);
+
+                if (!track.artist.empty())
+                {
+                    float artScale = fontBaseScale * 0.74f;
+                    const std::string artText = fitTextToWidth(rdram, &frameCtx, runtime, frameSp, fontPtr,
+                                                               track.artist, textMaxW, artScale, artScale);
+                    drawNativeText(rdram, &frameCtx, runtime, frameSp, fontPtr, artText,
+                                   x0 + 8.5f, 42.5f, artScale, 0x10u, 0xB0000000u, 0xB0000000u);
+                    drawNativeText(rdram, &frameCtx, runtime, frameSp, fontPtr, artText,
+                                   x0 + 8.0f, 42.0f, artScale, 0x10u, 0xFF807260u, 0xFF706250u);
+                }
+
+                const float btnScale = fontBaseScale * 0.64f;
+                drawNativeText(rdram, &frameCtx, runtime, frameSp, fontPtr, "PREV",
+                               333.0f, 58.0f, btnScale, 0x12u,
+                               prevLit ? 0xFF808080u : 0xFF707070u, prevLit ? 0xFF808080u : 0xFF606060u);
+                drawNativeText(rdram, &frameCtx, runtime, frameSp, fontPtr, "NEXT",
+                               455.0f, 58.0f, btnScale, 0x12u,
+                               nextLit ? 0xFF808080u : 0xFF707070u, nextLit ? 0xFF808080u : 0xFF606060u);
+                drawNativeText(rdram, &frameCtx, runtime, frameSp, fontPtr, "Q/E  DPAD",
+                               394.0f, 58.0f, fontBaseScale * 0.60f, 0x12u, 0xFF64605Cu, 0xFF54504Cu);
+            }
+        }
+
         void hook1C5338(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t menuPtr = getRegU32(ctx, 4);
@@ -537,6 +919,12 @@ namespace msae::decomp::menuui
                 }
             }
 
+            if (!ps2_mouse_host::isPauseMenuActive())
+            {
+                g_musicPrevBox = MenuItemBox{};
+                g_musicNextBox = MenuItemBox{};
+            }
+
             const uint32_t iface = readU32(rdram, menuPtr + 0x28u);
             if (iface != 0u)
             {
@@ -550,6 +938,8 @@ namespace msae::decomp::menuui
                     callGuestAddress(fnAddr, rdram, &sub, runtime);
                 }
             }
+
+            drawPauseMusicPlayerNative(rdram, ctx, runtime);
 
             finishHookReturn(ctx);
         }
@@ -572,6 +962,39 @@ namespace msae::decomp::menuui
             if (menuKmEnabled() && isTransitioning == 0u && !diffVerifyEnabled())
             {
                 applyMouseMenuInteraction(rdram, &frameCtx, runtime, menuPtr, curSel);
+            }
+
+            if (ps2_mouse_host::isPauseMenuActive() && isTransitioning == 0u && !diffVerifyEnabled())
+            {
+                const uint16_t padNow = ps2_mouse_host::getLastPadButtons();
+                const uint16_t rising = static_cast<uint16_t>(padNow & ~g_prevPausePadMask);
+                g_prevPausePadMask = padNow;
+
+                const uint32_t curItem = (curSel >= 0) ? getItemByIndexImpl(rdram, menuPtr, curSel) : 0u;
+                const bool hasHorizNav = (curItem != 0u) &&
+                                         ((findCmdImpl(rdram, &frameCtx, runtime, curItem, 5u) != 0u) ||
+                                          (findCmdImpl(rdram, &frameCtx, runtime, curItem, 6u) != 0u));
+
+                const bool prevPressed = ((rising & kPadL1) != 0u) || (!hasHorizNav && ((rising & kPadLeft) != 0u));
+                const bool nextPressed = ((rising & kPadR1) != 0u) || (!hasHorizNav && ((rising & kPadRight) != 0u));
+
+                if (prevPressed != nextPressed)
+                {
+                    const int32_t delta = prevPressed ? -1 : 1;
+                    if (music::stepTrack(rdram, &frameCtx, runtime, delta))
+                    {
+                        const int64_t until = menuNowMs() + 180;
+                        if (prevPressed)
+                            g_flashPrevUntilMs = until;
+                        else
+                            g_flashNextUntilMs = until;
+                        playHighlightSfx(rdram, &frameCtx, runtime, getItemByIndexImpl(rdram, menuPtr, std::max(0, curSel)));
+                    }
+                }
+            }
+            else if (!ps2_mouse_host::isPauseMenuActive())
+            {
+                g_prevPausePadMask = 0u;
             }
 
             int32_t nextSel = curSel;
@@ -668,22 +1091,29 @@ namespace msae::decomp::menuui
             const uint32_t mgrPtr = getRegU32(ctx, 4);
 
             auto syncMenuHostState = [&]() {
-                if (!menuKmEnabled() || diffVerifyEnabled())
+                if (diffVerifyEnabled())
                     return;
                 const int32_t curIdx = readS32(rdram, mgrPtr + 0x38u);
+                const bool kmOn = menuKmEnabled();
                 if (curIdx >= 0)
                 {
                     ps2_mouse_host::setMenuActive(true);
-                    ps2_mouse_host::setDesiredCursorMode(ps2_mouse_host::CursorMode::Normal);
-                    ps2_mouse_host::setStartScreenActive(isMenuNamed(rdram, ctx, runtime, mgrPtr, 0x309730u));
+                    if (kmOn)
+                    {
+                        ps2_mouse_host::setDesiredCursorMode(ps2_mouse_host::CursorMode::Normal);
+                        ps2_mouse_host::setStartScreenActive(isMenuNamed(rdram, ctx, runtime, mgrPtr, 0x309730u));
+                    }
                     const bool isPauseMenu = isMenuNamed(rdram, ctx, runtime, mgrPtr, 0x2E4330u) ||
                                              isMenuNamed(rdram, ctx, runtime, mgrPtr, 0x2E4340u) ||
                                              isMenuNamed(rdram, ctx, runtime, mgrPtr, 0x2E45B8u);
                     ps2_mouse_host::setPauseMenuActive(isPauseMenu);
+                    music::setPauseMenuOpen(isPauseMenu);
                 }
                 else
                 {
                     ps2_mouse_host::setMenuActive(false);
+                    ps2_mouse_host::setPauseMenuActive(false);
+                    music::setPauseMenuOpen(false);
                 }
             };
 

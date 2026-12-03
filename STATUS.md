@@ -515,3 +515,16 @@
   - Clean Release build (`ps2_runtime.lib` + `msae_recomp.exe`) with 0 errors.
   - `MotorStormLauncher.Tests`: **46/46 passed**; `dotnet publish` succeeded.
   - Live 20s runs: `21:9` windowed (`1680x720`, `aspect=2.333`), `32:9` windowed (`2560x720`, `aspect=3.556`), and `auto` fullscreen (`1920x1080`, `camera=1`, `aspect=0.000`).
+
+### Step 20: Native PS2 Pause Menu Music Player (`NOW PLAYING` Widget)
+- [x] **Host Pad State Bridge (`PS2Recomp/ps2xRuntime/include/runtime/ps2_mouse_host.h`, `PS2Recomp/ps2xRuntime/src/lib/ps2_mouse_host.cpp`, `PS2Recomp/ps2xRuntime/src/lib/ps2_pad.cpp`)**:
+  - Added `setLastPadButtons()` / `getLastPadButtons()` and ordered `setLastPadButtons()` after `consumeInjectedPadMask()` so merged controller, keyboard, and injected pad pulses are visible to guest UI hooks on the same frame.
+- [x] **Soundtrack Metadata Cache & Pause-Preview Keep-Alive (`msae_recomp/src/runtime/decomp/msae_music_stream.h/.cpp`)**:
+  - Added `TrackInfo`, `getCurrentTrackInfo()`, `stepTrack()`, `setPauseMenuOpen()`, `hook10BB90` (caches all 20 `UMDMusic` track titles, artists, and filenames before `0x10BC40` frees `dataArr`), and `hook12FD58` (keeps the MultiStream music stream playing while previewing tracks in the Pause Menu).
+- [x] **Native PS2 Pause Menu Widget (`msae_recomp/src/runtime/decomp/msae_menu_ui.cpp`)**:
+  - Implemented `drawPauseMusicPlayerNative()` using the game's native 2D blitter (`0x2448A8` + `0x24E760`) and native game font (`0x139EE0` / `0x22FC58` / `0x230B70`) in the top-right corner (`x=314..474, y=12..70`), displaying animated EQ bars, `NOW PLAYING`, `XX / 20`, song title, artist, and clickable `PREV` / `NEXT` buttons.
+  - Added rising-edge track stepping via `Q`/`E`, controller `L1`/`R1`, D-Pad Left/Right, and mouse clicks on `PREV`/`NEXT`.
+- [x] **Verified Gates**:
+  - Clean Release build (`ps2_runtime.lib` + `msae_recomp.exe`) with 0 errors.
+  - `MSAE_DECOMP_DIFF=1` (45s): 0 `music`/`menuui` mismatches.
+  - Live Pause Menu screenshot verification (`MSAE_AUTOPAD_PAUSE_SEC=67`, `MSAE_AUTOPAD_SKIP_TEST=1`): `pause_music_1.png` (`04 / 20`, `I WISH I WAS SOMEONE BETT...` / `BLOOD RED SHOES`) advances cleanly to `pause_music_2.png` (`05 / 20`, `BLOOD SPLASHING (FAKE BLOO...` / `FAKE BLOOD`).

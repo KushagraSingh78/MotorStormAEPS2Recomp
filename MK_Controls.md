@@ -24,6 +24,13 @@ Native mouse and keyboard controls are enabled by default alongside Port 1 contr
 | **Secondary (`Square` / `Triangle`)** | `Z` / `Numpad 0` (`Square`), `V` / `Numpad 1` (`Triangle`) |
 | **Select (`Select`)** | `Tab` |
 
+### Pause Menu Music Player (Top-Right Native Widget)
+
+| Action | Input |
+| :--- | :--- |
+| **Previous / Next Song** | `Q` / `E`, `Left` / `Right` (`A` / `D`), Controller **D-Pad Left / Right** or **`L1` / `R1`** |
+| **Mouse Click** | Click **`PREV`** or **`NEXT`** inside the top-right `NOW PLAYING` box |
+
 ---
 
 ## 2. In-Race Car Driving Controls

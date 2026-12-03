@@ -305,6 +305,8 @@ bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
         const uint16_t injected = ps2_mouse_host::consumeInjectedPadMask();
         if (injected != 0u)
             clearBit(injected);
+
+        ps2_mouse_host::setLastPadButtons(static_cast<uint16_t>(~btns));
     }
 
     data[2] = static_cast<uint8_t>(btns & 0xFFu);

@@ -1,20 +1,126 @@
 #include "msae_music_stream.h"
 #include "msae_decomp_common.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 namespace msae::decomp::music
 {
     namespace
     {
         PS2Runtime::RecompiledFunction g_orig12FDB8 = nullptr;
+        PS2Runtime::RecompiledFunction g_orig12FD58 = nullptr;
         PS2Runtime::RecompiledFunction g_orig241778 = nullptr;
         PS2Runtime::RecompiledFunction g_orig241848 = nullptr;
         PS2Runtime::RecompiledFunction g_orig241EA8 = nullptr;
         PS2Runtime::RecompiledFunction g_orig1083F0 = nullptr;
+        PS2Runtime::RecompiledFunction g_orig10BB90 = nullptr;
 
         StreamWaitBoundState g_waitTracker{};
         bool g_hook241EA8Active = false;
+
+        struct CachedTrack
+        {
+            std::string field0;
+            std::string field1;
+            std::string filename;
+        };
+
+        std::mutex g_trackCacheMutex;
+        std::vector<CachedTrack> g_cachedTracks;
+        bool g_loggedCacheOnce = false;
+        std::atomic<bool> g_pauseMenuOpen{false};
+        std::atomic<bool> g_pausePreviewActive{false};
+        std::atomic<int32_t> g_pendingTrackIdx{-1};
+
+        std::string readGuestAscii(const uint8_t *rdram, uint32_t ptr, size_t maxLen = 128u)
+        {
+            if (!rdram || ptr == 0u)
+                return {};
+            const uint32_t addr = ptr & kRdramMask;
+            if (addr >= PS2_RAM_SIZE)
+                return {};
+            std::string out;
+            out.reserve(32u);
+            const size_t limit = std::min<size_t>(maxLen, PS2_RAM_SIZE - addr);
+            for (size_t i = 0; i < limit; ++i)
+            {
+                const uint8_t ch = rdram[addr + i];
+                if (ch == 0u)
+                    break;
+                if (ch >= 0x20u && ch < 0x7Fu)
+                    out.push_back(static_cast<char>(ch));
+            }
+            return out;
+        }
+
+        std::string prettifyFilename(const std::string &fn)
+        {
+            if (fn.empty())
+                return {};
+            size_t start = fn.find_last_of("\\/");
+            start = (start == std::string::npos) ? 0u : (start + 1u);
+            size_t end = fn.find_last_of('.');
+            if (end == std::string::npos || end <= start)
+                end = fn.size();
+            std::string s = fn.substr(start, end - start);
+            for (char &c : s)
+            {
+                if (c == '_')
+                    c = ' ';
+            }
+            return s;
+        }
+
+        void cacheMusicList(const uint8_t *rdram, uint32_t musicListPtr)
+        {
+            if (!rdram || musicListPtr == 0u)
+                return;
+            const int32_t rawCount = readS32(rdram, musicListPtr + 0x08u);
+            if (rawCount <= 0)
+                return;
+            const int32_t count = std::min<int32_t>(rawCount, 128);
+            const uint32_t fileArr = readU32(rdram, musicListPtr + 0x00u);
+            const uint32_t dataArr = readU32(rdram, musicListPtr + 0x04u);
+
+            std::vector<CachedTrack> next;
+            next.reserve(static_cast<size_t>(count));
+            for (int32_t i = 0; i < count; ++i)
+            {
+                CachedTrack entry;
+                if (fileArr != 0u)
+                {
+                    entry.filename = readGuestAscii(rdram, readU32(rdram, fileArr + static_cast<uint32_t>(i) * 4u));
+                }
+                if (dataArr != 0u)
+                {
+                    entry.field0 = readGuestAscii(rdram, readU32(rdram, dataArr + static_cast<uint32_t>(i) * 8u + 0u));
+                    entry.field1 = readGuestAscii(rdram, readU32(rdram, dataArr + static_cast<uint32_t>(i) * 8u + 4u));
+                }
+                next.push_back(std::move(entry));
+            }
+
+            std::lock_guard<std::mutex> lock(g_trackCacheMutex);
+            g_cachedTracks = std::move(next);
+            if (!g_loggedCacheOnce && !g_cachedTracks.empty())
+            {
+                g_loggedCacheOnce = true;
+                std::fprintf(stderr, "[msae][music] cached %zu tracks:\n", g_cachedTracks.size());
+                const size_t preview = std::min<size_t>(3u, g_cachedTracks.size());
+                for (size_t i = 0; i < preview; ++i)
+                {
+                    std::fprintf(stderr, "  [%zu] f0='%s' f1='%s' file='%s'\n",
+                                 i,
+                                 g_cachedTracks[i].field0.c_str(),
+                                 g_cachedTracks[i].field1.c_str(),
+                                 g_cachedTracks[i].filename.c_str());
+                }
+            }
+        }
 
         void callNoArg(uint32_t addr, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
@@ -285,6 +391,15 @@ namespace msae::decomp::music
             {
             case 0u: // Idle / Playing
             {
+                if (!diffVerifyEnabled())
+                {
+                    const int32_t pending = g_pendingTrackIdx.exchange(-1, std::memory_order_acq_rel);
+                    if (pending >= 0)
+                    {
+                        call1ArgRet(0x130060u, static_cast<uint32_t>(pending), rdram, &frameCtx, runtime);
+                        break;
+                    }
+                }
                 const int32_t active = readS32(rdram, 0x327CA4u);
                 if (active < 0)
                     break;
@@ -542,6 +657,32 @@ namespace msae::decomp::music
 
             finishHookReturn(ctx);
         }
+
+        // 0x10BB90: Load UMDMusic.PS2_MUSICLIST_DATA and resolve metadata pointers.
+        void hook10BB90(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t musicListPtrArg = getRegU32(ctx, 4);
+            if (g_orig10BB90)
+                g_orig10BB90(rdram, ctx, runtime);
+
+            const uint32_t listPtr = (musicListPtrArg != 0u) ? musicListPtrArg : readU32(rdram, 0x32D408u);
+            cacheMusicList(rdram, listPtr);
+        }
+
+        // 0x12FD58: Pause active MultiStream music stream.
+        // Skip pausing if the user is actively previewing/switching songs in the Pause Menu.
+        void hook12FD58(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (!diffVerifyEnabled() &&
+                g_pauseMenuOpen.load(std::memory_order_acquire) &&
+                g_pausePreviewActive.load(std::memory_order_acquire))
+            {
+                finishHookReturn(ctx);
+                return;
+            }
+            if (g_orig12FD58)
+                g_orig12FD58(rdram, ctx, runtime);
+        }
     } // namespace
 
     bool isEnabled()
@@ -585,6 +726,175 @@ namespace msae::decomp::music
         return (activeHandle >= 0) ? 2u : 4u;
     }
 
+    void setPauseMenuOpen(bool open)
+    {
+        g_pauseMenuOpen.store(open, std::memory_order_release);
+        if (!open)
+            g_pausePreviewActive.store(false, std::memory_order_release);
+    }
+
+    TrackInfo getCurrentTrackInfo(const uint8_t *rdram)
+    {
+        TrackInfo info{};
+        if (!rdram)
+            return info;
+
+        const uint32_t musicListPtr = readU32(rdram, 0x32D408u);
+        const uint32_t profile = readU32(rdram, 0x32692Cu);
+        const uint32_t fsmState = readU32(rdram, 0x327CA0u);
+
+        int32_t totalTracks = (musicListPtr != 0u) ? readS32(rdram, musicListPtr + 0x08u) : 0;
+        std::vector<CachedTrack> cachedCopy;
+        {
+            std::lock_guard<std::mutex> lock(g_trackCacheMutex);
+            cachedCopy = g_cachedTracks;
+        }
+        if (totalTracks <= 0)
+            totalTracks = static_cast<int32_t>(cachedCopy.size());
+        if (totalTracks <= 0)
+            return info;
+
+        info.totalTracks = totalTracks;
+        const int32_t pendingLocal = g_pendingTrackIdx.load(std::memory_order_acquire);
+        const int32_t reqIdx = readS32(rdram, 0x327CACu);
+        int32_t idx = -1;
+        if (pendingLocal >= 0)
+            idx = pendingLocal;
+        else if (reqIdx >= 0)
+            idx = reqIdx;
+        else if (profile != 0u)
+            idx = readS32(rdram, profile + 0x290Cu);
+
+        if (idx < 0 || idx >= totalTracks)
+            idx = 0;
+
+        info.index = idx;
+        info.isSwitching = (fsmState != 0u) || (pendingLocal >= 0);
+
+        if (static_cast<size_t>(idx) < cachedCopy.size())
+        {
+            const CachedTrack &ct = cachedCopy[static_cast<size_t>(idx)];
+            if (!ct.field0.empty() && !ct.field1.empty())
+            {
+                info.title = ct.field1;
+                info.artist = ct.field0;
+            }
+            else if (!ct.field1.empty())
+            {
+                info.title = ct.field1;
+            }
+            else if (!ct.field0.empty())
+            {
+                info.title = ct.field0;
+            }
+            else if (!ct.filename.empty())
+            {
+                info.title = prettifyFilename(ct.filename);
+            }
+        }
+
+        if (info.title.empty() && musicListPtr != 0u)
+        {
+            const uint32_t dataArr = readU32(rdram, musicListPtr + 0x04u);
+            if (dataArr != 0u)
+            {
+                const std::string f0 = readGuestAscii(rdram, readU32(rdram, dataArr + static_cast<uint32_t>(idx) * 8u + 0u));
+                const std::string f1 = readGuestAscii(rdram, readU32(rdram, dataArr + static_cast<uint32_t>(idx) * 8u + 4u));
+                if (!f1.empty())
+                {
+                    info.title = f1;
+                    info.artist = f0;
+                }
+                else
+                {
+                    info.title = f0;
+                }
+            }
+            if (info.title.empty())
+            {
+                const uint32_t fileArr = readU32(rdram, musicListPtr + 0x00u);
+                if (fileArr != 0u)
+                {
+                    info.title = prettifyFilename(readGuestAscii(rdram, readU32(rdram, fileArr + static_cast<uint32_t>(idx) * 4u)));
+                }
+            }
+        }
+
+        if (info.title.empty())
+        {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "TRACK %02d", idx + 1);
+            info.title = buf;
+        }
+        return info;
+    }
+
+    bool stepTrack(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, int32_t delta)
+    {
+        if (!rdram || !ctx || !runtime || delta == 0)
+            return false;
+
+        const uint32_t musicListPtr = readU32(rdram, 0x32D408u);
+        const uint32_t profile = readU32(rdram, 0x32692Cu);
+        int32_t totalTracks = (musicListPtr != 0u) ? readS32(rdram, musicListPtr + 0x08u) : 0;
+        if (totalTracks <= 0)
+        {
+            std::lock_guard<std::mutex> lock(g_trackCacheMutex);
+            totalTracks = static_cast<int32_t>(g_cachedTracks.size());
+        }
+        if (totalTracks <= 0)
+            return false;
+
+        int32_t curIdx = g_pendingTrackIdx.load(std::memory_order_acquire);
+        if (curIdx < 0)
+            curIdx = readS32(rdram, 0x327CACu);
+        if (curIdx < 0 && profile != 0u)
+            curIdx = readS32(rdram, profile + 0x290Cu);
+        if (curIdx < 0 || curIdx >= totalTracks)
+            curIdx = 0;
+
+        auto isTrackEnabled = [&](int32_t idx) -> bool {
+            if (profile == 0u || idx < 0 || idx >= 128)
+                return true;
+            const uint32_t word = readU32(rdram, profile + 0x2910u + static_cast<uint32_t>(idx >> 5) * 4u);
+            return ((word >> (idx & 31)) & 1u) != 0u;
+        };
+
+        bool anyEnabled = false;
+        if (profile != 0u)
+        {
+            for (int32_t w = 0; w < 4; ++w)
+            {
+                if (readU32(rdram, profile + 0x2910u + static_cast<uint32_t>(w) * 4u) != 0u)
+                {
+                    anyEnabled = true;
+                    break;
+                }
+            }
+        }
+
+        const int32_t step = (delta > 0) ? 1 : -1;
+        int32_t nextIdx = curIdx;
+        for (int32_t tries = 0; tries < totalTracks; ++tries)
+        {
+            nextIdx = (nextIdx + step + totalTracks) % totalTracks;
+            if (!anyEnabled || isTrackEnabled(nextIdx))
+                break;
+        }
+
+        g_pausePreviewActive.store(true, std::memory_order_release);
+        if (readU32(rdram, 0x327CA0u) == 0u)
+        {
+            g_pendingTrackIdx.store(-1, std::memory_order_release);
+            call1ArgRet(0x130060u, static_cast<uint32_t>(nextIdx), rdram, ctx, runtime);
+        }
+        else
+        {
+            g_pendingTrackIdx.store(nextIdx, std::memory_order_release);
+        }
+        return true;
+    }
+
     void installHooks(PS2Runtime &runtime)
     {
         if (!isEnabled())
@@ -602,6 +912,9 @@ namespace msae::decomp::music
             g_orig12FDB8 = runtime.hasFunction(0x12FDB8u) ? runtime.lookupFunction(0x12FDB8u) : nullptr;
             if (g_orig12FDB8)
                 runtime.replaceFunction(0x12FDB8u, hook12FDB8);
+            g_orig12FD58 = runtime.hasFunction(0x12FD58u) ? runtime.lookupFunction(0x12FD58u) : nullptr;
+            if (g_orig12FD58)
+                runtime.replaceFunction(0x12FD58u, hook12FD58);
         }
 
         if (pumpEnabled)
@@ -627,6 +940,9 @@ namespace msae::decomp::music
             g_orig1083F0 = runtime.hasFunction(0x1083F0u) ? runtime.lookupFunction(0x1083F0u) : nullptr;
             if (g_orig1083F0)
                 runtime.replaceFunction(0x1083F0u, hook1083F0);
+            g_orig10BB90 = runtime.hasFunction(0x10BB90u) ? runtime.lookupFunction(0x10BB90u) : nullptr;
+            if (g_orig10BB90)
+                runtime.replaceFunction(0x10BB90u, hook10BB90);
         }
     }
 } // namespace msae::decomp::music

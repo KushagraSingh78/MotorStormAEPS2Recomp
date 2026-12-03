@@ -46,6 +46,7 @@ namespace ps2_mouse_host
         std::atomic<int64_t> g_lastMenuActiveMs{0};
         std::atomic<bool> g_startScreenActive{false};
         std::atomic<bool> g_pauseMenuActive{false};
+        std::atomic<uint16_t> g_lastPadButtons{0u};
 
         struct PadPulseEntry
         {
@@ -362,6 +363,16 @@ namespace ps2_mouse_host
         return combined;
     }
 
+    void setLastPadButtons(uint16_t activeHighMask)
+    {
+        g_lastPadButtons.store(activeHighMask, std::memory_order_release);
+    }
+
+    uint16_t getLastPadButtons()
+    {
+        return g_lastPadButtons.load(std::memory_order_acquire);
+    }
+
     void reset()
     {
         if (IsWindowReady())
@@ -375,6 +386,7 @@ namespace ps2_mouse_host
         g_lastMenuActiveMs.store(0, std::memory_order_relaxed);
         g_startScreenActive.store(false, std::memory_order_relaxed);
         g_pauseMenuActive.store(false, std::memory_order_relaxed);
+        g_lastPadButtons.store(0u, std::memory_order_relaxed);
 
         std::lock_guard<std::mutex> lock(g_mutex);
         g_snapshot = HostMouseSnapshot{};
