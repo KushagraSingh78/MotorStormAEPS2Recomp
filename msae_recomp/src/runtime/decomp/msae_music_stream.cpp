@@ -179,29 +179,39 @@ namespace msae::decomp::music
             writeU32(rdram, 0x327CA0u, 0u);
         }
 
+        float customMusicMixScale()
+        {
+            static const float s_scale = []() {
+                if (const char *env = std::getenv("MSAE_CUSTOM_MUSIC_GAIN"))
+                {
+                    char *end = nullptr;
+                    const float parsed = std::strtof(env, &end);
+                    if (end != env && std::isfinite(parsed))
+                        return std::clamp(parsed, 0.0f, 2.0f);
+                }
+                return 0.50f;
+            }();
+            return s_scale;
+        }
+
+        float computeCustomMusicVolume(float gameVol32D584,
+                                       uint32_t mutedFlag32D588,
+                                       uint32_t fadeActive32D50C,
+                                       float mixScale)
+        {
+            if (mutedFlag32D588 != 0u && fadeActive32D50C == 0u)
+                return 0.0f;
+            if (!std::isfinite(gameVol32D584) || gameVol32D584 <= 0.0f)
+                return 0.0f;
+            return std::clamp(gameVol32D584 * mixScale, 0.0f, 1.0f);
+        }
+
         void syncCustomMusicVolume(const uint8_t *rdram)
         {
-            float vol = readF32(rdram, 0x32D584u);
-            const uint32_t profile = readU32(rdram, 0x32692Cu);
-            if (!std::isfinite(vol) || vol < 0.0f)
-                vol = 0.0f;
-            if (profile != 0u)
-            {
-                const uint32_t volInt = readU32(rdram, profile + 0x28A4u);
-                if (volInt == 0u)
-                {
-                    vol = 0.0f;
-                }
-                else if (vol <= 0.0f && readU32(rdram, 0x32D588u) == 0u)
-                {
-                    vol = u32ToF32Exact(volInt) * bitsToF32(0x3DCCCCCDu); // 0.1f
-                }
-            }
-            else if (vol <= 0.0f)
-            {
-                vol = 0.85f;
-            }
-            custom_music::setVolume(std::clamp(vol, 0.0f, 1.0f));
+            const float gameVol = readF32(rdram, 0x32D584u);
+            const uint32_t mutedFlag = readU32(rdram, 0x32D588u);
+            const uint32_t fadeActive = readU32(rdram, 0x32D50Cu);
+            custom_music::setVolume(computeCustomMusicVolume(gameVol, mutedFlag, fadeActive, customMusicMixScale()));
         }
 
         int32_t getBuiltInTrackCount(const uint8_t *rdram)
@@ -223,6 +233,25 @@ namespace msae::decomp::music
             stopNativeMusicStream(rdram, ctx, runtime);
             g_pendingTrackIdx.store(-1, std::memory_order_release);
             g_activeCustomIdx.store(customIdx, std::memory_order_release);
+
+            // Initialize game music volume via 0x12DEC8 only in the pre-first-call startup state
+            // (never during a car wreck where 0x327B7C == 0.0f or a fade envelope is active).
+            const uint32_t profile = readU32(rdram, 0x32692Cu);
+            if (profile != 0u &&
+                readU32(rdram, 0x32D588u) == 0u &&
+                readU32(rdram, 0x32D50Cu) == 0u &&
+                readU32(rdram, 0x32D570u) == 0u &&
+                readU32(rdram, 0x32D574u) == 0u &&
+                readF32(rdram, 0x32D584u) <= 0.0f &&
+                readF32(rdram, 0x327B7Cu) > 0.0f)
+            {
+                const uint32_t volInt = readU32(rdram, profile + 0x28A4u);
+                const float volF = u32ToF32Exact(volInt) * bitsToF32(0x3DCCCCCDu); // 0.1f
+                R5900Context sub = *ctx;
+                sub.f[12] = volF;
+                callGuestAddress(0x12DEC8u, rdram, &sub, runtime);
+            }
+
             syncCustomMusicVolume(rdram);
             if (!custom_music::playTrack(static_cast<size_t>(customIdx)))
             {

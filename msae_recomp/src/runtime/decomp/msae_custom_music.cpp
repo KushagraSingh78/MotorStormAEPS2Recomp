@@ -59,7 +59,7 @@ namespace msae::decomp::custom_music
         std::atomic<bool> g_trackFinished{false};
         std::atomic<uint64_t> g_playGen{0u};
         std::atomic<uint64_t> g_requestedTrackIdx{0u};
-        std::atomic<float> g_targetVolume{0.85f};
+        std::atomic<float> g_targetVolume{0.0f};
         std::atomic<uint64_t> g_decodedSampleCount{0u};
 
         std::mutex g_wakeMutex;
@@ -198,7 +198,7 @@ namespace msae::decomp::custom_music
             if (!out || totalSamples == 0u)
                 return;
 
-            static float s_curGain = 0.85f;
+            static float s_curGain = 0.0f;
             const float targetGain = std::clamp(g_targetVolume.load(std::memory_order_acquire), 0.0f, 1.0f);
 
             if (!g_playing.load(std::memory_order_acquire) || g_paused.load(std::memory_order_acquire))

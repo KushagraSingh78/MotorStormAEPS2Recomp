@@ -542,3 +542,4 @@
   - Clean Release build (`msae_recomp.exe`) with 0 errors.
   - `MotorStormLauncher.Tests`: **49/49 passed**; `dotnet publish` succeeded.
   - Live multi-format verification (`01_test.mp3`, `02_test.flac`, `03_test.ogg`, `04_test.m4a` with `custom_only`): `custom_music_1.png` (`CUSTOM MUSIC 01 / 04` `ARCTIC THUNDER` / `TEST MP3 BAND`) -> `custom_music_2.png` (`CUSTOM MUSIC 02 / 04` `GLACIER DRIFT` / `TEST FLAC ARTIST`).
+  - Car wreck ducking & mix headroom fix: `syncCustomMusicVolume()` now strictly follows `0x32D584` (never overriding intentional `0.0f` wreck fade-outs from `0x12DCC8` back to full volume) with `MSAE_CUSTOM_MUSIC_GAIN` (default `0.50`) matching SPU2 headroom scaling.
