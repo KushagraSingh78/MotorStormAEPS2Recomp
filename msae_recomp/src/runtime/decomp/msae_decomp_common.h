@@ -161,6 +161,28 @@ namespace msae::decomp
         return enabled;
     }
 
+    inline bool menuKmEnabled()
+    {
+        if (diffVerifyEnabled())
+            return false;
+        if (parseEnvBool(std::getenv("MSAE_AUTOPAD"), false))
+            return false;
+        static const bool enabled = parseEnvBool(std::getenv("MSAE_MENU_KM"), true);
+        return enabled;
+    }
+
+    inline float configuredMouseOrbitSens()
+    {
+        static const float val = parseEnvFloat(std::getenv("MSAE_MOUSE_ORBIT_SENS"), 0.0045f, 0.0005f, 0.03f);
+        return val;
+    }
+
+    inline bool mouseOrbitInvertX()
+    {
+        static const bool enabled = parseEnvBool(std::getenv("MSAE_MOUSE_ORBIT_INVERT"), false);
+        return enabled;
+    }
+
     inline float configuredCamShakeScale()
     {
         if (diffVerifyEnabled())

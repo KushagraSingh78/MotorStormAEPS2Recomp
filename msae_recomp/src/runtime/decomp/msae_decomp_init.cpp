@@ -8,6 +8,7 @@
 #include "msae_decomp_common.h"
 #include "msae_frame_pacing.h"
 #include "msae_lighting.h"
+#include "msae_menu_ui.h"
 #include "msae_music_stream.h"
 #include "msae_postfx.h"
 #include "msae_render_buckets.h"
@@ -39,8 +40,9 @@ namespace msae::decomp
         const bool sbk = soundbank::isEnabled();
         const bool vsk = vehskin::isEnabled();
         const bool fpc = framepacing::isEnabled();
+        const bool mui = menuui::isEnabled();
 
-        if (!cam && !camCtrl && !cull && !col && !bkt && !lgt && !shd && !pfx && !mus && !a3d && !vox && !rev && !sbk && !vsk && !fpc)
+        if (!cam && !camCtrl && !cull && !col && !bkt && !lgt && !shd && !pfx && !mus && !a3d && !vox && !rev && !sbk && !vsk && !fpc && !mui)
             return;
 
         camera::installHooks(runtime);
@@ -58,6 +60,7 @@ namespace msae::decomp
         soundbank::installHooks(runtime);
         vehskin::installHooks(runtime);
         framepacing::installHooks(runtime);
+        menuui::installHooks(runtime);
 
         if (diffVerifyEnabled())
         {
@@ -66,11 +69,11 @@ namespace msae::decomp
 
         std::fprintf(stderr,
                      "[msae][decomp] hooks active: camera=%d camctrl=%d culling=%d collision=%d buckets=%d lighting=%d shadows=%d postfx=%d "
-                     "music=%d audio3d=%d voices=%d reverb=%d soundbank=%d vehskin=%d framepacing=%d diff=%d "
+                     "music=%d audio3d=%d voices=%d reverb=%d soundbank=%d vehskin=%d framepacing=%d menuui=%d diff=%d "
                      "(fovScale=%.2f fovDeg=%.1f aspect=%.3f drawDist=%.2f expBias=%.2f bloom=%.2f aniso=%d motionBlur=%d)\n",
                      cam ? 1 : 0, camCtrl ? 1 : 0, cull ? 1 : 0, col ? 1 : 0, bkt ? 1 : 0, lgt ? 1 : 0, shd ? 1 : 0, pfx ? 1 : 0,
                      mus ? 1 : 0, a3d ? 1 : 0, vox ? 1 : 0, rev ? 1 : 0,
-                     sbk ? 1 : 0, vsk ? 1 : 0, fpc ? 1 : 0,
+                     sbk ? 1 : 0, vsk ? 1 : 0, fpc ? 1 : 0, mui ? 1 : 0,
                      diffVerifyEnabled() ? 1 : 0,
                      configuredFovScale(),
                      configuredFovDeg(),

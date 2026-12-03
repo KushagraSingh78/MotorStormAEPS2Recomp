@@ -179,6 +179,7 @@ set(MSAE_DECOMP_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_decomp_init.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_frame_pacing.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_lighting.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_menu_ui.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_music_stream.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_postfx.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/decomp/msae_render_buckets.cpp"

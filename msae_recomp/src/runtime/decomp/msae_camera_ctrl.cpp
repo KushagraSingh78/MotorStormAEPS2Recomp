@@ -1,5 +1,6 @@
 #include "msae_camera_ctrl.h"
 #include "msae_decomp_common.h"
+#include "runtime/ps2_mouse_host.h"
 
 #include <algorithm>
 #include <array>
@@ -780,9 +781,22 @@ namespace msae::decomp::cameractrl
                 }
             }
 
-            // Smooth 360-degree right-stick orbit around vehicle anchor (opt-out: MSAE_CAM_ORBIT=0).
+            // Smooth 360-degree right-stick or RMB-drag orbit around vehicle anchor (opt-out: MSAE_CAM_ORBIT=0).
             if (camOrbitEnabled() && !diffVerifyEnabled())
             {
+                const ps2_mouse_host::HostMouseSnapshot mouseSnap = ps2_mouse_host::readSnapshot();
+                float mouseDx = 0.0f;
+                float mouseDy = 0.0f;
+                ps2_mouse_host::consumeMouseDelta(mouseDx, mouseDy);
+                const bool menuActive = ps2_mouse_host::isMenuActive();
+                const bool rmbOrbit = (playerIdx == 0u) && !menuActive && mouseSnap.windowFocused && mouseSnap.rightDown;
+
+                if (!menuActive && playerIdx == 0u)
+                {
+                    ps2_mouse_host::setDesiredCursorMode(rmbOrbit ? ps2_mouse_host::CursorMode::Locked
+                                                                  : ps2_mouse_host::CursorMode::Hidden);
+                }
+
                 if (lookBack != 0u)
                 {
                     g_enh.yawRad = 0.0f;
@@ -790,6 +804,15 @@ namespace msae::decomp::cameractrl
                     g_enh.pitchRad = 0.0f;
                     g_enh.pitchVel = 0.0f;
                     g_enh.idleSec = 0.0f;
+                }
+                else if (rmbOrbit)
+                {
+                    if (mouseOrbitInvertX())
+                        mouseDx = -mouseDx;
+                    stepMouseOrbitState(g_enh.yawRad, g_enh.yawVel,
+                                        g_enh.pitchRad, g_enh.pitchVel,
+                                        g_enh.idleSec, mouseDx,
+                                        configuredMouseOrbitSens(), g_enh.hostDtSec);
                 }
                 else
                 {
@@ -804,8 +827,9 @@ namespace msae::decomp::cameractrl
                     stepSmoothOrbitState(g_enh.yawRad, g_enh.yawVel,
                                          g_enh.pitchRad, g_enh.pitchVel,
                                          g_enh.idleSec, normRx, normRy, fwdSpeed, g_enh.hostDtSec);
+                }
 
-                    if (std::fabs(g_enh.yawRad) > 1e-4f || std::fabs(g_enh.pitchRad) > 1e-4f)
+                if (lookBack == 0u && (std::fabs(g_enh.yawRad) > 1e-4f || std::fabs(g_enh.pitchRad) > 1e-4f))
                     {
                         const float anchor[3] = {vx, vy + 1.15f, vz};
                         const float offX = camMat[12] - anchor[0];
@@ -896,7 +920,6 @@ namespace msae::decomp::cameractrl
                             camMat[12] = newCam[0]; camMat[13] = newCam[1]; camMat[14] = newCam[2]; camMat[15] = 1.0f;
                         }
                     }
-                }
             }
 
             std::memcpy(rdram + (frameSp & kRdramMask), camMat, sizeof(camMat));
@@ -2194,6 +2217,33 @@ namespace msae::decomp::cameractrl
                     pitchRad = 0.0f;
             }
         }
+    }
+
+    void stepMouseOrbitState(float &yawRad,
+                             float &yawVel,
+                             float &pitchRad,
+                             float &pitchVel,
+                             float &idleSec,
+                             float mouseDx,
+                             float sensRadPerPx,
+                             float dtSec)
+    {
+        const float dt = std::clamp(dtSec, 0.0005f, 0.1f);
+        const float dYaw = std::clamp(mouseDx * sensRadPerPx, -0.5f, 0.5f);
+        yawRad += dYaw;
+
+        constexpr float kPi = 3.14159265358979323846f;
+        constexpr float kTwoPi = 2.0f * kPi;
+        if (yawRad > kPi)
+            yawRad -= kTwoPi;
+        else if (yawRad < -kPi)
+            yawRad += kTwoPi;
+
+        const float damp = std::exp(-14.0f * dt);
+        yawVel *= damp;
+        pitchVel *= damp;
+        pitchRad = std::clamp(pitchRad, -0.18f, 0.48f);
+        idleSec = 0.0f;
     }
 
     void installHooks(PS2Runtime &runtime)

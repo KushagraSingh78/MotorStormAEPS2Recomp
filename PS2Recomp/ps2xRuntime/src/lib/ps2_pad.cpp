@@ -1,7 +1,9 @@
 #include "runtime/ps2_pad.h"
 #include "ps2_pad_host.h"
+#include "runtime/ps2_mouse_host.h"
 #include "ps2_host_backend.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -122,40 +124,169 @@ bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
     // Always allow keyboard on port 0 alongside any active controller.
     if (port == 0 && IsWindowReady())
     {
-        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
-            clearBit(PAD_UP);
-        if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S))
-            clearBit(PAD_DOWN);
-        if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A))
-            clearBit(PAD_LEFT);
-        if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D))
-            clearBit(PAD_RIGHT);
-        if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
-            clearBit(PAD_CROSS);
-        if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
-            clearBit(PAD_CIRCLE);
-        if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
-            clearBit(PAD_SQUARE);
-        if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
-            clearBit(PAD_TRIANGLE);
-        if (IsKeyDown(KEY_Q))
-            clearBit(PAD_L1);
-        if (IsKeyDown(KEY_E))
-            clearBit(PAD_R1);
-        if (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_ONE))
+        const bool inMenu = ps2_mouse_host::isMenuActive();
+        const bool onStartScreen = inMenu && ps2_mouse_host::isStartScreenActive();
+        const bool escDown = IsKeyDown(KEY_ESCAPE);
+
+        static bool s_escOpenedPause = false;
+        if (!escDown)
+            s_escOpenedPause = false;
+
+        static float s_kbSteerX = 0.0f;
+        static auto s_lastSteerTick = std::chrono::steady_clock::now();
+        const auto nowTick = std::chrono::steady_clock::now();
+        const float dtSec = std::clamp(
+            std::chrono::duration<float>(nowTick - s_lastSteerTick).count(),
+            0.001f,
+            0.05f);
+        s_lastSteerTick = nowTick;
+
+        if (inMenu)
         {
-            clearBit(PAD_L2);
-            l2Pressure = 255u;
+            s_kbSteerX = 0.0f;
+
+            if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
+                clearBit(PAD_UP);
+            if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S))
+                clearBit(PAD_DOWN);
+            if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A))
+                clearBit(PAD_LEFT);
+            if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D))
+                clearBit(PAD_RIGHT);
+            if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
+                clearBit(PAD_CROSS);
+            if (IsKeyDown(KEY_C) || IsKeyDown(KEY_BACKSPACE) || (escDown && !s_escOpenedPause))
+                clearBit(PAD_CIRCLE);
+            if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
+                clearBit(PAD_SQUARE);
+            if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
+                clearBit(PAD_TRIANGLE);
+            if (IsKeyDown(KEY_Q) || IsKeyDown(KEY_PAGE_UP))
+                clearBit(PAD_L1);
+            if (IsKeyDown(KEY_E) || IsKeyDown(KEY_PAGE_DOWN))
+                clearBit(PAD_R1);
+            if (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_ONE))
+            {
+                clearBit(PAD_L2);
+                l2Pressure = 255u;
+            }
+            if (IsKeyDown(KEY_RIGHT_SHIFT) || IsKeyDown(KEY_THREE))
+            {
+                clearBit(PAD_R2);
+                r2Pressure = 255u;
+            }
+            if (IsKeyDown(KEY_ENTER) || IsKeyDown(KEY_KP_ENTER))
+            {
+                clearBit(PAD_CROSS);
+                if (onStartScreen)
+                    clearBit(PAD_START);
+            }
+            if (IsKeyDown(KEY_TAB))
+                clearBit(PAD_SELECT);
         }
-        if (IsKeyDown(KEY_RIGHT_SHIFT) || IsKeyDown(KEY_THREE))
+        else
         {
-            clearBit(PAD_R2);
-            r2Pressure = 255u;
+            // Native PC keyboard car driving controls
+            // Throttle (R2): W / Up Arrow (plus Right Shift / 3 fallback)
+            if (IsKeyDown(KEY_W) || IsKeyDown(KEY_UP) || IsKeyDown(KEY_RIGHT_SHIFT) || IsKeyDown(KEY_THREE))
+            {
+                clearBit(PAD_R2);
+                r2Pressure = 255u;
+            }
+            // Brake / Reverse (L2): S / Down Arrow (plus 1 fallback)
+            if (IsKeyDown(KEY_S) || IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_ONE))
+            {
+                clearBit(PAD_L2);
+                l2Pressure = 255u;
+            }
+
+            // Smooth analog steering (Left Stick X + D-Pad): A/D or Left/Right Arrows
+            const bool steerLeft = IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT);
+            const bool steerRight = IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT);
+            float targetSteer = 0.0f;
+            if (steerLeft && !steerRight)
+            {
+                targetSteer = -1.0f;
+                clearBit(PAD_LEFT);
+            }
+            else if (steerRight && !steerLeft)
+            {
+                targetSteer = 1.0f;
+                clearBit(PAD_RIGHT);
+            }
+
+            if (targetSteer != 0.0f)
+            {
+                constexpr float kSteerRampRate = 15.0f;
+                if (s_kbSteerX < targetSteer)
+                    s_kbSteerX = std::min(targetSteer, s_kbSteerX + kSteerRampRate * dtSec);
+                else if (s_kbSteerX > targetSteer)
+                    s_kbSteerX = std::max(targetSteer, s_kbSteerX - kSteerRampRate * dtSec);
+            }
+            else
+            {
+                constexpr float kSteerReturnRate = 24.0f;
+                if (s_kbSteerX > 0.0f)
+                    s_kbSteerX = std::max(0.0f, s_kbSteerX - kSteerReturnRate * dtSec);
+                else if (s_kbSteerX < 0.0f)
+                    s_kbSteerX = std::min(0.0f, s_kbSteerX + kSteerReturnRate * dtSec);
+                if (std::fabs(s_kbSteerX) < 0.01f)
+                    s_kbSteerX = 0.0f;
+            }
+
+            if (lx == kPadStickCenter && std::fabs(s_kbSteerX) > 0.01f)
+            {
+                lx = static_cast<uint8_t>(std::clamp<long>(std::lround((s_kbSteerX + 1.0f) * 127.5f), 0L, 255L));
+            }
+
+            // Boost (Cross): Left Shift / X
+            if (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_X))
+                clearBit(PAD_CROSS);
+            // Handbrake / Drift (Square): Space / Z / Numpad 0
+            if (IsKeyDown(KEY_SPACE) || IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
+                clearBit(PAD_SQUARE);
+            // Ram / Shunt Left & Right (L1/R1): Q / E (or PageUp / PageDown)
+            if (IsKeyDown(KEY_Q) || IsKeyDown(KEY_PAGE_UP))
+                clearBit(PAD_L1);
+            if (IsKeyDown(KEY_E) || IsKeyDown(KEY_PAGE_DOWN))
+                clearBit(PAD_R1);
+            // Change Camera View (Triangle): C / V / Numpad 1
+            if (IsKeyDown(KEY_C) || IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
+                clearBit(PAD_TRIANGLE);
+            // Look Back (Right Stick Down / R3): B
+            if (IsKeyDown(KEY_B))
+            {
+                if (ry == kPadStickCenter)
+                    ry = 0xFFu;
+                clearBit(PAD_R3);
+            }
+            // Horn / Secondary Action (Circle): H / F
+            if (IsKeyDown(KEY_H) || IsKeyDown(KEY_F))
+                clearBit(PAD_CIRCLE);
+            // Reset Vehicle (Select): R / Tab
+            if (IsKeyDown(KEY_R) || IsKeyDown(KEY_TAB))
+                clearBit(PAD_SELECT);
+            // Pause (Start): Escape / Enter
+            if (escDown)
+            {
+                s_escOpenedPause = true;
+                clearBit(PAD_START);
+            }
+            if (IsKeyDown(KEY_ENTER) || IsKeyDown(KEY_KP_ENTER))
+                clearBit(PAD_START);
+            // Bike / ATV Air Pitch (Left Stick Y): Left Ctrl (lean forward) / Left Alt (lean back)
+            if (ly == kPadStickCenter)
+            {
+                if (IsKeyDown(KEY_LEFT_CONTROL) && !IsKeyDown(KEY_LEFT_ALT))
+                    ly = 0x00u;
+                else if (IsKeyDown(KEY_LEFT_ALT) && !IsKeyDown(KEY_LEFT_CONTROL))
+                    ly = 0xFFu;
+            }
         }
-        if (IsKeyDown(KEY_ENTER))
-            clearBit(PAD_START);
-        if (IsKeyDown(KEY_TAB))
-            clearBit(PAD_SELECT);
+
+        const uint16_t injected = ps2_mouse_host::consumeInjectedPadMask();
+        if (injected != 0u)
+            clearBit(injected);
     }
 
     data[2] = static_cast<uint8_t>(btns & 0xFFu);

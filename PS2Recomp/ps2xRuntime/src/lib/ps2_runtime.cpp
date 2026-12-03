@@ -18,6 +18,7 @@
 #include "rlgl.h"
 #include "ps2_iop_host.h"
 #include "ps2_pad_host.h"
+#include "runtime/ps2_mouse_host.h"
 #include "ps2_tracy.h"
 #ifdef _WIN32
 extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
@@ -1851,6 +1852,7 @@ bool PS2Runtime::initialize(const char *title)
         }
 #if defined(PLATFORM_VITA)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
+        SetExitKey(KEY_NULL);
 #else
         SetConfigFlags(FLAG_WINDOW_RESIZABLE | (isVsyncEnabled() ? FLAG_VSYNC_HINT : 0u));
         const bool is4By3Aspect = []() -> bool
@@ -1861,6 +1863,7 @@ bool PS2Runtime::initialize(const char *title)
         const int initWidth = is4By3Aspect ? HOST_WINDOW_WIDTH : 1280;
         const int initHeight = is4By3Aspect ? HOST_WINDOW_HEIGHT : 720;
         InitWindow(initWidth, initHeight, title);
+        SetExitKey(KEY_NULL);
 #if !defined(PS2X_RUNTIME_HEADLESS)
         g_hostDisplay.savedWindowedW = initWidth;
         g_hostDisplay.savedWindowedH = initHeight;
@@ -4022,6 +4025,7 @@ void PS2Runtime::run()
                         (screenHeight - dstHeight) * 0.5f,
                         dstWidth,
                         dstHeight};
+                    ps2_mouse_host::setPresentViewport(dstRect.x, dstRect.y, dstRect.width, dstRect.height, srcWidth, srcHeight);
                     DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
                 }
                 if (m_debugUiInitialized && m_debugUiDrawCallback)
@@ -4250,6 +4254,7 @@ void PS2Runtime::run()
 #if !defined(PS2X_RUNTIME_HEADLESS) && !defined(PLATFORM_VITA)
         handleHostDisplayModeHotkeys();
 #endif
+        ps2_mouse_host::pollOnRenderThread();
 
         if (WindowShouldClose())
         {
@@ -4277,6 +4282,7 @@ void PS2Runtime::run()
         padPollThread.join();
     }
     UnloadTexture(frameTex);
+    ps2_mouse_host::reset();
     ps2_pad_host::shutdown();
     CloseWindow();
 

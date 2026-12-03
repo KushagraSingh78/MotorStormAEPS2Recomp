@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_gl_backend.h"
+#include "runtime/ps2_mouse_host.h"
 #include "runtime/gs/gs_shadow_bridge.h"
 #include "runtime/gs/gs_tex_replace.h"
 #include "gs_gl_postprocess.h"
@@ -7586,6 +7587,14 @@ struct GSGlBackend::Impl
 
             const uint32_t dispW = valid1 && valid2 ? std::max(w1, w2) : (valid1 ? w1 : w2);
             const uint32_t dispH = valid1 && valid2 ? std::max(h1, h2) : (valid1 ? h1 : h2);
+            const float topY = (visibleH - dstH) * 0.5f;
+            ps2_mouse_host::setPresentViewport(
+                static_cast<float>(vpX),
+                topY,
+                dstW,
+                dstH,
+                static_cast<float>(std::max(1u, dispW)),
+                static_cast<float>(std::max(1u, dispH)));
             const int srcW = std::clamp<int>(static_cast<int>(std::max(1u, dispW) * resScale), 1, 4096);
             const int srcH = std::clamp<int>(static_cast<int>(std::max(1u, dispH) * resScale), 1, 4096);
 

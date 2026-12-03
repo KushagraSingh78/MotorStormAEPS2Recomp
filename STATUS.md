@@ -258,11 +258,11 @@
       - Clean 120 FPS race benchmark (last 16 in-race windows): `min=63.07 avg=76.62 max=102.17 FPS` (`avg_frame_ms=13.27` in `logs/fix_verify_120fps.log`) -> **`min=68.24 avg=81.65 max=111.45 FPS`** (`avg_frame_ms=12.42`, `-0.85 ms/frame` in `logs/skin_native_120fps.log`), with `sync(dup=0 drop=0 to=0)` across race windows.
 
 ## Current Build/Runtime Errors
-- No build errors; latest clean PGO-optimized Release build (`msae_recomp.exe`, `MSAE_PGO_MODE=USE`, `MSAE_ENABLE_TRACY=OFF`, `1a2c2d1`) compiles and links cleanly (`18,742 / 18,742` functions profiled from 85s training `msae_recomp!1.pgc` = `2,785,232` B, `0.0%` count overflow).
-- Unit tests: `ps2x_tests.exe` (`MSAE_GS_BACKEND=cpu`) passes `PS2IopSubsystem` (MultiStream V7.1 HLE) and `PS2AsyncVif1` (`395/468` total; `73` pre-existing upstream `PS2GS`/`PS2VU1` failures under `cpu` backend). `MotorStormLauncher.Tests` passes **30/30**.
+- No build errors; latest clean Release builds (`msae_recomp.exe`, `ps2_runtime.lib`, `MotorStormLauncher` @ `9216257`) compile and link cleanly.
+- Unit tests: `ps2x_tests.exe` (`MSAE_GS_BACKEND=cpu`) passes `PS2IopSubsystem` (MultiStream V7.1 HLE) and `PS2AsyncVif1` (`395/468` total; `73` pre-existing upstream `PS2GS`/`PS2VU1` failures under `cpu` backend). `MotorStormLauncher.Tests` passes **42/42** (including `SaveManagerServiceTests` and `LauncherConfigTests`).
 - One benign `hostHeapAlloc` probe OOM (`size=0x1a3ef0`, `ra=0x113688`) still returns `0` cleanly without halting boot or gameplay; switching to best-fit was tested and reverted after exposing an unrelated guest stack corruption at `0xa476367f` on `DRIVERS UNLOCKED:`.
-- `MSAE_DECOMP_ALL=1` (all 12 decompiled EE modules) and `MSAE_ASYNC_VIF1=1` are now **default-ON** and verified end-to-end with `0` `MSAE_DECOMP_DIFF=1` mismatches. `MSAE_VRAM_RESIDENCY` is **default-OFF** (cross-ring-half bypass caused stale/swapped vehicle & shadow textures, fixed in `1a2c2d1`). `MSAE_MULTISTREAM_HLE` is fixed and **default-OFF** (opt-in via env var).
-- Active host replacements in `msae_recomp/src/runtime/main.cpp`: heap allocator override (`0x233010`/`0x233348`/`0x233880`), bounded MultiStream pre-buffer wait (`0x241EA8`), FFmpeg `AV_CODEC_ID_IPU` frame decoder (`0x25E5E0`), `sceSifFreeIopHeap` wrapper (`0x2A7870`/`0x2A78E8`), real-time BUSCLK timer (`0x2A8DD8`, opt-out `MSAE_REALTIME_TIMER=0`), native `qsort` (`0x299E38`), Card 4 native SSE2 vehicle skinning (`0x286078`/`0x288718`, kill switch `MSAE_SKIN_NATIVE=0`), and `msae::decomp::installAllHooks`.
+- `MSAE_DECOMP_ALL=1` (all 15 decompiled EE modules) and `MSAE_ASYNC_VIF1=1` are now **default-ON** and verified end-to-end with `0` `MSAE_DECOMP_DIFF=1` mismatches. `MSAE_VRAM_RESIDENCY` is **default-OFF** (cross-ring-half bypass caused stale/swapped vehicle & shadow textures, fixed in `1a2c2d1`). `MSAE_MULTISTREAM_HLE` is fixed and **default-OFF** (opt-in via env var).
+- Active host replacements in `msae_recomp/src/runtime/main.cpp`: heap allocator override (`0x233010`/`0x233348`/`0x233880`), bounded MultiStream pre-buffer wait (`0x241EA8`), FFmpeg `AV_CODEC_ID_IPU` frame decoder (`0x25E5E0`), unstubbed `sceMcRead` (`0x295760` -> `ps2_stubs::sceMcRead`), `sceSifFreeIopHeap` wrapper (`0x2A7870`/`0x2A78E8`), real-time BUSCLK timer (`0x2A8DD8`, opt-out `MSAE_REALTIME_TIMER=0`), native `qsort` (`0x299E38`), Card 4 native SSE2 vehicle skinning (`0x286078`/`0x288718`, kill switch `MSAE_SKIN_NATIVE=0`), and `msae::decomp::installAllHooks`.
 
 ## Frame-Time Metrics
 - **Phase 27 / Step 2 CPU Fallback (`MSAE_GS_BACKEND=cpu`)**: `27.61 FPS` baseline (`36.22 ms/f`, `~9.21 ms/f` `gs_draw` in `step1_detail_err.txt`); Step 6 `MSAE_GS_BACKEND=cpu` 20s sanity verified in `tools/opt2_final_cpu_err.txt` (`29.98–30.32 FPS`, `CPU_OOM=0`, `CPU_CRASH=0`).
@@ -297,8 +297,7 @@
 1. **Track `GL_TEXTURE0` bound texture ID in `RtStateCache` (`gs_gl_backend.cpp`)**: Elide redundant `glActiveTexture`/`glBindTexture` calls across consecutive same-texture draws (`texBind` `112–216 ms / 2s`).
 2. **Cut remaining RenderThread `upImg` / `xfer` (`mirror[calls=556–795]`, `141–319 ms / 2s`)**: Profile which in-race copies/single-chunk uploads still invoke `MirrorVramWriteToFramebuffers` (`ExecuteLocalToLocal` or FBO-overlapping writes) and coalesce/elide redundant blits.
 3. **Implement SPU2 hardware reverb effects (`iop_memory.cpp`)**: Add `EVOL` / reverb RAM effects alongside dry stereo mixing.
-4. **Chase-camera controller decomp (`0x32C4E0` upstream writers)**: Decompile follow distance/height, spring lag, boost pullback, and camera shake so gameplay camera behavior can be tuned natively in `msae_camera.cpp`.
-5. **Expose 3D depth buffer to `gs_gl_postprocess.cpp`**: Enable SSAO and native HDR bloom/tone-mapping before the HUD ortho pass (`0x2520A8`).
+4. **Expose 3D depth buffer to `gs_gl_postprocess.cpp`**: Enable SSAO and native HDR bloom/tone-mapping before the HUD ortho pass (`0x2520A8`).
 
 ## Card 1A — VU1 Overlay A (`0x1b40`/`0x1c28`) Native SSE2 Leg HLE — DONE & VERIFIED (default ON)
 - **Implementation**:
@@ -447,3 +446,54 @@
 - **MSVC PGO Retrain & Verification (`MSAE_MAX_FPS=180`, `MSAE_RES_SCALE=2`, `16:9`)**:
   - Trained 85s live race (`msae_recomp!1.pgc` = `2,785,232` B, `0.0%` overflow) and relinked `MSAE_PGO_MODE=USE` (`18,742/18,742` functions optimized).
   - Verified 78s live race on `1a2c2d1` with default flags: **`150.20–162.92 FPS`** (`dup=0`, `drop=0`, zero `[watchdog]`/`0x600000` errors), up from the **`99.21–120.34 FPS`** baseline.
+
+---
+
+## Step 15 — Camera Enhancements, Live Sun/Lighting, Blob-Shadow Isolation & Dynamic Directional Shadow Mapping (`2026-12-02`, DONE & VERIFIED)
+- **Three New Native Decompiled EE Modules (`msae_recomp/src/runtime/decomp/`, 15 modules total)**:
+  - `msae_camera_ctrl.cpp` / `.h`: Decompiled chase-camera controller with framerate-independent smoothing & shake (`MSAE_CAM_SMOOTH=1`), smooth 360° Right-Stick orbit/look-around (`MSAE_CAM_ORBIT=1`), and smooth close-range FOV & wall-clearance ramp (`302a524`) eliminating sudden FOV snaps near obstacles/vehicles.
+  - `msae_lighting.cpp` / `.h`: Live sun direction & ambient color extraction passed into the renderer.
+  - `msae_shadows.cpp` / `.h`: Clean blob-shadow isolation (`MSAE_DECOMP_SHADOWS=1`) separating legacy projected vehicle blob shadows from dynamic shadow-mapped geometry.
+- **Dynamic Directional Shadow Mapping (`MSAE_DYNAMIC_SHADOWS=1`, `MSAE_VU1_HLE_WORLD=1`, `gs_shadow_bridge.h`, `gs_gl_backend.cpp`)**:
+  - Added `gs_shadow_bridge.h` 3D GPU geometry streams from VU1 Overlay A/B into `gs_gl_backend.cpp`.
+  - Implemented directional shadow-map pass, deferred screen-space shadow receiver pass, high-quality PCF filtering, and shadow stability/flicker fixes (`302a524`).
+
+---
+
+## Step 16 — Toggleable High-Quality Vehicle Reflections (`302a524`, DONE & VERIFIED)
+- **Per-Pixel Vehicle Clear-Coat & Sun Glints (`MSAE_HQ_REFLECTIONS=1|0`)**:
+  - Implemented per-pixel vehicle clear-coat Fresnel, bicubic envmap filtering, and live sun glints across `gs_gl_backend.h/.cpp`, `ps2_vu1_hle_veh.cpp`, `ps2_vu1_hle.cpp`, and `gs_shadow_bridge.h`.
+  - Added **High-Quality Reflections (`MSAE_HQ_REFLECTIONS`)** toggle in `MotorStormLauncher` (`LauncherConfig.cs`, `MainWindow.xaml`, `MainWindow.xaml.cs`, `LauncherConfigTests.cs`).
+
+---
+
+## Step 17 — PS2 Memory Card Save/Load Fixes & Launcher Save File Management / Export-Import (`9216257`, DONE & VERIFIED)
+- **PS2 Memory Card Stubs (`PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp`) & Runtime (`msae_recomp/src/runtime/main.cpp`)**:
+  - Fixed `sceMcSync(1, 0, 0)` deferral (`g_mcSyncDeferCount = 1` in `setMcCommandResultLocked`): MotorStorm's `libmc` wrappers call `sceMcSync(1, 0, 0)` immediately after every async command before polling `sceMcSync(1, &cmd, &result)` on the next frame; deferring once prevents the probe from consuming `g_mcCommandPending` and returning `-1` (error `6`).
+  - Fixed `openMcHostFile` so `O_WRONLY | O_CREAT` (`0x202`) opens with `"wb"` (truncating overwrites cleanly), added `ensureMcRootExists(port)` in `sceMcOpen`, and added `MSAE_MC_LOG=1` diagnostics.
+  - Hooked unstubbed `0x295760` (`sceMcRead`) -> `ps2_stubs::sceMcRead` and configured unified `io.mcRoot` (`MSAE_MC_DIR` or `<workspace>/saves/mc0`) in `main.cpp`.
+  - Added `sceMcSync(1, 0, 0)` deferral and `O_WRONLY | O_CREAT` overwrite-truncation tests in `PS2Recomp/ps2xTest/src/ps2_runtime_io_tests.cpp`.
+- **Launcher Save File Management & Export / Import (`launcher/`)**:
+  - Added `SaveManagerService.cs` + `WorkspaceLocator.ResolveSavesRootDir()`/`ResolveMc0Dir()`/`ResolveSaveBackupsDir()` + `MSAE_MC_DIR` wiring in `LauncherConfig.cs` + **SAVE FILES (MEMORY CARD 1)** card in `MainWindow.xaml/.cs` & `ArcticTheme.xaml`.
+  - Supports listing saves with PS2 `icon.sys` Shift-JIS/ASCII title decoding, Export Selected / Export All (`.zip`), Import Archive (`.zip` with zip-slip validation & `mc0/` prefix handling), Import Folder, Backup Now, Restore Backup, and Delete with automatic `pre_import`/`pre_delete` backups in `saves/backups/` and active `msae_recomp.exe` lock guards.
+- **Verification (`9216257`)**:
+  - `MotorStormLauncher.Tests`: **42/42 passed** (`SaveManagerServiceTests.cs`, `LauncherConfigTests.cs`); `MotorStormLauncher` Release single-file publish (`154.57 MB`) succeeded with 0 warnings/errors.
+  - Live `msae_recomp.exe` verification (`MSAE_MC_LOG=1`, `MSAE_AUTOPAD=1`): **Boot 1** created `BESCES-555730000` (`BESCES-555730000` 11,000 B, `static.ico` 28,744 B, `icon.sys` 964 B) with 0 errors; **Boot 2** reloaded `icon.sys` (964/964 B) and `BESCES-555730000` (11,000/11,000 B) cleanly; `MSAE_DECOMP_DIFF=1` confirmed **0 mismatches**.
+
+### Step 18 — Native Keyboard & Mouse Menu/UI (`msae_menu_ui`) & RMB Car Camera Orbit (DONE & VERIFIED)
+- [x] **Thread-Safe Mouse & Viewport Bridge (`ps2_mouse_host.h` / `ps2_mouse_host.cpp`)**:
+  - Polls Raylib mouse position/delta/wheel/clicks and applies `CursorMode` (`Normal`, `Hidden`, `Locked` via `DisableCursor`/`EnableCursor`/`ShowCursor`/`HideCursor`) strictly on the `RenderThread` (`ps2_runtime.cpp`), mapping host window coordinates to GS display coordinates via `setPresentViewport` in both `gs_gl_backend.cpp` (`RenderPresent`) and `ps2_runtime.cpp` (CPU fallback).
+- [x] **Context-Aware Keyboard Menu & Car Driving Controls (`ps2_pad.cpp`, `ps2_runtime.cpp`)**:
+  - Disabled Raylib's default `KEY_ESCAPE` window-exit key via `SetExitKey(KEY_NULL)` in `ps2_runtime.cpp` (Alt+F4 and window close button remain active).
+  - **Menus (`inMenu`)**: `W/A/S/D` + Arrows -> D-pad navigation, `Enter`/`KP_Enter`/`Space`/`X` -> `PAD_CROSS` (and `PAD_START` on `StartScreenMenu`), `Backspace`/`C`/latch-guarded `Escape` -> `PAD_CIRCLE`, `PageUp`/`PageDown` -> `PAD_L1`/`PAD_R1`, plus time-based (`65 ms` / `50 ms`) mouse click/scroll pad pulses via `consumeInjectedPadMask()`.
+  - **In-Race Car Driving (`!inMenu`)**: `W`/`Up` -> Throttle (`R2`), `S`/`Down` -> Brake/Reverse (`L2`), `A`/`D` & `Left`/`Right` -> smooth analog steering (`lx` + D-pad), `Left Shift`/`X` -> Boost (`Cross`), `Space`/`Z`/`KP_0` -> Handbrake/Drift (`Square`), `Q`/`E` -> Ram/Shunt (`L1`/`R1`), `C`/`V`/`KP_1` -> Camera View (`Triangle`), `B` -> Look Back (`ry=0xFF` + `R3`), `H`/`F` -> Horn/Secondary (`Circle`), `R`/`Tab` -> Reset Vehicle (`Select`), `Escape`/`Enter` -> Pause (`Start`, with `s_escOpenedPause` latch so holding `Escape` does not immediately close the Pause menu), and `Left Ctrl`/`Left Alt` -> Bike/ATV Air Pitch (`ly`).
+- [x] **Decompiled Menu/UI Engine Module (`msae_menu_ui.h` / `msae_menu_ui.cpp`, 16th decomp module)**:
+  - Decompiled `Menu::GetItemByIndex` (`0x1C57D0`), `MenuItem::FindCmd` (`0x1CC260`), `MenuItem::GetLinkedHighlightIdx` (`0x1CC8F8`), `MenuItem::ResolveNavTarget` (`0x1CC680`), `MenuPulseTimer::Tick` (`0x1CD5B8`), `Menu::Draw` (`0x1C5338`), `Menu::Update` (`0x1C5018`), and `MenuManager::Update` (`0x1CE490`) with `MSAE_DECOMP_MENU_UI=1` & `MSAE_MENU_KM=1` (wired in `msae_decomp_init.cpp`, `msae_recomp/CMakeLists.txt`, and `LauncherConfig.cs`).
+  - Captures per-item GS screen-space bounding boxes from the 2D blitter vertex buffer (`$gp - 0x24B4`) during `Menu::Draw`, computes reachable selectable items via BFS over nav commands (`3..7`), and handles mouse hover (with `0x1CDCF0` SFX), left-click confirm, right-click back, and mouse-wheel scrolling.
+- [x] **Right-Click Hold Left-Right Car Camera Orbit (`msae_camera_ctrl.h` / `.cpp`)**:
+  - Added `stepMouseOrbitState` and RMB-hold cursor-locked yaw orbit (`MSAE_MOUSE_ORBIT_SENS`, `MSAE_MOUSE_ORBIT_INVERT`) in `run11FA20Body`, sharing the existing 360° orbit matrix & cliff/terrain raycast avoidance (`run1214B0Body`).
+- [x] **Verified Gates**:
+  - Incremental Release build (`ps2_runtime` + `msae_recomp`) succeeded cleanly with 0 errors and no rebuild of `msae_recompiled`.
+  - `MSAE_DECOMP_DIFF=1` 50s run (`logs/menuui_diff_err.log`): `menuui=1 diff=1`, **0** `menuui` or `camctrl` mismatches.
+  - Live 55s default-flag run (`logs/menuui_live_err.log`): `menuui=1`, **`119.80–120.63 FPS`** (`sync(dup=0 drop=0 to=0)`), zero crashes/watchdog stalls.
+  - `MotorStormLauncher.Tests`: **45/45 passed**.

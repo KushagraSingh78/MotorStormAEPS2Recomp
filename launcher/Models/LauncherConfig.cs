@@ -214,6 +214,7 @@ public sealed class LauncherConfig
         env["MSAE_DECOMP_CAMERA_CTRL"] = "1";
         env["MSAE_DECOMP_LIGHTING"] = "1";
         env["MSAE_DECOMP_SHADOWS"] = "1";
+        env["MSAE_DECOMP_MENU_UI"] = "1";
         env["MSAE_VU1_HLE_WORLD"] = "1";
         env["MSAE_CAM_SMOOTH"] = "1";
         env["MSAE_CAM_ORBIT"] = "1";

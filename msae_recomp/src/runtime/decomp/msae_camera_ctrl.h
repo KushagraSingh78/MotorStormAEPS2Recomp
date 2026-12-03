@@ -96,6 +96,15 @@ namespace msae::decomp::cameractrl
                               float fwdSpeed,
                               float dtSec);
 
+    void stepMouseOrbitState(float &yawRad,
+                             float &yawVel,
+                             float &pitchRad,
+                             float &pitchVel,
+                             float &idleSec,
+                             float mouseDx,
+                             float sensRadPerPx,
+                             float dtSec);
+
     // Register upstream gameplay camera controller hooks on PS2Runtime when
     // MSAE_DECOMP_CAMERA_CTRL (or explicit MSAE_DECOMP_ALL=1) is enabled.
     void installHooks(PS2Runtime &runtime);
