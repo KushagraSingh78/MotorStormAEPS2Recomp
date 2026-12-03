@@ -1063,6 +1063,8 @@ public sealed class AutoUpdaterService
         if (!process.Start())
             throw new InvalidOperationException($"Failed to start process: {fileName}");
 
+        try { process.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
 
@@ -1118,6 +1120,8 @@ public sealed class AutoUpdaterService
 
         if (!process.Start())
             throw new InvalidOperationException($"Failed to start process: {fileName}");
+
+        try { process.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
 
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();

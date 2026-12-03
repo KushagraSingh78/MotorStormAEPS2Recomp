@@ -25,15 +25,29 @@ public partial class MainWindow : Window
 
     private readonly StringBuilder _logBuffer = new();
     private readonly object _logLock = new();
+    private bool _buildLogDirty;
 
     private readonly StringBuilder _updateLogBuffer = new();
     private readonly object _updateLogLock = new();
+    private bool _updateLogDirty;
+
+    private readonly object _progressLock = new();
+    private bool _setupProgressDirty;
+    private (double Percent, string Status) _pendingSetupProgress;
+    private bool _updateProgressDirty;
+    private (double? Percent, string Status) _pendingUpdateProgress;
 
     private readonly DispatcherTimer _setupElapsedTimer;
     private readonly Stopwatch _setupStopwatch = new();
 
     private readonly DispatcherTimer _updateElapsedTimer;
     private readonly Stopwatch _updateStopwatch = new();
+    private readonly DispatcherTimer _uiFlushTimer;
+
+    private sealed class CallbackProgress<T>(Action<T> handler) : IProgress<T>
+    {
+        public void Report(T value) => handler(value);
+    }
 
     private LauncherConfig _config = new();
     private bool _isSuppressingConfigEvents;
@@ -64,6 +78,13 @@ public partial class MainWindow : Window
         {
             UpdateElapsedText.Text = $"Elapsed: {FormatElapsed(_updateStopwatch.Elapsed)}";
         };
+
+        _uiFlushTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(100)
+        };
+        _uiFlushTimer.Tick += (_, _) => FlushPendingUiUpdates();
+        _uiFlushTimer.Start();
 
         Loaded += MainWindow_Loaded;
         LoadInitialState();
@@ -342,12 +363,13 @@ public partial class MainWindow : Window
         BuildLogExpander.IsExpanded = true;
         ClearBuildLog();
 
-        var progress = new Progress<(double Percent, string Status)>(p =>
+        var progress = new CallbackProgress<(double Percent, string Status)>(p =>
         {
-            double clamped = Math.Clamp(p.Percent, 0, 100);
-            BuildProgressBar.Value = clamped;
-            SetupPercentText.Text = $"{clamped:F0}%";
-            SetupStatusText.Text = p.Status;
+            lock (_progressLock)
+            {
+                _pendingSetupProgress = p;
+                _setupProgressDirty = true;
+            }
         });
 
         try
@@ -370,6 +392,7 @@ public partial class MainWindow : Window
             SetupElapsedText.Text = $"Elapsed: {FormatElapsed(_setupStopwatch.Elapsed)}";
             SetupStatusText.Text = "Build cancelled by user.";
             AppendBuildLog("[setup] Build cancelled.");
+            FlushPendingUiUpdates();
         }
         catch (Exception ex)
         {
@@ -378,9 +401,11 @@ public partial class MainWindow : Window
             SetupElapsedText.Text = $"Elapsed: {FormatElapsed(_setupStopwatch.Elapsed)}";
             SetupStatusText.Text = $"Build failed: {ex.Message}";
             AppendBuildLog($"[ERROR] {ex}");
+            FlushPendingUiUpdates();
         }
         finally
         {
+            FlushPendingUiUpdates();
             _isBuilding = false;
             _buildCts?.Dispose();
             _buildCts = null;
@@ -558,19 +583,13 @@ public partial class MainWindow : Window
 
         RefreshPlayButtonsState();
 
-        var progress = new Progress<(double? Percent, string Status)>(p =>
+        var progress = new CallbackProgress<(double? Percent, string Status)>(p =>
         {
-            if (p.Percent is double pct)
+            lock (_progressLock)
             {
-                UpdateProgressBar.IsIndeterminate = false;
-                UpdateProgressBar.Value = Math.Clamp(pct, 0, 100);
+                _pendingUpdateProgress = p;
+                _updateProgressDirty = true;
             }
-            else
-            {
-                UpdateProgressBar.IsIndeterminate = true;
-            }
-
-            UpdateStatusText.Text = $"Updating… ({p.Status})";
         });
 
         try
@@ -645,6 +664,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            FlushPendingUiUpdates();
             _updateStopwatch.Stop();
             _updateElapsedTimer.Stop();
             _isUpdating = false;
@@ -1295,31 +1315,108 @@ public partial class MainWindow : Window
         return dialog.ShowDialog() == true ? dialog.FileName : null;
     }
 
+    private void FlushPendingUiUpdates()
+    {
+        bool hasSetupProg = false;
+        (double Percent, string Status) setupProg = default;
+        bool hasUpdateProg = false;
+        (double? Percent, string Status) updateProg = default;
+
+        lock (_progressLock)
+        {
+            if (_setupProgressDirty)
+            {
+                hasSetupProg = true;
+                setupProg = _pendingSetupProgress;
+                _setupProgressDirty = false;
+            }
+            if (_updateProgressDirty)
+            {
+                hasUpdateProg = true;
+                updateProg = _pendingUpdateProgress;
+                _updateProgressDirty = false;
+            }
+        }
+
+        if (hasSetupProg)
+        {
+            double clamped = Math.Clamp(setupProg.Percent, 0, 100);
+            BuildProgressBar.Value = clamped;
+            SetupPercentText.Text = $"{clamped:F0}%";
+            SetupStatusText.Text = setupProg.Status;
+        }
+
+        if (hasUpdateProg)
+        {
+            if (updateProg.Percent is double pct)
+            {
+                UpdateProgressBar.IsIndeterminate = false;
+                UpdateProgressBar.Value = Math.Clamp(pct, 0, 100);
+            }
+            else
+            {
+                UpdateProgressBar.IsIndeterminate = true;
+            }
+            UpdateStatusText.Text = $"Updating… ({updateProg.Status})";
+        }
+
+        string? buildText = null;
+        lock (_logLock)
+        {
+            if (_buildLogDirty)
+            {
+                buildText = _logBuffer.ToString();
+                _buildLogDirty = false;
+            }
+        }
+        if (buildText is not null)
+        {
+            BuildLogBox.Text = buildText;
+            BuildLogBox.ScrollToEnd();
+        }
+
+        string? updateText = null;
+        lock (_updateLogLock)
+        {
+            if (_updateLogDirty)
+            {
+                updateText = _updateLogBuffer.ToString();
+                _updateLogDirty = false;
+            }
+        }
+        if (updateText is not null)
+        {
+            UpdateLogBox.Text = updateText;
+            UpdateLogBox.ScrollToEnd();
+        }
+    }
+
     private void ClearBuildLog()
     {
         lock (_logLock)
         {
             _logBuffer.Clear();
+            _buildLogDirty = false;
         }
         BuildLogBox.Clear();
     }
 
     private void AppendBuildLog(string line)
     {
-        string text;
         lock (_logLock)
         {
             _logBuffer.AppendLine(line);
-            if (_logBuffer.Length > 120_000)
-                _logBuffer.Remove(0, _logBuffer.Length - 100_000);
-            text = _logBuffer.ToString();
+            if (_logBuffer.Length > 40_000)
+            {
+                int cut = _logBuffer.Length - 30_000;
+                while (cut < _logBuffer.Length && _logBuffer[cut] != '\n')
+                    cut++;
+                if (cut < _logBuffer.Length)
+                    cut++;
+                _logBuffer.Remove(0, cut);
+            }
+            _buildLogDirty = true;
         }
-
-        Dispatcher.BeginInvoke(() =>
-        {
-            BuildLogBox.Text = text;
-            BuildLogBox.ScrollToEnd();
-        });
     }
 
     private void ClearUpdateLog()
@@ -1327,26 +1424,27 @@ public partial class MainWindow : Window
         lock (_updateLogLock)
         {
             _updateLogBuffer.Clear();
+            _updateLogDirty = false;
         }
         UpdateLogBox.Clear();
     }
 
     private void AppendUpdateLog(string line)
     {
-        string text;
         lock (_updateLogLock)
         {
             _updateLogBuffer.AppendLine(line);
-            if (_updateLogBuffer.Length > 120_000)
-                _updateLogBuffer.Remove(0, _updateLogBuffer.Length - 100_000);
-            text = _updateLogBuffer.ToString();
+            if (_updateLogBuffer.Length > 40_000)
+            {
+                int cut = _updateLogBuffer.Length - 30_000;
+                while (cut < _updateLogBuffer.Length && _updateLogBuffer[cut] != '\n')
+                    cut++;
+                if (cut < _updateLogBuffer.Length)
+                    cut++;
+                _updateLogBuffer.Remove(0, cut);
+            }
+            _updateLogDirty = true;
         }
-
-        Dispatcher.BeginInvoke(() =>
-        {
-            UpdateLogBox.Text = text;
-            UpdateLogBox.ScrollToEnd();
-        });
     }
 
     private static string FormatElapsed(TimeSpan elapsed)

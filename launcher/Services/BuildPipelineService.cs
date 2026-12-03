@@ -22,9 +22,9 @@ public sealed class BuildPipelineService
         if (totalAvailableMemoryBytes <= 0)
             return cpus;
 
-        // Reserve 2.5 GiB for OS/launcher/MSBuild and budget 768 MiB per concurrent /O2 /arch:AVX2 cl.exe worker.
-        long usableBytes = Math.Max(0, totalAvailableMemoryBytes - 2_684_354_560L);
-        int ramCapped = Math.Max(2, (int)(usableBytes / 805_306_368L));
+        // Reserve 3.5 GiB for OS/launcher/MSBuild and budget 1.25 GiB per concurrent /O2 /arch:AVX2 cl.exe worker.
+        long usableBytes = Math.Max(0, totalAvailableMemoryBytes - 3_758_096_384L);
+        int ramCapped = Math.Max(2, (int)(usableBytes / 1_342_177_280L));
         return Math.Clamp(ramCapped, 1, cpus);
     }
 
@@ -337,6 +337,8 @@ public sealed class BuildPipelineService
 
         if (!process.Start())
             throw new InvalidOperationException($"Failed to start process: {fileName}");
+
+        try { process.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
 
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();

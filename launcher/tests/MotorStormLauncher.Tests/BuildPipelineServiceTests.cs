@@ -9,8 +9,8 @@ public class BuildPipelineServiceTests
     private const long GiB = 1024L * 1024L * 1024L;
 
     [TestCase(1, 16L * GiB, ExpectedResult = 1)]
-    [TestCase(12, 8L * GiB, ExpectedResult = 7)]
-    [TestCase(20, 16L * GiB, ExpectedResult = 18)]
+    [TestCase(12, 8L * GiB, ExpectedResult = 3)]
+    [TestCase(20, 16L * GiB, ExpectedResult = 10)]
     [TestCase(16, 32L * GiB, ExpectedResult = 16)]
     [TestCase(32, 64L * GiB, ExpectedResult = 32)]
     [TestCase(12, 0L, ExpectedResult = 12)]
