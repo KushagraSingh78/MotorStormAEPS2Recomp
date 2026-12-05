@@ -4062,7 +4062,6 @@ void PS2Runtime::run()
         {
             const uint64_t presentedTick = msae_perf::guestFrameTick();
             const bool isNewGuestFrame = (presentedTick != s_tickAtLastPresent);
-            msae_perf::noteHostPresentLatch(presentedTick);
             if (presentedTick == s_tickAtLastPresent)
             {
                 msae_perf::g_dupPresentCount.fetch_add(1u, std::memory_order_relaxed);
@@ -4078,6 +4077,7 @@ void PS2Runtime::run()
                 UploadFrame(frameTex, this, presentWidth, presentHeight);
                 msae_perf::g_presentUploadNs.fetch_add(msae_perf::nsSince(tPresent0),
                                                        std::memory_order_relaxed);
+                msae_perf::noteHostPresentLatch(presentedTick);
             }
 
             {
@@ -4103,6 +4103,7 @@ void PS2Runtime::run()
                     m_gs.renderDirectHostPresentation(GetRenderWidth(), GetRenderHeight());
                     msae_perf::g_presentDirectNs.fetch_add(msae_perf::nsSince(tDirect),
                                                            std::memory_order_relaxed);
+                    msae_perf::noteHostPresentLatch(presentedTick);
                 }
                 else
                 {
@@ -4229,13 +4230,28 @@ void PS2Runtime::run()
         // present rate of 0 means uncapped: no wait at all.
         {
             int64_t periodNs = ps2_frame_pacing::hostFramePeriodNanoseconds();
+            std::chrono::nanoseconds vsyncLead{0};
             if (isVsyncEnabled() && periodNs > 0)
             {
                 const int monRefresh = GetMonitorRefreshRate(GetCurrentMonitor());
                 const int64_t capHz = 1000000000LL / periodNs;
-                if (monRefresh > 0 && capHz >= static_cast<int64_t>(monRefresh - 1))
+                if (monRefresh > 0)
                 {
-                    periodNs = 0;
+                    if (capHz >= static_cast<int64_t>(monRefresh - 1))
+                    {
+                        periodNs = 0;
+                    }
+                    else
+                    {
+                        // When VSync is active at a lower cap (e.g. 30/60 Hz on a
+                        // 60/120/144 Hz display), EndDrawing() already blocks until
+                        // the next hardware vblank. Release the software pacer half
+                        // a monitor refresh early so SwapBuffers() latches cleanly
+                        // on the target vblank instead of missing it and stacking a
+                        // full extra vblank wait.
+                        const int64_t monPeriodNs = 1000000000LL / static_cast<int64_t>(monRefresh);
+                        vsyncLead = std::chrono::nanoseconds(monPeriodNs / 2);
+                    }
                 }
             }
             bool drainedDuringWait = false;
@@ -4243,9 +4259,11 @@ void PS2Runtime::run()
             {
                 const auto period = std::chrono::nanoseconds(periodNs);
                 const auto now = std::chrono::steady_clock::now();
+                const bool vsyncPaced = (vsyncLead > std::chrono::nanoseconds::zero());
+                const auto slipAnchor = vsyncPaced ? now : s_lastPresentTime;
                 if (s_nextPresent + period < now || s_nextPresent > now + period)
                 {
-                    s_nextPresent = s_lastPresentTime + period;
+                    s_nextPresent = slipAnchor + period;
                     if (s_nextPresent < now)
                     {
                         s_nextPresent = now;
@@ -4256,18 +4274,12 @@ void PS2Runtime::run()
                     s_nextPresent += period;
                 }
             }
+            const auto waitTarget =
+                (periodNs > 0) ? (s_nextPresent - vsyncLead) : std::chrono::steady_clock::time_point{};
             {
-                // Spin window: the tail of the wait is a busy-spin. It defaults to
-                // the whole host period, i.e. the pacer does not sleep at all,
-                // because a sleep cannot hit a frame-scale deadline on this host.
-                // Measured presents per second against a 60/s guest: 35-45 with a
-                // 2 ms spin window, 46-48 at 5 ms, 53-58 at 10 ms, 58-60 with the
-                // whole wait spinning, while dropped guest frames fell from 30-50
-                // per window to 0-2 over the same range. A sleep shorter than the
-                // platform tick resolves to the tick, which at 60 Hz is an entire
-                // frame, and a missed frame here is a frame the guest rendered and
-                // nobody saw. Override with MSAE_PACER_SPIN_US to trade presents for
-                // CPU.
+                // Spin window: waitUntil() uses CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                // so only a short 1.2 ms busy-spin tail is needed to absorb timer
+                // wake jitter. Override with MSAE_PACER_SPIN_US if needed.
                 static const auto kSpinWindow = std::chrono::microseconds([]() -> int64_t
                 {
                     const char *env = std::getenv("MSAE_PACER_SPIN_US");
@@ -4283,7 +4295,7 @@ void PS2Runtime::run()
                         std::chrono::nanoseconds(ps2_frame_pacing::hostFramePeriodNanoseconds());
                     const auto periodUs =
                         std::chrono::duration_cast<std::chrono::microseconds>(periodNs).count();
-                    return periodUs > 0 ? std::min<int64_t>(periodUs, 20000) : 2000;
+                    return periodUs > 0 ? std::min<int64_t>(periodUs, 1200) : 1200;
                 }());
                 // Wait on both conditions at once. The host period bounds how often
                 // the host may draw; the guest tick guarantees the frame is new.
@@ -4303,7 +4315,7 @@ void PS2Runtime::run()
                 while (!WindowShouldClose() && !isStopRequested())
                 {
                     const auto now = std::chrono::steady_clock::now();
-                    const auto remaining = (periodNs > 0) ? (s_nextPresent - now) : std::chrono::nanoseconds::zero();
+                    const auto remaining = (periodNs > 0) ? (waitTarget - now) : std::chrono::nanoseconds::zero();
                     const bool capElapsed = (periodNs <= 0) || (remaining <= std::chrono::nanoseconds::zero());
                     const uint64_t curTick = msae_perf::guestFrameTick();
                     if (curTick != s_stallWatchLastTick)
@@ -4359,7 +4371,7 @@ void PS2Runtime::run()
                     }
                     if (!capElapsed && remaining > kSpinWindow)
                     {
-                        waitUntil(s_nextPresent - kSpinWindow);
+                        waitUntil(waitTarget - kSpinWindow);
                         continue;
                     }
                     if (!capElapsed)

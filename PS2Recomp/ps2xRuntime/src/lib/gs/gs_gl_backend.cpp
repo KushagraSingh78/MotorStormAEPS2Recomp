@@ -32,6 +32,9 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+#if defined(_MSC_VER) || defined(__SSE4_2__)
+#include <nmmintrin.h>
+#endif
 
 namespace msae_perf
 {
@@ -1891,9 +1894,38 @@ void main()
         GsStateUbo lastGsUbo{};
         uint64_t lastVu1UboOffset = UINT64_MAX;
 
+        bool lastTexValid = false;
+        uint32_t lastTexTbp0 = 0u;
+        uint32_t lastTexCbp = 0u;
+        uint16_t lastTexW = 0u;
+        uint16_t lastTexH = 0u;
+        uint8_t lastTexTbw = 0u;
+        uint8_t lastTexTpsm = 0u;
+        uint8_t lastTexCpsm = 0u;
+        uint8_t lastTexCsm = 0u;
+        uint8_t lastTexCsa = 0u;
+        uint64_t lastTexClamp = 0ull;
+        uint8_t lastTexTa0 = 0u;
+        uint8_t lastTexTa1 = 0u;
+        uint8_t lastTexAem = 0u;
+        uint8_t lastTexFst = 0u;
+        uint8_t lastTexLinearFilter = 0u;
+        uint64_t lastTexVramEpoch = 0ull;
+        uint64_t lastTexClutEpoch = 0ull;
+        uint64_t lastTexHostEvictGen = 0ull;
+        uint64_t lastTexFboGpuWrittenGen = 0ull;
+        GLuint lastBoundTex = 0u;
+        GLuint lastBoundClut = 0u;
+        bool lastHwSample = false;
+        bool lastIsPaletted = false;
+        uint32_t lastActualW = 0u;
+        uint32_t lastActualH = 0u;
+        bool lastIsRtt = false;
+
         void invalidateTarget()
         {
             initialized = false;
+            lastTexValid = false;
             boundProgram = 0u;
             boundVao = 0u;
             boundFbo = 0u;
@@ -2224,11 +2256,12 @@ struct GSGlBackend::Impl
     uint8_t *vu1VboPersistentPtr = nullptr;
     uint8_t *stateUboPersistentPtr = nullptr;
     uint8_t *vu1BatchUboPersistentPtr = nullptr;
-    GLsync vboHalfFence[2]{nullptr, nullptr};
-    GLsync eboHalfFence[2]{nullptr, nullptr};
-    GLsync vu1VboHalfFence[2]{nullptr, nullptr};
-    GLsync stateUboHalfFence[2]{nullptr, nullptr};
-    GLsync vu1BatchUboHalfFence[2]{nullptr, nullptr};
+    static constexpr size_t kPersistentRingSegments = 4u;
+    GLsync vboHalfFence[kPersistentRingSegments]{};
+    GLsync eboHalfFence[kPersistentRingSegments]{};
+    GLsync vu1VboHalfFence[kPersistentRingSegments]{};
+    GLsync stateUboHalfFence[kPersistentRingSegments]{};
+    GLsync vu1BatchUboHalfFence[kPersistentRingSegments]{};
 
     bool uboStateEnabled = true;
     bool multiDrawEnabled = true;
@@ -2346,7 +2379,7 @@ struct GSGlBackend::Impl
     GLint pLocOddField = -1;
     GLint pLocDispHeight = -1;
 
-    static constexpr uint32_t kHwRgbaL1Size = 1024u;
+    static constexpr uint32_t kHwRgbaL1Size = 4096u;
     static constexpr uint32_t kHwRgbaL1Mask = kHwRgbaL1Size - 1u;
     struct HwRgbaL1Entry
     {
@@ -2362,13 +2395,15 @@ struct GSGlBackend::Impl
         uint8_t ta0 = 0u;
         uint8_t ta1 = 0u;
         uint8_t aem = 0u;
+        uint8_t regionStartBucket = 0u;
+        uint8_t regionBucketCount = 1u;
         uint32_t cacheSlot = 0u;
         GLuint glTex = 0u;
         uint64_t pageGen = 0ull;
         uint64_t clutEpoch = 0ull;
         uint64_t hostCacheGen = 0ull;
         uint64_t clutHash = 0ull;
-        uint64_t checkedVramUploadEpoch = 0ull;
+        uint64_t checkedRegionEpochSum = 0ull;
     };
     struct ClutHashMemoEntry
     {
@@ -2384,6 +2419,8 @@ struct GSGlBackend::Impl
     };
     std::array<ClutHashMemoEntry, 16> clutHashMemo{};
     uint64_t vramUploadEpoch = 1ull;
+    std::array<uint64_t, 32> vramRegionEpoch{};
+    uint64_t fboGpuWrittenGen = 1ull;
     std::array<uint64_t, 8> fboGpuWrittenPageBits{};
     struct PendingUploadDirty
     {
@@ -2565,6 +2602,7 @@ struct GSGlBackend::Impl
           rawGifDescRing(kRawGifDescRingCapacity)
     {
         GSMem::InitLookupTables();
+        vramRegionEpoch.fill(1ull);
         if (const char *env = std::getenv("MSAE_RES_SCALE"))
         {
             const int v = std::atoi(env);
@@ -2715,6 +2753,8 @@ struct GSGlBackend::Impl
         clutHashMemo.fill({});
         fboGpuWrittenPageBits.fill(0ull);
         vramUploadEpoch = 1ull;
+        vramRegionEpoch.fill(1ull);
+        fboGpuWrittenGen = 1ull;
         ++rtClutEpoch;
         ++hostRgbaCacheEvictGen;
         pendingUploadDirty.active = false;
@@ -2750,9 +2790,9 @@ struct GSGlBackend::Impl
             if (t) glDeleteTextures(1, &t);
             t = 0u;
         }
-        auto freePersistentBuf = [](GLenum target, GLuint &buf, uint8_t *&ptr, GLsync fences[2])
+        auto freePersistentBuf = [](GLenum target, GLuint &buf, uint8_t *&ptr, GLsync fences[kPersistentRingSegments])
         {
-            for (int i = 0; i < 2; ++i)
+            for (size_t i = 0u; i < kPersistentRingSegments; ++i)
             {
                 if (fences[i]) glDeleteSync(fences[i]);
                 fences[i] = nullptr;
@@ -2800,6 +2840,8 @@ struct GSGlBackend::Impl
         clutHashMemo.fill({});
         fboGpuWrittenPageBits.fill(0ull);
         vramUploadEpoch = 1ull;
+        vramRegionEpoch.fill(1ull);
+        fboGpuWrittenGen = 1ull;
         l2hReadbackW = l2hReadbackH = 0u;
         if (s_activeGlImpl == this)
             s_activeGlImpl = nullptr;
@@ -3268,9 +3310,26 @@ struct GSGlBackend::Impl
         cmdWrite.store(w + 1ull, std::memory_order_release);
     }
 
-    void EnsurePersistentBufSpace(size_t capacity, size_t &cursor, GLsync halfFence[2], size_t needBytes, bool drainBeforeWrap)
+    void EnsurePersistentBufSpace(size_t capacity, size_t &cursor, GLsync halfFence[kPersistentRingSegments], size_t needBytes, bool drainBeforeWrap)
     {
-        const size_t half = capacity / 2u;
+        const size_t segBytes = capacity / kPersistentRingSegments;
+        const size_t curSeg = std::min(cursor / segBytes, kPersistentRingSegments - 1u);
+        auto waitSegFence = [&](size_t seg)
+        {
+            if (halfFence[seg])
+            {
+                if (glClientWaitSync)
+                    glClientWaitSync(halfFence[seg], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull);
+                glDeleteSync(halfFence[seg]);
+                halfFence[seg] = nullptr;
+            }
+        };
+        auto fenceSeg = [&](size_t seg)
+        {
+            if (halfFence[seg])
+                glDeleteSync(halfFence[seg]);
+            halfFence[seg] = glFenceSync ? glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0) : nullptr;
+        };
         if (cursor + needBytes > capacity)
         {
             if (drainBeforeWrap)
@@ -3280,20 +3339,31 @@ struct GSGlBackend::Impl
                 if (cmdRead.load(std::memory_order_acquire) < cmdWrite.load(std::memory_order_acquire))
                     DrainCommands(true);
             }
-            if (halfFence[1])
-                glDeleteSync(halfFence[1]);
-            halfFence[1] = glFenceSync ? glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0) : nullptr;
-            if (halfFence[0])
+            if (needBytes <= segBytes)
             {
-                if (glClientWaitSync)
-                    glClientWaitSync(halfFence[0], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull);
-                glDeleteSync(halfFence[0]);
-                halfFence[0] = nullptr;
+                if (curSeg != 0u)
+                {
+                    fenceSeg(curSeg);
+                    waitSegFence(0u);
+                }
+                else
+                {
+                    waitSegFence(0u);
+                    fenceSeg(curSeg);
+                }
+            }
+            else
+            {
+                const size_t endSeg = std::min(kPersistentRingSegments - 1u, (needBytes - 1u) / segBytes);
+                for (size_t s = 0u; s <= endSeg; ++s)
+                    waitSegFence(s);
+                fenceSeg(curSeg);
             }
             cursor = 0u;
         }
-        else if (cursor < half && cursor + needBytes > half)
+        else if (cursor + needBytes > (curSeg + 1u) * segBytes)
         {
+            const size_t nextSeg = curSeg + 1u;
             if (drainBeforeWrap)
             {
                 if (openDrawValid)
@@ -3301,18 +3371,14 @@ struct GSGlBackend::Impl
                 if (cmdRead.load(std::memory_order_acquire) < cmdWrite.load(std::memory_order_acquire))
                     DrainCommands(true);
             }
-            if (halfFence[0])
-                glDeleteSync(halfFence[0]);
-            halfFence[0] = glFenceSync ? glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0) : nullptr;
-            if (halfFence[1])
-            {
-                if (glClientWaitSync)
-                    glClientWaitSync(halfFence[1], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull);
-                glDeleteSync(halfFence[1]);
-                halfFence[1] = nullptr;
-            }
-            if (needBytes <= half)
-                cursor = half;
+            fenceSeg(curSeg);
+            const size_t endSeg = (needBytes <= segBytes)
+                                      ? nextSeg
+                                      : std::min(kPersistentRingSegments - 1u, (cursor + needBytes - 1u) / segBytes);
+            for (size_t s = nextSeg; s <= endSeg; ++s)
+                waitSegFence(s);
+            if (needBytes <= segBytes)
+                cursor = nextSeg * segBytes;
         }
     }
 
@@ -3498,8 +3564,18 @@ struct GSGlBackend::Impl
         const uint64_t g = ++writeEpoch;
         ++vramUploadEpoch;
         const uint32_t n = std::min<uint32_t>(count, kPageCount);
+        uint32_t bucketMask = 0u;
         for (uint32_t i = 0u; i < n; ++i)
-            pageGen[(startPage + i) & (kPageCount - 1u)] = g;
+        {
+            const uint32_t p = (startPage + i) & (kPageCount - 1u);
+            pageGen[p] = g;
+            bucketMask |= (1u << (p >> 4u));
+        }
+        for (uint32_t b = 0u; bucketMask != 0u; ++b, bucketMask >>= 1u)
+        {
+            if (bucketMask & 1u)
+                ++vramRegionEpoch[b];
+        }
     }
 
     static uint64_t HashBytes(const uint8_t *data, size_t size)
@@ -3553,6 +3629,8 @@ struct GSGlBackend::Impl
         clutHashMemo.fill({});
         fboGpuWrittenPageBits.fill(0ull);
         vramUploadEpoch = 1ull;
+        vramRegionEpoch.fill(1ull);
+        fboGpuWrittenGen = 1ull;
         ++rtClutEpoch;
         ++hostRgbaCacheEvictGen;
         pendingUploadDirty.active = false;
@@ -3730,6 +3808,7 @@ struct GSGlBackend::Impl
                                   GL_COLOR_BUFFER_BIT, GL_NEAREST);
                 glBindFramebuffer(GL_FRAMEBUFFER, 0u);
                 dstEntry->lastGpuWriteGen = ++writeEpoch;
+                ++fboGpuWrittenGen;
                 didGlBlit = true;
             }
         }
@@ -4234,6 +4313,53 @@ struct GSGlBackend::Impl
         bool dedupEligible = false;
         auto hashBytes64 = [](const uint8_t *p, uint32_t n) noexcept -> uint64_t
         {
+#if defined(_MSC_VER) || defined(__SSE4_2__)
+#if defined(_M_X64) || defined(__x86_64__)
+            uint64_t h1 = 0x9E3779B97F4A7C15ull ^ n;
+            uint64_t h2 = 0xBF58476D1CE4E5B9ull ^ n;
+            uint32_t i = 0u;
+            for (; i + 16u <= n; i += 16u)
+            {
+                uint64_t w0 = 0ull, w1 = 0ull;
+                std::memcpy(&w0, p + i, 8u);
+                std::memcpy(&w1, p + i + 8u, 8u);
+                h1 = _mm_crc32_u64(h1, w0);
+                h2 = _mm_crc32_u64(h2, w1);
+            }
+            for (; i + 8u <= n; i += 8u)
+            {
+                uint64_t w = 0ull;
+                std::memcpy(&w, p + i, 8u);
+                h1 = _mm_crc32_u64(h1, w);
+            }
+            for (; i < n; ++i)
+                h1 = _mm_crc32_u8(static_cast<uint32_t>(h1), p[i]);
+            uint64_t h = h1 ^ (h2 << 32u) ^ (h2 >> 32u);
+            h ^= h >> 33u;
+            h *= 0xff51afd7ed558ccdull;
+            h ^= h >> 33u;
+            return h;
+#else
+            uint32_t h1 = 0x9E3779B9u ^ n;
+            uint32_t h2 = 0xBF58476Du ^ n;
+            uint32_t i = 0u;
+            for (; i + 8u <= n; i += 8u)
+            {
+                uint32_t w0 = 0u, w1 = 0u;
+                std::memcpy(&w0, p + i, 4u);
+                std::memcpy(&w1, p + i + 4u, 4u);
+                h1 = _mm_crc32_u32(h1, w0);
+                h2 = _mm_crc32_u32(h2, w1);
+            }
+            for (; i < n; ++i)
+                h1 = _mm_crc32_u8(h1, p[i]);
+            uint64_t h = (static_cast<uint64_t>(h2) << 32u) | h1;
+            h ^= h >> 33u;
+            h *= 0xff51afd7ed558ccdull;
+            h ^= h >> 33u;
+            return h;
+#endif
+#else
             uint64_t h = 0xcbf29ce484222325ull;
             uint32_t i = 0u;
             for (; i + 8u <= n; i += 8u)
@@ -4249,6 +4375,7 @@ struct GSGlBackend::Impl
                 h *= 0x100000001b3ull;
             }
             return h ^ (h >> 33u);
+#endif
         };
         if (activeTransferState.copiedPixels == 0u &&
             (fboSpanMinPage > fboSpanMaxPage || activeTransfer.bitbltbuf.dbp == 0u || true))
@@ -5309,7 +5436,7 @@ struct GSGlBackend::Impl
 
         const uint32_t block = framePageBaseToBlock(k.fbp);
         const uint32_t effBw = std::max<uint32_t>(k.fbw, 1u);
-        if (pmPsm != GS_PSM_CT32)
+        if (pmPsm != GS_PSM_CT32 && pmPsm != GS_PSM_CT24 && pmPsm != GS_PSM_CT16 && pmPsm != GS_PSM_CT16S)
         {
             UploadVramRectToColorTarget(entry, pmPsm, block, effBw, x0, y0, pw, ph);
             return;
@@ -5318,53 +5445,92 @@ struct GSGlBackend::Impl
         mirrorScratch.resize(static_cast<size_t>(pw) * ph * 4u);
         uint32_t *dst = reinterpret_cast<uint32_t *>(mirrorScratch.data());
         const uint32_t blockOff = block & 0x1Fu;
-        for (uint32_t y = 0u; y < ph; ++y)
+        if (pmPsm == GS_PSM_CT32 || pmPsm == GS_PSM_CT24)
         {
-            const uint32_t pageRow = (block >> 5u) + ((y0 + y) >> 5u) * effBw;
-            const uint8_t *blockRow = GSPSMCT32::blockTable32[((y0 + y) >> 3u) & 3u];
-            const uint8_t *colRow = GSPSMCT32::columnTable32[(y0 + y) & 7u];
-            uint32_t *dstRow = dst + static_cast<size_t>(y) * pw;
-            uint32_t i = 0u;
-            while (i < pw && ((x0 + i) & 7u) != 0u)
+            const uint32_t alphaOr = (pmPsm == GS_PSM_CT24) ? 0xFF000000u : 0u;
+            for (uint32_t y = 0u; y < ph; ++y)
             {
-                const uint32_t x = x0 + i;
-                const uint32_t page = pageRow + (x >> 6u);
-                const uint32_t blockId = blockOff + blockRow[(x >> 3u) & 7u];
-                const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) +
-                                       (blockId & 0x1Fu) * 256u +
-                                       static_cast<uint32_t>(colRow[x & 7u]) * 4u) &
-                                      kVramMask32;
-                std::memcpy(&dstRow[i], vram + addr, 4u);
-                ++i;
+                const uint32_t pageRow = (block >> 5u) + ((y0 + y) >> 5u) * effBw;
+                const uint8_t *blockRow = GSPSMCT32::blockTable32[((y0 + y) >> 3u) & 3u];
+                const uint8_t *colRow = GSPSMCT32::columnTable32[(y0 + y) & 7u];
+                uint32_t *dstRow = dst + static_cast<size_t>(y) * pw;
+                uint32_t i = 0u;
+                while (i < pw && ((x0 + i) & 7u) != 0u)
+                {
+                    const uint32_t x = x0 + i;
+                    const uint32_t page = pageRow + (x >> 6u);
+                    const uint32_t blockId = blockOff + blockRow[(x >> 3u) & 7u];
+                    const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) +
+                                           (blockId & 0x1Fu) * 256u +
+                                           static_cast<uint32_t>(colRow[x & 7u]) * 4u) &
+                                          kVramMask32;
+                    uint32_t px = 0u;
+                    std::memcpy(&px, vram + addr, 4u);
+                    dstRow[i] = px | alphaOr;
+                    ++i;
+                }
+                while (i + 8u <= pw)
+                {
+                    const uint32_t x = x0 + i;
+                    const uint32_t page = pageRow + (x >> 6u);
+                    const uint32_t blockId = blockOff + blockRow[(x >> 3u) & 7u];
+                    const uint32_t blockBase = ((page << 13u) + ((blockId >> 5u) << 13u) +
+                                                (blockId & 0x1Fu) * 256u +
+                                                static_cast<uint32_t>(colRow[0]) * 4u) &
+                                               kVramMask32;
+                    const uint8_t *srcBlk = vram + blockBase;
+                    uint8_t *outPtr = reinterpret_cast<uint8_t *>(dstRow + i);
+                    std::memcpy(outPtr + 0u, srcBlk + 0u, 8u);
+                    std::memcpy(outPtr + 8u, srcBlk + 16u, 8u);
+                    std::memcpy(outPtr + 16u, srcBlk + 32u, 8u);
+                    std::memcpy(outPtr + 24u, srcBlk + 48u, 8u);
+                    if (alphaOr != 0u)
+                    {
+                        for (uint32_t kPix = 0u; kPix < 8u; ++kPix)
+                            dstRow[i + kPix] |= alphaOr;
+                    }
+                    i += 8u;
+                }
+                while (i < pw)
+                {
+                    const uint32_t x = x0 + i;
+                    const uint32_t page = pageRow + (x >> 6u);
+                    const uint32_t blockId = blockOff + blockRow[(x >> 3u) & 7u];
+                    const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) +
+                                           (blockId & 0x1Fu) * 256u +
+                                           static_cast<uint32_t>(colRow[x & 7u]) * 4u) &
+                                          kVramMask32;
+                    uint32_t px = 0u;
+                    std::memcpy(&px, vram + addr, 4u);
+                    dstRow[i] = px | alphaOr;
+                    ++i;
+                }
             }
-            while (i + 8u <= pw)
+        }
+        else
+        {
+            const auto &bTable = (pmPsm == GS_PSM_CT16S) ? GSPSMCT16::blockTable16S : GSPSMCT16::blockTable16;
+            for (uint32_t y = 0u; y < ph; ++y)
             {
-                const uint32_t x = x0 + i;
-                const uint32_t page = pageRow + (x >> 6u);
-                const uint32_t blockId = blockOff + blockRow[(x >> 3u) & 7u];
-                const uint32_t blockBase = ((page << 13u) + ((blockId >> 5u) << 13u) +
-                                            (blockId & 0x1Fu) * 256u +
-                                            static_cast<uint32_t>(colRow[0]) * 4u) &
-                                           kVramMask32;
-                const uint8_t *srcBlk = vram + blockBase;
-                uint8_t *outPtr = reinterpret_cast<uint8_t *>(dstRow + i);
-                std::memcpy(outPtr + 0u, srcBlk + 0u, 8u);
-                std::memcpy(outPtr + 8u, srcBlk + 16u, 8u);
-                std::memcpy(outPtr + 16u, srcBlk + 32u, 8u);
-                std::memcpy(outPtr + 24u, srcBlk + 48u, 8u);
-                i += 8u;
-            }
-            while (i < pw)
-            {
-                const uint32_t x = x0 + i;
-                const uint32_t page = pageRow + (x >> 6u);
-                const uint32_t blockId = blockOff + blockRow[(x >> 3u) & 7u];
-                const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) +
-                                       (blockId & 0x1Fu) * 256u +
-                                       static_cast<uint32_t>(colRow[x & 7u]) * 4u) &
-                                      kVramMask32;
-                std::memcpy(&dstRow[i], vram + addr, 4u);
-                ++i;
+                const uint32_t py = y0 + y;
+                const uint32_t pageRow = (block >> 5u) + (py >> 6u) * effBw;
+                const uint32_t colOff = ((py >> 1u) & 3u) * 64u;
+                const uint8_t *blockRow = bTable[(py >> 3u) & 7u];
+                const uint8_t *colRow = GSPSMCT16::columnTable16[py & 1u];
+                uint32_t *dstRow = dst + static_cast<size_t>(y) * pw;
+                for (uint32_t i = 0u; i < pw; ++i)
+                {
+                    const uint32_t x = x0 + i;
+                    const uint32_t page = pageRow + (x >> 6u);
+                    const uint32_t blockId = blockOff + blockRow[(x >> 4u) & 3u];
+                    const uint32_t addr = ((page << 13u) + ((blockId >> 5u) << 13u) +
+                                           (blockId & 0x1Fu) * 256u +
+                                           colOff + static_cast<uint32_t>(colRow[x & 0x0Fu]) * 2u) &
+                                          kVramMask16;
+                    uint16_t raw = 0u;
+                    std::memcpy(&raw, vram + addr, 2u);
+                    dstRow[i] = Rgba5551ToRgba8888Expanded(raw);
+                }
             }
         }
 
@@ -5902,6 +6068,33 @@ struct GSGlBackend::Impl
                 havePageSpan = true;
             }
         };
+        auto computeRegionRange = [&](uint8_t &outStartBucket, uint8_t &outBucketCount) noexcept
+        {
+            const uint32_t n = std::min<uint32_t>(pages, kPageCount);
+            if (n >= kPageCount)
+            {
+                outStartBucket = 0u;
+                outBucketCount = 32u;
+                return;
+            }
+            const uint32_t firstPage = startPage & (kPageCount - 1u);
+            const uint32_t lastPage = (startPage + n - 1u) & (kPageCount - 1u);
+            const uint8_t b0 = static_cast<uint8_t>(firstPage >> 4u);
+            const uint8_t b1 = static_cast<uint8_t>(lastPage >> 4u);
+            outStartBucket = b0;
+            outBucketCount = (b1 >= b0) ? static_cast<uint8_t>(b1 - b0 + 1u) : static_cast<uint8_t>(32u - b0 + b1 + 1u);
+        };
+        auto computeRegionEpochSum = [&](uint8_t startBucket, uint8_t bucketCount) noexcept -> uint64_t
+        {
+            if (bucketCount == 1u)
+                return vramRegionEpoch[startBucket & 31u];
+            if (bucketCount == 2u)
+                return vramRegionEpoch[startBucket & 31u] + vramRegionEpoch[(startBucket + 1u) & 31u];
+            uint64_t sum = 0ull;
+            for (uint8_t i = 0u; i < bucketCount; ++i)
+                sum += vramRegionEpoch[(startBucket + i) & 31u];
+            return sum;
+        };
 
         if (!maybeRtt &&
             l1.glTex != 0u &&
@@ -5913,13 +6106,18 @@ struct GSGlBackend::Impl
             l1.hostCacheGen == hostRgbaCacheEvictGen &&
             l1.cacheSlot < hostRgbaTexCache.size())
         {
-            bool vramFresh = (l1.checkedVramUploadEpoch == vramUploadEpoch);
+            const uint64_t curRegionEpochSum = computeRegionEpochSum(l1.regionStartBucket, l1.regionBucketCount);
+            bool vramFresh = (l1.checkedRegionEpochSum == curRegionEpochSum);
             if (!vramFresh)
             {
                 ensurePageSpan();
                 if (dirtyGen == l1.pageGen)
                 {
-                    l1.checkedVramUploadEpoch = vramUploadEpoch;
+                    uint8_t rb0 = 0u, rcnt = 1u;
+                    computeRegionRange(rb0, rcnt);
+                    l1.regionStartBucket = rb0;
+                    l1.regionBucketCount = rcnt;
+                    l1.checkedRegionEpochSum = computeRegionEpochSum(rb0, rcnt);
                     vramFresh = true;
                 }
             }
@@ -6010,6 +6208,8 @@ struct GSGlBackend::Impl
 
         auto fillL1 = [&](uint32_t slotIdx, GLuint resolvedTex)
         {
+            uint8_t rb0 = 0u, rcnt = 1u;
+            computeRegionRange(rb0, rcnt);
             l1.tbp0 = k.tbp0;
             l1.cbp = effCbp;
             l1.texW = k.texW;
@@ -6022,13 +6222,15 @@ struct GSGlBackend::Impl
             l1.ta0 = k.ta0;
             l1.ta1 = k.ta1;
             l1.aem = k.aem;
+            l1.regionStartBucket = rb0;
+            l1.regionBucketCount = rcnt;
             l1.cacheSlot = slotIdx;
             l1.glTex = resolvedTex;
             l1.pageGen = dirtyGen;
             l1.clutEpoch = rtClutEpoch;
             l1.hostCacheGen = hostRgbaCacheEvictGen;
             l1.clutHash = clutHash;
-            l1.checkedVramUploadEpoch = vramUploadEpoch;
+            l1.checkedRegionEpochSum = computeRegionEpochSum(rb0, rcnt);
         };
 
         auto idxIt = hostRgbaTexIndex.find(key);
@@ -6895,6 +7097,7 @@ struct GSGlBackend::Impl
             sc.zbp = k.zbp;
             sc.fbW = colorTarget->width;
             sc.fbH = colorTarget->height;
+            ++fboGpuWrittenGen;
             EnsurePipelineBound(sc, wantProgram, wantVao);
             if (s_blendAuditOn)
                 ++rtFboBinds;
@@ -6910,7 +7113,14 @@ struct GSGlBackend::Impl
         sc.colorTarget->lastGpuWriteGen = ++writeEpoch;
         {
             const uint32_t fbpBit = k.fbp & 511u;
-            fboGpuWrittenPageBits[fbpBit >> 6u] |= (1ull << (fbpBit & 63u));
+            const uint64_t fbpMask = 1ull << (fbpBit & 63u);
+            if ((fboGpuWrittenPageBits[fbpBit >> 6u] & fbpMask) == 0ull)
+            {
+                fboGpuWrittenPageBits[fbpBit >> 6u] |= fbpMask;
+                ++fboGpuWrittenGen;
+            }
+            if (sc.lastTexValid && (sc.lastTexTbp0 >> 5u) == k.fbp)
+                sc.lastTexValid = false;
         }
         if (k.fbw >= 8u)
             lastWrittenMainFbp = k.fbp;
@@ -6937,11 +7147,26 @@ struct GSGlBackend::Impl
                     ++rtBlendHistogram[idx];
             }
         }
+        const int sx0 = std::max<int>(0, static_cast<int>(k.scX0));
+        const int sy0 = std::max<int>(0, static_cast<int>(k.scY0));
+        const int sx1 = std::min<int>(static_cast<int>(sc.fbW) - 1, static_cast<int>(k.scX1));
+        const int sy1 = std::min<int>(static_cast<int>(sc.fbH) - 1, static_cast<int>(k.scY1));
+        if (sx1 < sx0 || sy1 < sy0)
+        {
+            ++dgSkipScissor;
+            return false;
+        }
+
         if (needDateTex || useShaderBlend)
         {
             const auto tCopy0 = s_blendAuditOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const uint32_t copyW = sc.fbW * resScale;
             const uint32_t copyH = sc.fbH * resScale;
+            const int rs = static_cast<int>(resScale);
+            const GLint copyX = static_cast<GLint>(sx0 * rs);
+            const GLint copyY = static_cast<GLint>(sy0 * rs);
+            const GLsizei subW = static_cast<GLsizei>((sx1 - sx0 + 1) * rs);
+            const GLsizei subH = static_cast<GLsizei>((sy1 - sy0 + 1) * rs);
             glActiveTexture(GL_TEXTURE3);
             if (dateCopyTex == 0u || dateCopyW != copyW || dateCopyH != copyH)
             {
@@ -6957,22 +7182,13 @@ struct GSGlBackend::Impl
                 dateCopyH = copyH;
             }
             glBindTexture(GL_TEXTURE_2D, dateCopyTex);
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, copyW, copyH);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, copyX, copyY, copyX, copyY, subW, subH);
             if (s_blendAuditOn)
                 rtDateCopyNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                         std::chrono::steady_clock::now() - tCopy0)
                                                         .count());
         }
 
-        const int sx0 = std::max<int>(0, static_cast<int>(k.scX0));
-        const int sy0 = std::max<int>(0, static_cast<int>(k.scY0));
-        const int sx1 = std::min<int>(static_cast<int>(sc.fbW) - 1, static_cast<int>(k.scX1));
-        const int sy1 = std::min<int>(static_cast<int>(sc.fbH) - 1, static_cast<int>(k.scY1));
-        if (sx1 < sx0 || sy1 < sy0)
-        {
-            ++dgSkipScissor;
-            return false;
-        }
         if (sc.sx0 != sx0 || sc.sy0 != sy0 || sc.sx1 != sx1 || sc.sy1 != sy1)
         {
             const int rs = static_cast<int>(resScale);
@@ -7010,24 +7226,83 @@ struct GSGlBackend::Impl
         const auto tTex0 = s_blendAuditOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (k.tme)
         {
-            const uint32_t wrapS = static_cast<uint32_t>(k.clamp & 0x3u);
-            const uint32_t wrapT = static_cast<uint32_t>((k.clamp >> 2u) & 0x3u);
-            const bool allowHwSample = (hwTexCacheEnabled && k.fst == 0 && k.linearFilter != 0) ||
-                                       !texReplacementPaths.empty();
-            if (allowHwSample && wrapS <= 1u && wrapT <= 1u)
+            if (sc.lastTexValid &&
+                sc.lastTexTbp0 == k.tbp0 &&
+                sc.lastTexCbp == k.cbp &&
+                sc.lastTexW == k.texW &&
+                sc.lastTexH == k.texH &&
+                sc.lastTexTbw == k.tbw &&
+                sc.lastTexTpsm == k.tpsm &&
+                sc.lastTexCpsm == k.cpsm &&
+                sc.lastTexCsm == k.csm &&
+                sc.lastTexCsa == k.csa &&
+                sc.lastTexClamp == k.clamp &&
+                sc.lastTexTa0 == k.ta0 &&
+                sc.lastTexTa1 == k.ta1 &&
+                sc.lastTexAem == k.aem &&
+                sc.lastTexFst == k.fst &&
+                sc.lastTexLinearFilter == k.linearFilter &&
+                sc.lastTexVramEpoch == vramUploadEpoch &&
+                sc.lastTexClutEpoch == rtClutEpoch &&
+                sc.lastTexHostEvictGen == hostRgbaCacheEvictGen &&
+                sc.lastTexFboGpuWrittenGen == fboGpuWrittenGen)
             {
-                const GLuint hwTex = GetOrUploadHwRgbaTexture(k);
-                if (hwTex != 0u)
-                {
-                    boundTex = hwTex;
-                    hwSample = true;
-                }
+                boundTex = sc.lastBoundTex;
+                boundClut = sc.lastBoundClut;
+                hwSample = sc.lastHwSample;
+                isPaletted = sc.lastIsPaletted;
+                actualW = sc.lastActualW;
+                actualH = sc.lastActualH;
+                isRtt = sc.lastIsRtt;
             }
-            if (!hwSample)
+            else
             {
-                boundTex = GetOrUploadTexture(k, isPaletted, actualW, actualH, isRtt);
-                if (isPaletted)
-                    boundClut = GetOrUploadClut(k);
+                const uint32_t wrapS = static_cast<uint32_t>(k.clamp & 0x3u);
+                const uint32_t wrapT = static_cast<uint32_t>((k.clamp >> 2u) & 0x3u);
+                const bool allowHwSample = (hwTexCacheEnabled && k.fst == 0 && k.linearFilter != 0) ||
+                                           !texReplacementPaths.empty();
+                if (allowHwSample && wrapS <= 1u && wrapT <= 1u)
+                {
+                    const GLuint hwTex = GetOrUploadHwRgbaTexture(k);
+                    if (hwTex != 0u)
+                    {
+                        boundTex = hwTex;
+                        hwSample = true;
+                    }
+                }
+                if (!hwSample)
+                {
+                    boundTex = GetOrUploadTexture(k, isPaletted, actualW, actualH, isRtt);
+                    if (isPaletted)
+                        boundClut = GetOrUploadClut(k);
+                }
+                sc.lastTexValid = true;
+                sc.lastTexTbp0 = k.tbp0;
+                sc.lastTexCbp = k.cbp;
+                sc.lastTexW = k.texW;
+                sc.lastTexH = k.texH;
+                sc.lastTexTbw = k.tbw;
+                sc.lastTexTpsm = k.tpsm;
+                sc.lastTexCpsm = k.cpsm;
+                sc.lastTexCsm = k.csm;
+                sc.lastTexCsa = k.csa;
+                sc.lastTexClamp = k.clamp;
+                sc.lastTexTa0 = k.ta0;
+                sc.lastTexTa1 = k.ta1;
+                sc.lastTexAem = k.aem;
+                sc.lastTexFst = k.fst;
+                sc.lastTexLinearFilter = k.linearFilter;
+                sc.lastTexVramEpoch = vramUploadEpoch;
+                sc.lastTexClutEpoch = rtClutEpoch;
+                sc.lastTexHostEvictGen = hostRgbaCacheEvictGen;
+                sc.lastTexFboGpuWrittenGen = fboGpuWrittenGen;
+                sc.lastBoundTex = boundTex;
+                sc.lastBoundClut = boundClut;
+                sc.lastHwSample = hwSample;
+                sc.lastIsPaletted = isPaletted;
+                sc.lastActualW = actualW;
+                sc.lastActualH = actualH;
+                sc.lastIsRtt = isRtt;
             }
         }
         if (s_blendAuditOn)
@@ -7408,6 +7683,7 @@ struct GSGlBackend::Impl
         const uint32_t neededH = std::max<uint32_t>(512u, static_cast<uint32_t>(ctx.scissor.y1) + 1u);
         BindFbo(ctx.frame.fbp, ctx.frame.fbw, ctx.frame.psm, ctx.zbuf.zbp, neededH, colorTarget);
         colorTarget->lastGpuWriteGen = ++writeEpoch;
+        ++fboGpuWrittenGen;
         {
             const uint32_t fbpBit = ctx.frame.fbp & 511u;
             fboGpuWrittenPageBits[fbpBit >> 6u] |= (1ull << (fbpBit & 63u));

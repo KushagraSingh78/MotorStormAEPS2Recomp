@@ -14,6 +14,12 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <thread>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__SSE2__) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 
 namespace msae_clock
 {
@@ -83,7 +89,13 @@ namespace
     // anchored to real time.
     uint64_t vblankPeriodCycles()
     {
-        static const uint64_t cached = microsecondsToEeCycles(ps2_frame_pacing::vblankPeriodMicroseconds());
+        static const uint64_t cached = []() -> uint64_t
+        {
+            const int vblankHz = ps2_frame_pacing::config().vblankHz;
+            const uint64_t hz = static_cast<uint64_t>(vblankHz > 0 ? vblankHz : 60);
+            const uint64_t periodNs = 1000000000ull / hz;
+            return (periodNs * EeScheduler::kEeClockHz + 500000000ull) / 1000000000ull;
+        }();
         return cached;
     }
 
@@ -2710,10 +2722,51 @@ void EeScheduler::waitForEvent()
 
     const bool perfOn = msae_perf::enabled();
     const auto wt0 = perfOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
-                                               { return !m_events.empty() ||
-                                                        ps2Vif1AsyncHasDmacPending() ||
-                                                        m_stopRequested.load(std::memory_order_acquire); });
+    auto wakePred = [this]()
+    {
+        return !m_events.empty() ||
+               ps2Vif1AsyncHasDmacPending() ||
+               m_stopRequested.load(std::memory_order_acquire);
+    };
+    bool signaled = false;
+    const auto nowBeforeWait = std::chrono::steady_clock::now();
+    if (hostDeadline > nowBeforeWait && hostDeadline < nowBeforeWait + std::chrono::milliseconds(20))
+    {
+        constexpr auto kSpinTail = std::chrono::microseconds(1500);
+        if (hostDeadline - nowBeforeWait > kSpinTail)
+        {
+            signaled = m_eventCv.wait_until(lock, hostDeadline - kSpinTail, wakePred);
+        }
+        else
+        {
+            signaled = wakePred();
+        }
+        if (!signaled && std::chrono::steady_clock::now() < hostDeadline)
+        {
+            // Unlock during the sub-ms tail spin so event producers and stop
+            // requests never block on m_eventMutex, then re-lock and re-check.
+            lock.unlock();
+            while (std::chrono::steady_clock::now() < hostDeadline)
+            {
+                if (ps2Vif1AsyncHasDmacPending() ||
+                    m_stopRequested.load(std::memory_order_acquire))
+                {
+                    break;
+                }
+#if defined(_MSC_VER) || defined(__SSE2__) || defined(__x86_64__)
+                _mm_pause();
+#else
+                std::this_thread::yield();
+#endif
+            }
+            lock.lock();
+            signaled = wakePred();
+        }
+    }
+    else
+    {
+        signaled = m_eventCv.wait_until(lock, hostDeadline, wakePred);
+    }
     if (perfOn)
     {
         const auto wt1 = std::chrono::steady_clock::now();
@@ -2787,7 +2840,7 @@ void EeScheduler::clampPacingLagLocked(std::chrono::steady_clock::time_point now
     {
         if (msae_perf::enabled())
             ++s_diagClamps;
-        m_pacingEpoch = now - std::chrono::microseconds(33334);
+        m_pacingEpoch = now;
         m_pacingBaseCycle = m_eeCycle;
     }
 }

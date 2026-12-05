@@ -179,6 +179,8 @@ namespace
         std::atomic<PS2Memory *> activeMem{nullptr};
         std::mutex m;
         std::condition_variable cv;
+        std::mutex doneM;
+        std::condition_variable doneCv;
         bool hasJob = false;
         bool quit = false;
         bool started = false;
@@ -225,7 +227,11 @@ namespace
                 jobMem = nullptr;
             }
             activeMem.store(nullptr, std::memory_order_release);
-            busy.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(doneM);
+                busy.store(false, std::memory_order_release);
+            }
+            doneCv.notify_all();
         }
 
         ~Vif1AsyncState()
@@ -298,44 +304,38 @@ namespace
             if (h != 0)
                 s.eeActiveNs.fetch_add(static_cast<uint64_t>(vif1NowNs() - h), std::memory_order_relaxed);
         }
-        uint32_t spins = 0u;
-        bool reported = false;
-        while (s.busy.load(std::memory_order_acquire))
+        for (uint32_t spins = 0u; spins < 512u && s.busy.load(std::memory_order_acquire); ++spins)
+            _mm_pause();
+        if (s.busy.load(std::memory_order_acquire))
         {
-            if (++spins < 2048u)
-                _mm_pause();
-            else
+            std::unique_lock<std::mutex> lk(s.doneM);
+            if (!s.doneCv.wait_for(lk, std::chrono::seconds(2), [&]() { return !s.busy.load(std::memory_order_acquire); }))
             {
-                std::this_thread::yield();
-                if (!reported && (spins & 0xFFFu) == 0u &&
-                    std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2))
+                const PS2Memory *mem = s.activeMem.load(std::memory_order_acquire);
+                uint32_t d1Chcr = 0u, d2Chcr = 0u, dStat = 0u, gifStat = 0u, vif1Stat = 0u;
+                bool hasJobSnap = false;
                 {
-                    reported = true;
-                    const PS2Memory *mem = s.activeMem.load(std::memory_order_acquire);
-                    uint32_t d1Chcr = 0u, d2Chcr = 0u, dStat = 0u, gifStat = 0u, vif1Stat = 0u;
-                    bool hasJobSnap = false;
-                    {
-                        std::lock_guard<std::mutex> lk(s.m);
-                        hasJobSnap = s.hasJob;
-                    }
-                    if (mem)
-                    {
-                        d1Chcr = readPrepopulatedIoRegUnsafe(mem, 0x10009000u);
-                        d2Chcr = readPrepopulatedIoRegUnsafe(mem, 0x1000A000u);
-                        {
-                            std::lock_guard<std::mutex> dstatLock(g_dstatMutex);
-                            dStat = readPrepopulatedIoRegUnsafe(mem, 0x1000E010u);
-                        }
-                        gifStat = readPrepopulatedIoRegUnsafe(mem, 0x10003020u);
-                        vif1Stat = mem->vif1_regs.stat;
-                    }
-                    std::fprintf(stderr,
-                                 "[vif1async] EE stuck >2s waiting on worker: tag=0x%x workerPhase=%u hasJob=%d "
-                                 "D1_CHCR=0x%08x D2_CHCR=0x%08x D_STAT=0x%08x GIF_STAT=0x%08x VIF1_STAT=0x%08x\n",
-                                 tag, g_vif1WorkerPhase.load(std::memory_order_acquire), hasJobSnap ? 1 : 0,
-                                 d1Chcr, d2Chcr, dStat, gifStat, vif1Stat);
-                    std::fflush(stderr);
+                    std::lock_guard<std::mutex> jobLk(s.m);
+                    hasJobSnap = s.hasJob;
                 }
+                if (mem)
+                {
+                    d1Chcr = readPrepopulatedIoRegUnsafe(mem, 0x10009000u);
+                    d2Chcr = readPrepopulatedIoRegUnsafe(mem, 0x1000A000u);
+                    {
+                        std::lock_guard<std::mutex> dstatLock(g_dstatMutex);
+                        dStat = readPrepopulatedIoRegUnsafe(mem, 0x1000E010u);
+                    }
+                    gifStat = readPrepopulatedIoRegUnsafe(mem, 0x10003020u);
+                    vif1Stat = mem->vif1_regs.stat;
+                }
+                std::fprintf(stderr,
+                             "[vif1async] EE stuck >2s waiting on worker: tag=0x%x workerPhase=%u hasJob=%d "
+                             "D1_CHCR=0x%08x D2_CHCR=0x%08x D_STAT=0x%08x GIF_STAT=0x%08x VIF1_STAT=0x%08x\n",
+                             tag, g_vif1WorkerPhase.load(std::memory_order_acquire), hasJobSnap ? 1 : 0,
+                             d1Chcr, d2Chcr, dStat, gifStat, vif1Stat);
+                std::fflush(stderr);
+                s.doneCv.wait(lk, [&]() { return !s.busy.load(std::memory_order_acquire); });
             }
         }
         const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2178,7 +2178,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                             if (!mem)
                                             {
                                                 ws.activeMem.store(nullptr, std::memory_order_release);
-                                                ws.busy.store(false, std::memory_order_release);
+                                                {
+                                                    std::lock_guard<std::mutex> lk(ws.doneM);
+                                                    ws.busy.store(false, std::memory_order_release);
+                                                }
+                                                ws.doneCv.notify_all();
                                                 continue;
                                             }
                                             {
@@ -2228,7 +2232,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                                     if (doneHook)
                                                         doneHook();
                                                     ws.activeMem.store(nullptr, std::memory_order_release);
-                                                    ws.busy.store(false, std::memory_order_release);
+                                                    {
+                                                        std::lock_guard<std::mutex> lk(ws.doneM);
+                                                        ws.busy.store(false, std::memory_order_release);
+                                                    }
+                                                    ws.doneCv.notify_all();
                                                 }
                                             } finishGuard{ws, mem, work, t0};
 

@@ -7,30 +7,41 @@ namespace msae::decomp::framepacing
     {
         void callNoArg(uint32_t addr, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            R5900Context sub = *ctx;
-            callGuestAddress(addr, rdram, &sub, runtime);
+            const __m128i savedV0 = ctx->r[2];
+            callGuestAddress(addr, rdram, ctx, runtime);
+            ctx->r[2] = savedV0;
         }
 
         uint32_t callNoArgRet(uint32_t addr, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            R5900Context sub = *ctx;
-            callGuestAddress(addr, rdram, &sub, runtime);
-            return getRegU32(&sub, 2);
+            const __m128i savedV0 = ctx->r[2];
+            callGuestAddress(addr, rdram, ctx, runtime);
+            const uint32_t ret = getRegU32(ctx, 2);
+            ctx->r[2] = savedV0;
+            return ret;
         }
 
         void call1Arg(uint32_t addr, uint32_t a0, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            R5900Context sub = *ctx;
-            setRegU32(&sub, 4, a0);
-            callGuestAddress(addr, rdram, &sub, runtime);
+            const __m128i savedV0 = ctx->r[2];
+            const __m128i savedA0 = ctx->r[4];
+            setRegU32(ctx, 4, a0);
+            callGuestAddress(addr, rdram, ctx, runtime);
+            ctx->r[4] = savedA0;
+            ctx->r[2] = savedV0;
         }
 
         void call2Arg(uint32_t addr, uint32_t a0, uint32_t a1, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            R5900Context sub = *ctx;
-            setRegU32(&sub, 4, a0);
-            setRegU32(&sub, 5, a1);
-            callGuestAddress(addr, rdram, &sub, runtime);
+            const __m128i savedV0 = ctx->r[2];
+            const __m128i savedA0 = ctx->r[4];
+            const __m128i savedA1 = ctx->r[5];
+            setRegU32(ctx, 4, a0);
+            setRegU32(ctx, 5, a1);
+            callGuestAddress(addr, rdram, ctx, runtime);
+            ctx->r[5] = savedA1;
+            ctx->r[4] = savedA0;
+            ctx->r[2] = savedV0;
         }
 
         uint32_t call3ArgRet(uint32_t addr,
@@ -41,12 +52,20 @@ namespace msae::decomp::framepacing
                              R5900Context *ctx,
                              PS2Runtime *runtime)
         {
-            R5900Context sub = *ctx;
-            setRegU32(&sub, 4, a0);
-            setRegU32(&sub, 5, a1);
-            setRegU32(&sub, 6, a2);
-            callGuestAddress(addr, rdram, &sub, runtime);
-            return getRegU32(&sub, 2);
+            const __m128i savedV0 = ctx->r[2];
+            const __m128i savedA0 = ctx->r[4];
+            const __m128i savedA1 = ctx->r[5];
+            const __m128i savedA2 = ctx->r[6];
+            setRegU32(ctx, 4, a0);
+            setRegU32(ctx, 5, a1);
+            setRegU32(ctx, 6, a2);
+            callGuestAddress(addr, rdram, ctx, runtime);
+            const uint32_t ret = getRegU32(ctx, 2);
+            ctx->r[6] = savedA2;
+            ctx->r[5] = savedA1;
+            ctx->r[4] = savedA0;
+            ctx->r[2] = savedV0;
+            return ret;
         }
 
         // Inline 1:1 port of sub_00289E68 -> sub_0028A288 (GS VRAM ring flush).
